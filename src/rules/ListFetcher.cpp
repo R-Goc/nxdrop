@@ -384,6 +384,27 @@ struct SslDeleter {
       Error{.code = ErrorCode::IoError, .sys_errno = errno, .message = "TCP connect failed for HTTPS filter list"});
 }
 
+[[nodiscard]] Result<int> parse_http1_status_code(std::string_view status_line) noexcept {
+  if (!status_line.starts_with("HTTP/1.")) {
+    return std::unexpected(Error{.code = ErrorCode::IoError, .sys_errno = 0, .message = "malformed HTTP status line"});
+  }
+  const std::size_t sp1 = status_line.find(' ');
+  if (sp1 == std::string_view::npos || sp1 + 4 > status_line.size()) {
+    return std::unexpected(Error{.code = ErrorCode::IoError, .sys_errno = 0, .message = "malformed HTTP status line"});
+  }
+  const std::string_view code_sv = status_line.substr(sp1 + 1, 3);
+  if (code_sv[0] < '0' || code_sv[0] > '9' || code_sv[1] < '0' || code_sv[1] > '9' || code_sv[2] < '0' ||
+      code_sv[2] > '9') {
+    return std::unexpected(Error{.code = ErrorCode::IoError, .sys_errno = 0, .message = "invalid HTTP status code"});
+  }
+  unsigned int status_code = 0;
+  const auto [ptr, ec] = std::from_chars(code_sv.data(), code_sv.data() + code_sv.size(), status_code);
+  if (ec != std::errc{} || ptr != code_sv.data() + code_sv.size() || status_code < 100U || status_code > 599U) {
+    return std::unexpected(Error{.code = ErrorCode::IoError, .sys_errno = 0, .message = "invalid HTTP status code"});
+  }
+  return static_cast<int>(status_code);
+}
+
 [[nodiscard]] Result<HttpRawResponse> parse_http1_response(std::string_view raw, std::size_t max_bytes) {
   const std::size_t hdr_end = raw.find("\r\n\r\n");
   if (hdr_end == std::string_view::npos) {
@@ -397,16 +418,11 @@ struct SslDeleter {
   const std::size_t first_crlf = header_block.find("\r\n");
   const std::string_view status_line =
       (first_crlf == std::string_view::npos) ? header_block : header_block.substr(0, first_crlf);
-  const std::size_t sp1 = status_line.find(' ');
-  if (sp1 == std::string_view::npos || sp1 + 4 > status_line.size()) {
-    return std::unexpected(Error{.code = ErrorCode::IoError, .sys_errno = 0, .message = "malformed HTTP status line"});
+  const auto status_res = parse_http1_status_code(status_line);
+  if (!status_res) {
+    return std::unexpected(status_res.error());
   }
-  const std::string_view code_sv = status_line.substr(sp1 + 1, 3);
-  int status_code = 0;
-  const auto [ptr, ec] = std::from_chars(code_sv.data(), code_sv.data() + code_sv.size(), status_code);
-  if (ec != std::errc{} || ptr != code_sv.data() + code_sv.size()) {
-    return std::unexpected(Error{.code = ErrorCode::IoError, .sys_errno = 0, .message = "invalid HTTP status code"});
-  }
+  const int status_code = *status_res;
 
   HttpRawResponse out{};
   out.status_code = status_code;

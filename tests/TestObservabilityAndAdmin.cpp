@@ -654,4 +654,15 @@ TEST_CASE("ListFetcher aborts oversized plain HTTP responses and rejects chunked
                                                                 std::numeric_limits<std::size_t>::max());
   REQUIRE_FALSE(overflow_pos.has_value());
   CHECK(overflow_pos.error().code == nxdrop::ErrorCode::IoError);
+
+  // Verify HTTP/1.1 response parser rejects negative, out-of-range, and non-HTTP/1.x status lines.
+  CHECK_FALSE(nxdrop::detail::parse_http1_response("HTTP/1.1 -05 OK\r\n\r\n", 1024).has_value());
+  CHECK_FALSE(nxdrop::detail::parse_http1_response("HTTP/ -01 OK\r\n\r\n", 1024).has_value());
+  CHECK_FALSE(nxdrop::detail::parse_http1_response("HTTP/1.1 999 Weird\r\n\r\n", 1024).has_value());
+  CHECK_FALSE(nxdrop::detail::parse_http1_response("HTTP/1.1 050 Low\r\n\r\n", 1024).has_value());
+  CHECK_FALSE(nxdrop::detail::parse_http1_response("JUNK 200 OK\r\n\r\n", 1024).has_value());
+  const auto ok_resp = nxdrop::detail::parse_http1_response("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi", 1024);
+  REQUIRE(ok_resp.has_value());
+  CHECK(ok_resp->status_code == 200);
+  CHECK(ok_resp->body == "hi");
 }
