@@ -647,9 +647,16 @@ int run_bench(int argc, char **argv) {
   std::println("  tier1_rules:        {}", snap->tier1_domains.rule_count());
   std::println("  tier1_arena_bytes:  {} ({:.2f} MiB)", snap->tier1_domains.arena_bytes(),
                static_cast<double>(snap->tier1_domains.arena_bytes()) / (1024.0 * 1024.0));
+  const auto bstats = snap->tier2_shortcuts.bucket_stats();
   std::println("  tier2_buckets:      {} (prefilter={}, {} B)", snap->tier2_shortcuts.bucket_count(),
                snap->tier2_shortcuts.prefilter().uses_binary_fuse() ? "BinaryFuse8" : "Bloom",
                snap->tier2_shortcuts.prefilter().memory_bytes());
+  std::println("  tier2_bucket_stats: unique_keys={}, single={}/{} ({:.1f}%), mean={:.2f}, p99={}, max={}",
+               bstats.unique_keys, bstats.single_entry_buckets, bstats.unique_keys,
+               bstats.unique_keys > 0 ? (100.0 * static_cast<double>(bstats.single_entry_buckets) /
+                                         static_cast<double>(bstats.unique_keys))
+                                      : 0.0,
+               bstats.mean_bucket, bstats.p99_bucket, bstats.max_bucket);
   std::println("  tier3_fallback:     {}", snap->tier3_fallback_indices.size());
 
   bench_prefilter(ds.wildcard_patterns, num_runs);

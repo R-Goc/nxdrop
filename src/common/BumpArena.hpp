@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <common/Trace.hpp>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -110,6 +111,7 @@ public:
 
   void release() noexcept {
     for (const Slab &slab : slabs_) {
+      NXDROP_TRACE_FREE_N(slab.base, "BumpArena");
       ::operator delete(slab.base, slab.size, std::align_val_t{slab.align});
     }
     slabs_.clear();
@@ -159,6 +161,7 @@ private:
     const std::size_t slab_bytes = std::max(target_size, aligned_size);
 
     auto *base = static_cast<std::byte *>(::operator new(slab_bytes, std::align_val_t{slab_align}));
+    NXDROP_TRACE_ALLOC_N(base, slab_bytes, "BumpArena");
     slabs_.push_back(Slab{.base = base, .size = slab_bytes, .align = slab_align});
     next_slab_idx_ = slabs_.size();
 

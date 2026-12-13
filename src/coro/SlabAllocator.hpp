@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <common/Trace.hpp>
 #include <cstddef>
 #include <cstdint>
 #include <new>
@@ -65,12 +66,14 @@ public:
         void *slot = sc.free_head;
         sc.free_head = *static_cast<void **>(slot);
         record_slab_alloc(idx);
+        NXDROP_TRACE_ALLOC_N(slot, sc.slot_size, "CoroSlab");
         return slot;
       }
       if (sc.bump_cur != sc.bump_end) [[likely]] {
         void *slot = sc.bump_cur;
         sc.bump_cur += sc.slot_size;
         record_slab_alloc(idx);
+        NXDROP_TRACE_ALLOC_N(slot, sc.slot_size, "CoroSlab");
         return slot;
       }
     }
@@ -86,6 +89,7 @@ public:
       SizeClass &sc = classes_[idx];
       const auto addr = reinterpret_cast<std::uintptr_t>(ptr);
       if (addr - sc.begin_addr < kClassBytes) [[likely]] {
+        NXDROP_TRACE_FREE_N(ptr, "CoroSlab");
         *static_cast<void **>(ptr) = sc.free_head;
         sc.free_head = ptr;
         record_slab_free();

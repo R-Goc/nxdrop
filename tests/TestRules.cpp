@@ -472,3 +472,41 @@ TEST_CASE("ClientRegistry::reload_dhcp_leases_if_changed reloads only when file 
 
   std::filesystem::remove(tmp_path);
 }
+
+TEST_CASE("RuleEngine frequency-scored shortcuts avoid mega-buckets and preserve Tier 2/3 override precedence",
+          "[rules][tier2][shortcuts]") {
+  const auto snap = NXDROP_TU::compile_rules("||alpha01-*.track.example.com^\n"
+                                             "||bravo02-*.track.example.com^\n"
+                                             "||charlie3-*.track.example.com^\n"
+                                             "||delta04-*.track.example.com^\n"
+                                             "||blocked.example.net^\n"
+                                             "@@||allow-*.blocked.example.net^\n"
+                                             "@@||allowed-tier1.example.org^\n"
+                                             "||force-*.allowed-tier1.example.org^$important\n"
+                                             "||t3blocked.example.io^\n"
+                                             "@@/^(ok|yes)\\.t3blocked\\.example\\.io$/\n");
+
+  const auto bstats = snap->tier2_shortcuts.bucket_stats();
+  REQUIRE(bstats.unique_keys == bstats.total_entries);
+  REQUIRE(bstats.max_bucket == 1);
+
+  // Wildcards sharing ".track.example.com" all match via their unique prefix shortcuts.
+  REQUIRE(snap->match("alpha01-9.track.example.com").action == MatchAction::Block);
+  REQUIRE(snap->match("bravo02-9.track.example.com").action == MatchAction::Block);
+  REQUIRE(snap->match("charlie3-9.track.example.com").action == MatchAction::Block);
+  REQUIRE(snap->match("delta04-9.track.example.com").action == MatchAction::Block);
+  REQUIRE(snap->match("other-9.track.example.com").action == MatchAction::Allow);
+
+  // Tier 1 NormalBlock overridden by Tier 2 @@ exception via tier2_override_shortcuts.
+  REQUIRE(snap->match("sub.blocked.example.net").action == MatchAction::Block);
+  REQUIRE(snap->match("allow-1.blocked.example.net").action == MatchAction::Allow);
+
+  // Tier 1 NormalAllow overridden by Tier 2 $important block via tier2_override_shortcuts.
+  REQUIRE(snap->match("ok.allowed-tier1.example.org").action == MatchAction::Allow);
+  REQUIRE(snap->match("force-9.allowed-tier1.example.org").action == MatchAction::Block);
+
+  // Tier 1 NormalBlock overridden by Tier 3 alternation @@ regex via tier3_override_indices.
+  REQUIRE(snap->match("no.t3blocked.example.io").action == MatchAction::Block);
+  REQUIRE(snap->match("ok.t3blocked.example.io").action == MatchAction::Allow);
+  REQUIRE(snap->match("yes.t3blocked.example.io").action == MatchAction::Allow);
+}

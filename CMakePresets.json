@@ -49,6 +49,16 @@
         "CMAKE_BUILD_TYPE": "RelWithDebInfo",
         "NXDROP_ENABLE_SANITIZERS": "ON"
       }
+    },
+    {
+      "name": "Tracy",
+      "displayName": "Tracy",
+      "description": "RelWithDebInfo build with Tracy profiler and heap tracking",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "NXDROP_ENABLE_TRACY": "ON"
+      }
     }
   ],
   "buildPresets": [
@@ -71,6 +81,11 @@
       "name": "Sanitizers",
       "displayName": "Sanitizers",
       "configurePreset": "Sanitizers"
+    },
+    {
+      "name": "Tracy",
+      "displayName": "Tracy",
+      "configurePreset": "Tracy"
     }
   ]
 }

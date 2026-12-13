@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <common/Trace.hpp>
 #include <cstring>
 #include <dns/DnsMessage.hpp>
 
@@ -58,6 +59,7 @@ std::size_t DnsCache::shard_index(const DnsCacheKeyView &key) const noexcept { r
 
 Result<CacheLookupResult> DnsCache::lookup(const DnsCacheKeyView &key, Clock::time_point now,
                                            std::span<std::byte> out_buf, std::uint16_t new_txid) {
+  NXDROP_TRACE_SCOPE_N("DnsCache::lookup");
   Shard &shard = shards_[shard_index(key)];
   const std::scoped_lock lock(shard.mu);
 
@@ -107,6 +109,7 @@ Result<CacheLookupResult> DnsCache::lookup(const DnsCacheKeyView &key, Clock::ti
 
 void DnsCache::insert(const DnsCacheKeyView &key, std::span<const std::byte> response_wire, std::uint32_t ttl_secs,
                       Clock::time_point now) {
+  NXDROP_TRACE_SCOPE_N("DnsCache::insert");
   if (ttl_secs == 0 || response_wire.size() < kDnsHeaderSize) {
     return;
   }

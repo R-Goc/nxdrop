@@ -47,6 +47,16 @@ if(Uring_FOUND)
     target_compile_definitions(nxdrop_core PUBLIC NXDROP_HAS_LIBURING=1)
 endif()
 
+if(NXDROP_ENABLE_TRACY)
+    target_link_libraries(nxdrop_core PUBLIC Tracy::TracyClient)
+    target_compile_definitions(nxdrop_core PUBLIC NXDROP_ENABLE_TRACY=1)
+    if(NOT NXDROP_ENABLE_SANITIZERS AND NXDROP_GLOBAL_ALLOCATOR STREQUAL "system")
+        target_sources(nxdrop_core PRIVATE common/TraceAlloc.cpp)
+        set_source_files_properties(common/TraceAlloc.cpp PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
+        target_compile_definitions(nxdrop_core PRIVATE NXDROP_ENABLE_TRACY_ALLOC_HOOKS=1)
+    endif()
+endif()
+
 add_executable(nxdrop
     main.cpp
 )

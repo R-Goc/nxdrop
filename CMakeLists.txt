@@ -9,6 +9,7 @@ project(nxdrop VERSION 0.1.0 LANGUAGES CXX)
 include(cmake/Ccache.cmake)
 
 option(NXDROP_ENABLE_SANITIZERS "Enable runtime sanitizers" OFF)
+option(NXDROP_ENABLE_TRACY "Enable Tracy profiler instrumentation" OFF)
 option(NXDROP_BUILD_TESTS "Build unit tests" ON)
 set(NXDROP_GLOBAL_ALLOCATOR "system" CACHE STRING "Global allocator: system or mimalloc")
 set_property(CACHE NXDROP_GLOBAL_ALLOCATOR PROPERTY STRINGS system mimalloc)
@@ -89,6 +90,23 @@ if(NXDROP_GLOBAL_ALLOCATOR STREQUAL "mimalloc" AND NOT NXDROP_ENABLE_SANITIZERS)
             SYSTEM
         )
         FetchContent_MakeAvailable(mimalloc)
+    endif()
+endif()
+
+if(NXDROP_ENABLE_TRACY)
+    find_package(Tracy QUIET)
+    if(NOT Tracy_FOUND)
+        set(TRACY_ENABLE ON CACHE BOOL "" FORCE)
+        set(TRACY_ON_DEMAND ON CACHE BOOL "" FORCE)
+        set(TRACY_NO_SYSTEM_TRACING ON CACHE BOOL "" FORCE)
+        FetchContent_Declare(
+            tracy
+            GIT_REPOSITORY https://github.com/wolfpld/tracy.git
+            GIT_TAG v0.11.1
+            GIT_SHALLOW TRUE
+            SYSTEM
+        )
+        FetchContent_MakeAvailable(tracy)
     endif()
 endif()
 

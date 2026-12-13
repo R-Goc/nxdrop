@@ -132,11 +132,21 @@ public:
     std::uint32_t rule_idx{0};
   };
 
+  struct BucketStats {
+    std::size_t unique_keys{0};
+    std::size_t total_entries{0};
+    std::size_t single_entry_buckets{0};
+    std::size_t max_bucket{0};
+    std::size_t p99_bucket{0};
+    double mean_bucket{0.0};
+  };
+
   void build(std::vector<PairInput> pairs);
 
   [[nodiscard]] bool empty() const noexcept { return buckets_.empty(); }
   [[nodiscard]] std::size_t bucket_count() const noexcept { return buckets_.size(); }
   [[nodiscard]] const ShortcutPrefilter &prefilter() const noexcept { return prefilter_; }
+  [[nodiscard]] BucketStats bucket_stats() const;
 
   template <typename Fn> void for_each_candidate(std::uint64_t key, Fn &&fn) const {
     if (buckets_.empty() || !prefilter_.might_contain(key)) {
@@ -204,9 +214,13 @@ struct RuleSnapshot {
 
   SimpleDomainIndex tier1_domains;
   ShortcutIndex tier2_shortcuts;
+  ShortcutIndex tier2_override_shortcuts;
   std::vector<RegexRule> regex_rules;
   std::vector<std::uint32_t> tier3_fallback_indices;
+  std::vector<std::uint32_t> tier3_override_indices;
   std::vector<RuleModifiers> modifiers;
+  std::uint8_t tier2_max_priority{0};
+  std::uint8_t tier3_max_priority{0};
 
   [[nodiscard]] MatchResult match(const MatchQuery &query) const noexcept;
   [[nodiscard]] MatchResult match(std::string_view qname) const noexcept {
