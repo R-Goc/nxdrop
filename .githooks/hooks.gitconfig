@@ -1,0 +1,17 @@
+[hook]
+	jobs = 3
+
+[hook "clang-format"]
+	event = pre-commit
+	command = "if python3 --version >/dev/null 2>&1; then python3 .githooks/check_format.py; elif py -3 --version >/dev/null 2>&1; then py -3 .githooks/check_format.py; else python .githooks/check_format.py; fi"
+	parallel = true
+
+[hook "clang-tidy"]
+	event = pre-commit
+	command = "if python3 --version >/dev/null 2>&1; then python3 .githooks/check_tidy.py; elif py -3 --version >/dev/null 2>&1; then py -3 .githooks/check_tidy.py; else python .githooks/check_tidy.py; fi"
+	parallel = true
+
+[hook "hygiene"]
+	event = pre-commit
+	command = "if python3 --version >/dev/null 2>&1; then python3 .githooks/check_hygiene.py; elif py -3 --version >/dev/null 2>&1; then py -3 .githooks/check_hygiene.py; else python .githooks/check_hygiene.py; fi"
+	parallel = true

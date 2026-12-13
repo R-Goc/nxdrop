@@ -1,0 +1,40 @@
+add_library(nxdrop_core STATIC
+    io/BufferPool.cpp
+    io/EpollBackend.cpp
+    io/IoBackend.cpp
+    io/IoUringBackend.cpp
+)
+
+target_include_directories(nxdrop_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_precompile_headers(nxdrop_core PRIVATE Pch.hpp)
+target_link_libraries(nxdrop_core PUBLIC Threads::Threads)
+target_compile_definitions(nxdrop_core PUBLIC $<$<NOT:$<CONFIG:Release>>:NXDROP_ENABLE_SLAB_STATS=1>)
+
+if(Uring_FOUND)
+    target_link_libraries(nxdrop_core PUBLIC Uring::Uring)
+    target_compile_definitions(nxdrop_core PUBLIC NXDROP_HAS_LIBURING=1)
+endif()
+
+add_executable(nxdrop
+    main.cpp
+)
+target_link_libraries(nxdrop PRIVATE nxdrop_core)
+target_precompile_headers(nxdrop REUSE_FROM nxdrop_core)
+
+set_target_properties(nxdrop_core PROPERTIES
+    UNITY_BUILD ON
+    UNITY_BUILD_BATCH_SIZE 4
+    UNITY_BUILD_UNIQUE_ID "NXDROP_TU"
+)
+target_compile_definitions(nxdrop_core PRIVATE
+    $<$<NOT:$<BOOL:$<TARGET_PROPERTY:UNITY_BUILD>>>:NXDROP_TU=nxdrop_local_detail>
+)
+
+if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+    # Keep PCH deterministic so ccache can cache both PCH creation and -include-pch consumers.
+    target_compile_options(nxdrop_core PRIVATE "SHELL:-Xclang -fno-pch-timestamp")
+    target_compile_options(nxdrop PRIVATE "SHELL:-Xclang -fno-pch-timestamp")
+endif()
+
+target_compile_options(nxdrop_core PRIVATE -Wall -Wextra)
+target_compile_options(nxdrop PRIVATE -Wall -Wextra)

@@ -1,0 +1,23 @@
+# Only default to clang++/mold on Linux host builds when no compiler/toolchain is already configured,
+# so OpenWrt cross-toolchains (CMAKE_TOOLCHAIN_FILE or explicit CMAKE_CXX_COMPILER) work unmodified.
+if(NOT DEFINED CMAKE_TOOLCHAIN_FILE
+   AND NOT DEFINED CMAKE_C_COMPILER
+   AND NOT DEFINED CMAKE_CXX_COMPILER
+   AND CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux")
+    find_program(_nxdrop_clang clang)
+    find_program(_nxdrop_clangxx clang++)
+    if(_nxdrop_clang AND _nxdrop_clangxx)
+        set(CMAKE_C_COMPILER "${_nxdrop_clang}" CACHE STRING "C compiler")
+        set(CMAKE_CXX_COMPILER "${_nxdrop_clangxx}" CACHE STRING "C++ compiler")
+    endif()
+
+    find_program(_nxdrop_mold mold)
+    if(_nxdrop_mold)
+        if(NOT DEFINED CMAKE_EXE_LINKER_FLAGS_INIT)
+            set(CMAKE_EXE_LINKER_FLAGS_INIT "-fuse-ld=mold")
+        endif()
+        if(NOT DEFINED CMAKE_SHARED_LINKER_FLAGS_INIT)
+            set(CMAKE_SHARED_LINKER_FLAGS_INIT "-fuse-ld=mold")
+        endif()
+    endif()
+endif()

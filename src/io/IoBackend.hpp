@@ -1,0 +1,69 @@
+#pragma once
+
+#include <common/Result.hpp>
+#include <compare>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <span>
+#include <sys/uio.h>
+
+namespace nxdrop {
+
+struct FileHandle {
+  static constexpr std::uint32_t kInvalidSlot = std::numeric_limits<std::uint32_t>::max();
+
+  std::uint32_t slot{kInvalidSlot};
+
+  [[nodiscard]] constexpr bool valid() const noexcept { return slot != kInvalidSlot; }
+  constexpr auto operator<=>(const FileHandle &) const = default;
+};
+
+inline constexpr FileHandle kInvalidFileHandle{FileHandle::kInvalidSlot};
+
+struct BufHandle {
+  std::uint32_t buf_index{0};
+  std::uint32_t offset{0};
+  std::uint32_t len{0};
+
+  constexpr auto operator<=>(const BufHandle &) const = default;
+};
+
+struct FileReadReq {
+  FileHandle file{kInvalidFileHandle};
+  std::uint64_t offset{0};
+  BufHandle buf{};
+  std::uint64_t user_data{0};
+};
+
+struct Completion {
+  std::uint64_t user_data{0};
+  std::int32_t res{0};
+  std::uint32_t flags{0};
+  std::uint16_t buf_id{0};
+};
+
+struct IoBackendConfig {
+  std::uint32_t max_files{1024};
+  std::uint32_t queue_depth{256};
+  std::uint32_t disk_io_threads{2};
+  bool prefer_io_uring{true};
+};
+
+struct IoBackend {
+  Result<FileHandle> (*register_file)(void *ctx, int fd) = nullptr;
+  Status (*unregister_file)(void *ctx, FileHandle handle) = nullptr;
+  Status (*register_buffers)(void *ctx, std::span<const iovec> iovecs) = nullptr;
+  Status (*register_buf_ring)(void *ctx, std::uint16_t bgid, std::span<std::byte> storage, std::uint32_t buf_size,
+                              std::uint32_t count) = nullptr;
+  Status (*return_buf)(void *ctx, std::uint16_t bgid, std::uint16_t buf_id) = nullptr;
+  Status (*submit_read_batch)(void *ctx, std::span<const FileReadReq> reqs) = nullptr;
+  Result<std::size_t> (*poll_completions)(void *ctx, std::span<Completion> out, int timeout_ms) = nullptr;
+  void (*destroy)(void *ctx) = nullptr;
+  void *ctx = nullptr;
+  const char *name = nullptr;
+};
+
+Result<IoBackend> select_io_backend(const IoBackendConfig &config = {});
+
+} // namespace nxdrop
