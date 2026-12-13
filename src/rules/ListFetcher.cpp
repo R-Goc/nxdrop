@@ -40,12 +40,7 @@ struct FetchMeta {
   std::string last_modified;
 };
 
-struct HttpRawResponse {
-  int status_code{0};
-  std::string body;
-  std::string etag;
-  std::string last_modified;
-};
+using detail::HttpRawResponse;
 
 struct UniqueFd {
   int fd{-1};
@@ -567,6 +562,10 @@ namespace detail {
 
 Result<std::string> decode_chunked_body(std::string_view raw, std::size_t max_bytes) {
   return NXDROP_TU::decode_chunked_body_impl(raw, max_bytes);
+}
+
+Result<HttpRawResponse> parse_http1_response(std::string_view raw, std::size_t max_bytes) {
+  return NXDROP_TU::parse_http1_response(raw, max_bytes);
 }
 
 } // namespace detail
