@@ -4,7 +4,9 @@
 #include <coroutine>
 #include <cstddef>
 #include <exception>
+#include <expected>
 #include <optional>
+#include <type_traits>
 #include <utility>
 
 namespace nxdrop {
@@ -12,6 +14,45 @@ namespace nxdrop {
 template <typename T = void> class Task;
 
 namespace detail {
+
+template <typename T> struct IsExpected : std::false_type {};
+template <typename V, typename E> struct IsExpected<std::expected<V, E>> : std::true_type {};
+template <typename T> inline constexpr bool kIsExpected = IsExpected<std::remove_cvref_t<T>>::value;
+
+template <typename U, typename E> struct TryAwaiter {
+  std::expected<U, E> result;
+
+  [[nodiscard]] bool await_ready() const noexcept { return result.has_value(); }
+
+  template <typename Promise>
+  [[nodiscard]] std::coroutine_handle<> await_suspend(std::coroutine_handle<Promise> handle) noexcept {
+    handle.promise().return_value(std::unexpected(std::move(result.error())));
+    if (handle.promise().continuation) {
+      return handle.promise().continuation;
+    }
+    return std::noop_coroutine();
+  }
+
+  [[nodiscard]] U await_resume() noexcept { return std::move(*result); }
+};
+
+template <typename E> struct TryAwaiter<void, E> {
+  std::expected<void, E> result;
+
+  [[nodiscard]] bool await_ready() const noexcept { return result.has_value(); }
+
+  template <typename Promise>
+  [[nodiscard]] std::coroutine_handle<> await_suspend(std::coroutine_handle<Promise> handle) noexcept {
+    handle.promise().return_value(std::unexpected(std::move(result.error())));
+    if (handle.promise().continuation) {
+      return handle.promise().continuation;
+    }
+    return std::noop_coroutine();
+  }
+
+  // NOLINTNEXTLINE(readability-convert-member-functions-to-static)
+  void await_resume() const noexcept {}
+};
 
 struct FinalAwaiter {
   // NOLINTNEXTLINE(readability-convert-member-functions-to-static)
@@ -56,6 +97,20 @@ public:
 
     template <typename U = T> void return_value(U &&val) noexcept(std::is_nothrow_constructible_v<T, U &&>) {
       value.emplace(std::forward<U>(val));
+    }
+
+    template <typename U, typename E>
+      requires(detail::kIsExpected<T> && std::is_same_v<E, typename T::error_type>)
+    // NOLINTNEXTLINE(readability-convert-member-functions-to-static)
+    [[nodiscard]] detail::TryAwaiter<U, E> await_transform(std::expected<U, E> result) noexcept {
+      return detail::TryAwaiter<U, E>{std::move(result)};
+    }
+
+    template <typename Awaitable>
+      requires(!detail::kIsExpected<Awaitable>)
+    // NOLINTNEXTLINE(readability-convert-member-functions-to-static)
+    [[nodiscard]] Awaitable &&await_transform(Awaitable &&awaitable) noexcept {
+      return std::forward<Awaitable>(awaitable);
     }
 
     T take_result() {

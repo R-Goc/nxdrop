@@ -15,6 +15,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <transport/ConnectionPool.hpp>
 #include <transport/DnsTransport.hpp>
 #include <vector>
 
@@ -133,13 +134,14 @@ struct ForwardingResolver::Impl {
   std::vector<NXDROP_TU::CompiledConditionalRule> conditional_rules;
   int upstream_timeout_ms{2000};
   DnsCache cache;
+  ConnectionPool conn_pool;
   std::atomic<std::uint8_t> policy{static_cast<std::uint8_t>(UpstreamPolicy::Fastest)};
   std::mutex race_threads_mu;
   std::vector<std::thread> race_threads;
 
   explicit Impl(const ForwardingResolverConfig &cfg)
       : default_pool(std::make_unique<NXDROP_TU::UpstreamPool>(cfg.upstreams)),
-        upstream_timeout_ms(cfg.upstream_timeout_ms), cache(cfg.cache_config),
+        upstream_timeout_ms(cfg.upstream_timeout_ms), cache(cfg.cache_config), conn_pool(cfg.connection_pool_config),
         policy(static_cast<std::uint8_t>(cfg.policy)) {
     conditional_rules.reserve(cfg.conditional_rules.size());
     for (const ConditionalRule &rule : cfg.conditional_rules) {
@@ -178,11 +180,11 @@ struct ForwardingResolver::Impl {
   [[nodiscard]] Result<std::vector<std::byte>> query_ordered(NXDROP_TU::UpstreamPool &pool,
                                                              const std::vector<std::size_t> &order,
                                                              std::span<const std::byte> query_wire,
-                                                             std::uint16_t expected_id) const {
+                                                             std::uint16_t expected_id) {
     Error last_err{.code = ErrorCode::IoError, .sys_errno = 0, .message = "no upstreams configured"};
     for (const std::size_t idx : order) {
       const auto t0 = NXDROP_TU::Clock::now();
-      auto res = exchange_dns(pool.endpoints[idx], query_wire, expected_id, upstream_timeout_ms);
+      auto res = conn_pool.exchange(pool.endpoints[idx], query_wire, expected_id, upstream_timeout_ms);
       const auto dt = std::chrono::duration_cast<std::chrono::microseconds>(NXDROP_TU::Clock::now() - t0).count();
       if (res) {
         pool.record_success(idx, static_cast<double>(dt));
@@ -209,9 +211,9 @@ struct ForwardingResolver::Impl {
     workers.reserve(n);
     for (std::size_t i = 0; i < n; ++i) {
       const UpstreamEndpoint ep = pool.endpoints[i];
-      workers.emplace_back([state, query_copy, ep, expected_id, timeout, &pool, i] {
+      workers.emplace_back([this, state, query_copy, ep, expected_id, timeout, &pool, i] {
         const auto t0 = NXDROP_TU::Clock::now();
-        auto res = exchange_dns(ep, *query_copy, expected_id, timeout);
+        auto res = conn_pool.exchange(ep, *query_copy, expected_id, timeout);
         const auto dt = std::chrono::duration_cast<std::chrono::microseconds>(NXDROP_TU::Clock::now() - t0).count();
         if (res) {
           pool.record_success(i, static_cast<double>(dt));
@@ -293,6 +295,36 @@ UpstreamPolicy ForwardingResolver::policy() const noexcept {
   return static_cast<UpstreamPolicy>(impl_->policy.load(std::memory_order_relaxed));
 }
 
+ConnectionPoolStats ForwardingResolver::connection_pool_stats() const noexcept { return impl_->conn_pool.stats(); }
+
+Result<DnsResponse> ForwardingResolver::try_resolve_cached(DnsQueryView query) {
+  DnsQuestion question{};
+  if (const auto st = parse_dns_query(query.wire, question); !st) {
+    return std::unexpected(st.error());
+  }
+
+  const DnsCacheKeyView cache_key{
+      .qname = question.qname(),
+      .qtype = question.qtype,
+      .qclass = question.qclass,
+      .dnssec_ok = question.dnssec_ok,
+  };
+
+  std::array<std::byte, NXDROP_TU::kMaxCachedDnsPacketSize> cached_buf{};
+  const auto lookup_res = impl_->cache.lookup(cache_key, DnsCache::Clock::now(), cached_buf, question.id);
+  if (lookup_res && lookup_res->status != CacheLookupStatus::Miss) {
+    std::vector<std::byte> wire(cached_buf.begin(),
+                                cached_buf.begin() + static_cast<std::ptrdiff_t>(lookup_res->bytes_written));
+    return DnsResponse{
+        .wire = std::move(wire),
+        .ttl = lookup_res->remaining_ttl,
+        .from_cache = true,
+        .stale_hit = (lookup_res->status == CacheLookupStatus::StaleHit),
+    };
+  }
+  return std::unexpected(Error{.code = ErrorCode::NotFound, .sys_errno = 0, .message = "cache miss"});
+}
+
 Task<Result<DnsResponse>> ForwardingResolver::resolve(DnsQueryView query) {
   DnsQuestion question{};
   if (const auto st = parse_dns_query(query.wire, question); !st) {
@@ -368,6 +400,11 @@ Task<Result<DnsResponse>> forwarding_resolve_trampoline(void *raw_ctx, DnsQueryV
   return resolver->resolve(query);
 }
 
+Result<DnsResponse> forwarding_try_cached_trampoline(void *raw_ctx, DnsQueryView query) {
+  auto *resolver = static_cast<ForwardingResolver *>(raw_ctx);
+  return resolver->try_resolve_cached(query);
+}
+
 void forwarding_destroy_trampoline(void *raw_ctx) { delete static_cast<ForwardingResolver *>(raw_ctx); }
 
 } // namespace NXDROP_TU
@@ -379,6 +416,7 @@ ResolverBackend ForwardingResolver::backend() noexcept {
       .destroy = nullptr,
       .ctx = this,
       .name = "forwarding",
+      .try_resolve_cached = &NXDROP_TU::forwarding_try_cached_trampoline,
   };
 }
 
@@ -392,6 +430,7 @@ Result<ResolverBackend> create_forwarding_resolver(const ForwardingResolverConfi
       .destroy = &NXDROP_TU::forwarding_destroy_trampoline,
       .ctx = res->release(),
       .name = "forwarding",
+      .try_resolve_cached = &NXDROP_TU::forwarding_try_cached_trampoline,
   };
 }
 

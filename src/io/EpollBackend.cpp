@@ -31,6 +31,13 @@ struct RegisteredBufRing {
   std::span<std::byte> storage;
   std::uint32_t buf_size{0};
   std::uint32_t count{0};
+  std::vector<std::uint16_t> free_ids;
+  std::vector<std::uint8_t> in_use;
+};
+
+struct MultishotRecvOp {
+  std::uint16_t bgid{0};
+  std::uint64_t user_data{0};
 };
 
 struct PendingRecvOp {
@@ -57,6 +64,7 @@ struct EpollContext {
   std::unordered_map<std::uint16_t, RegisteredBufRing> buf_rings;
   std::unordered_map<int, std::uint32_t> watched_fds;
   std::unordered_map<int, std::deque<PendingRecvOp>> pending_recvs;
+  std::unordered_map<int, MultishotRecvOp> multishot_recvs;
   std::unordered_map<int, std::deque<PendingSendOp>> pending_sends;
 
   std::mutex work_mu;
@@ -139,6 +147,9 @@ Status epoll_update_interest(EpollContext *ctx, int fd) noexcept {
   if (const auto it = ctx->pending_recvs.find(fd); it != ctx->pending_recvs.end() && !it->second.empty()) {
     desired |= EPOLLIN;
   }
+  if (ctx->multishot_recvs.contains(fd)) {
+    desired |= EPOLLIN;
+  }
   if (const auto it = ctx->pending_sends.find(fd); it != ctx->pending_sends.end() && !it->second.empty()) {
     desired |= EPOLLOUT;
   }
@@ -179,6 +190,7 @@ Status epoll_unregister_file(void *raw_ctx, FileHandle handle) {
   }
   const int fd = ctx->file_slots[handle.slot];
   ctx->pending_recvs.erase(fd);
+  ctx->multishot_recvs.erase(fd);
   ctx->pending_sends.erase(fd);
   if (const auto it = ctx->watched_fds.find(fd); it != ctx->watched_fds.end()) {
     (void)::epoll_ctl(ctx->epoll_fd, EPOLL_CTL_DEL, fd, nullptr);
@@ -202,7 +214,13 @@ Status epoll_register_buf_ring(void *raw_ctx, std::uint16_t bgid, std::span<std:
         Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "invalid buffer ring parameters"});
   }
   auto *ctx = static_cast<EpollContext *>(raw_ctx);
-  ctx->buf_rings[bgid] = RegisteredBufRing{.storage = storage, .buf_size = buf_size, .count = count};
+  RegisteredBufRing ring{.storage = storage, .buf_size = buf_size, .count = count, .free_ids = {}, .in_use = {}};
+  ring.free_ids.resize(count);
+  ring.in_use.assign(count, 0);
+  for (std::uint32_t i = 0; i < count; ++i) {
+    ring.free_ids[i] = static_cast<std::uint16_t>(count - 1 - i);
+  }
+  ctx->buf_rings[bgid] = std::move(ring);
   return {};
 }
 
@@ -212,6 +230,11 @@ Status epoll_return_buf(void *raw_ctx, std::uint16_t bgid, std::uint16_t buf_id)
   if (it == ctx->buf_rings.end() || buf_id >= it->second.count) {
     return std::unexpected(
         Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "unknown buffer group or buffer id"});
+  }
+  RegisteredBufRing &ring = it->second;
+  if (ring.in_use[buf_id] != 0) {
+    ring.in_use[buf_id] = 0;
+    ring.free_ids.push_back(buf_id);
   }
   return {};
 }
@@ -325,6 +348,21 @@ Status epoll_submit_recvfrom(void *raw_ctx, FileHandle sock, BufHandle buf, Sock
   return epoll_update_interest(ctx, fd);
 }
 
+Status epoll_submit_recv_multishot(void *raw_ctx, FileHandle sock, std::uint16_t bgid, std::uint64_t user_data) {
+  auto *ctx = static_cast<EpollContext *>(raw_ctx);
+  if (!sock.valid() || sock.slot >= ctx->file_slots.size() || ctx->file_slots[sock.slot] < 0) {
+    return std::unexpected(
+        Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "FileHandle not registered"});
+  }
+  if (!ctx->buf_rings.contains(bgid)) {
+    return std::unexpected(
+        Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "unknown buffer group id"});
+  }
+  const int fd = ctx->file_slots[sock.slot];
+  ctx->multishot_recvs[fd] = MultishotRecvOp{.bgid = bgid, .user_data = user_data};
+  return epoll_update_interest(ctx, fd);
+}
+
 Status epoll_submit_sendto(void *raw_ctx, FileHandle sock, BufHandle buf, const SocketAddr &peer,
                            std::uint64_t user_data) {
   if (!peer.valid()) {
@@ -412,9 +450,45 @@ void epoll_drain_pending_sends(EpollContext *ctx, int fd) {
   }
 }
 
+void epoll_drain_multishot_recv(EpollContext *ctx, int fd) {
+  const auto ms_it = ctx->multishot_recvs.find(fd);
+  if (ms_it == ctx->multishot_recvs.end()) {
+    return;
+  }
+  const auto ring_it = ctx->buf_rings.find(ms_it->second.bgid);
+  if (ring_it == ctx->buf_rings.end()) {
+    return;
+  }
+  RegisteredBufRing &ring = ring_it->second;
+  while (!ring.free_ids.empty()) {
+    const std::uint16_t buf_id = ring.free_ids.back();
+    std::byte *dst = ring.storage.data() + (static_cast<std::size_t>(buf_id) * ring.buf_size);
+    ssize_t n = 0;
+    do {
+      n = ::recvfrom(fd, dst, ring.buf_size, 0, nullptr, nullptr);
+    } while (n < 0 && errno == EINTR);
+
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+      break;
+    }
+    ring.free_ids.pop_back();
+    ring.in_use[buf_id] = 1;
+    const std::int32_t res = (n >= 0) ? static_cast<std::int32_t>(n) : -errno;
+    {
+      const std::scoped_lock lock(ctx->comp_mu);
+      ctx->completions.push_back(
+          Completion{.user_data = ms_it->second.user_data, .res = res, .flags = 0, .buf_id = buf_id});
+    }
+    if (n < 0) {
+      break;
+    }
+  }
+}
+
 void epoll_service_socket_event(EpollContext *ctx, int fd, std::uint32_t events) {
   if ((events & (EPOLLIN | EPOLLERR | EPOLLHUP)) != 0U) {
     epoll_drain_pending_recvs(ctx, fd);
+    epoll_drain_multishot_recv(ctx, fd);
   }
   if ((events & (EPOLLOUT | EPOLLERR | EPOLLHUP)) != 0U) {
     epoll_drain_pending_sends(ctx, fd);
@@ -546,6 +620,7 @@ Result<IoBackend> create_epoll_backend(const IoBackendConfig &config) {
       .return_buf = &epoll_return_buf,
       .submit_read_batch = &epoll_submit_read_batch,
       .submit_recvfrom = &epoll_submit_recvfrom,
+      .submit_recv_multishot = &epoll_submit_recv_multishot,
       .submit_sendto = &epoll_submit_sendto,
       .poll_completions = &epoll_poll_completions,
       .destroy = &epoll_destroy,

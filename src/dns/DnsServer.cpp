@@ -1,9 +1,12 @@
 #include <dns/DnsServer.hpp>
 
+#include <algorithm>
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <cstring>
 #include <string>
+#include <sys/socket.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -142,6 +145,36 @@ Result<std::unique_ptr<DnsServer>> DnsServer::create(const DnsServerConfig &conf
     return std::unexpected(recv_buf_res.error());
   }
 
+  auto wakeup_buf_res = pool_res->acquire();
+  if (!wakeup_buf_res) {
+    (void)backend.unregister_file(backend.ctx, *fh_res);
+    backend.destroy(backend.ctx);
+    ::close(sock_fd);
+    cleanup_resolver();
+    return std::unexpected(wakeup_buf_res.error());
+  }
+
+  std::array<int, 2> wake_fds{-1, -1};
+  if (::socketpair(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, wake_fds.data()) < 0) {
+    const int err = errno;
+    (void)backend.unregister_file(backend.ctx, *fh_res);
+    backend.destroy(backend.ctx);
+    ::close(sock_fd);
+    cleanup_resolver();
+    return std::unexpected(Error{.code = ErrorCode::IoError, .sys_errno = err, .message = "socketpair failed"});
+  }
+
+  auto wake_fh_res = backend.register_file(backend.ctx, wake_fds[0]);
+  if (!wake_fh_res) {
+    ::close(wake_fds[0]);
+    ::close(wake_fds[1]);
+    (void)backend.unregister_file(backend.ctx, *fh_res);
+    backend.destroy(backend.ctx);
+    ::close(sock_fd);
+    cleanup_resolver();
+    return std::unexpected(wake_fh_res.error());
+  }
+
   auto server = std::unique_ptr<DnsServer>(new DnsServer());
   server->config_ = config;
   server->resolver_ = resolver;
@@ -152,10 +185,24 @@ Result<std::unique_ptr<DnsServer>> DnsServer::create(const DnsServerConfig &conf
   server->sock_fd_ = sock_fd;
   server->sock_handle_ = *fh_res;
   server->bound_addr_ = *bound_res;
+  server->wakeup_rx_fd_ = wake_fds[0];
+  server->wakeup_tx_fd_ = wake_fds[1];
+  server->wakeup_handle_ = *wake_fh_res;
+  server->wakeup_buf_ = *wakeup_buf_res;
+  server->wakeup_buf_.len = 64;
   server->recv_buf_ = *recv_buf_res;
 
   if (const auto st = server->post_recv(); !st) {
     return std::unexpected(st.error());
+  }
+  if (const auto st = server->post_wakeup_recv(); !st) {
+    return std::unexpected(st.error());
+  }
+
+  const std::uint32_t num_workers = std::max<std::uint32_t>(1, config.async_workers);
+  server->async_workers_.reserve(num_workers);
+  for (std::uint32_t i = 0; i < num_workers; ++i) {
+    server->async_workers_.emplace_back(&DnsServer::async_worker_loop, server.get());
   }
 
   for (const EncryptedListenerConfig &lcfg : config.encrypted_listeners) {
@@ -169,7 +216,21 @@ Result<std::unique_ptr<DnsServer>> DnsServer::create(const DnsServerConfig &conf
 }
 
 DnsServer::~DnsServer() {
+  {
+    const std::scoped_lock lock(job_mu_);
+    workers_stopping_ = true;
+  }
+  job_cv_.notify_all();
+  for (std::thread &w : async_workers_) {
+    if (w.joinable()) {
+      w.join();
+    }
+  }
+
   if (backend_.ctx != nullptr) {
+    if (wakeup_handle_.valid() && backend_.unregister_file != nullptr) {
+      (void)backend_.unregister_file(backend_.ctx, wakeup_handle_);
+    }
     if (sock_handle_.valid() && backend_.unregister_file != nullptr) {
       (void)backend_.unregister_file(backend_.ctx, sock_handle_);
     }
@@ -179,6 +240,12 @@ DnsServer::~DnsServer() {
   }
   if (resolver_.destroy != nullptr && resolver_.ctx != nullptr) {
     resolver_.destroy(resolver_.ctx);
+  }
+  if (wakeup_rx_fd_ >= 0) {
+    ::close(wakeup_rx_fd_);
+  }
+  if (wakeup_tx_fd_ >= 0) {
+    ::close(wakeup_tx_fd_);
   }
   if (sock_fd_ >= 0) {
     ::close(sock_fd_);
@@ -194,6 +261,71 @@ Status DnsServer::post_recv() {
   }
   recv_armed_ = true;
   return {};
+}
+
+Status DnsServer::post_wakeup_recv() {
+  if (wakeup_armed_) {
+    return {};
+  }
+  if (const auto st = backend_.submit_recvfrom(backend_.ctx, wakeup_handle_, wakeup_buf_, nullptr, kWakeupOpTag); !st) {
+    return st;
+  }
+  wakeup_armed_ = true;
+  return {};
+}
+
+void DnsServer::notify_wakeup() const noexcept {
+  if (wakeup_tx_fd_ < 0) {
+    return;
+  }
+  const std::byte byte{1};
+  (void)::send(wakeup_tx_fd_, &byte, 1, MSG_DONTWAIT | MSG_NOSIGNAL);
+}
+
+void DnsServer::drain_completed_replies() {
+  std::deque<CompletedUdpReply> ready;
+  {
+    const std::scoped_lock lock(reply_mu_);
+    ready.swap(completed_replies_);
+  }
+  for (const CompletedUdpReply &rep : ready) {
+    send_reply(rep.reply_wire, rep.peer);
+  }
+}
+
+void DnsServer::async_worker_loop() {
+  std::vector<std::byte> reply_buf(4096);
+  while (true) {
+    PendingQueryJob job;
+    {
+      std::unique_lock lock(job_mu_);
+      job_cv_.wait(lock, [this] { return workers_stopping_ || !pending_jobs_.empty(); });
+      if (workers_stopping_ && pending_jobs_.empty()) {
+        return;
+      }
+      job = std::move(pending_jobs_.front());
+      pending_jobs_.pop_front();
+    }
+
+    const auto resp_res =
+        resolver_
+            .resolve(resolver_.ctx,
+                     DnsQueryView{.wire = job.query_wire, .client_port = job.peer.port(), .is_tcp = false})
+            .sync_wait();
+    const auto final_res = finalize_resolved_response(job.query_wire, job.question, job.client_ctx, job.snapshot,
+                                                      job.started_at, resp_res, reply_buf);
+    if (final_res && *final_res > 0) {
+      {
+        const std::scoped_lock lock(reply_mu_);
+        completed_replies_.push_back(CompletedUdpReply{
+            .reply_wire =
+                std::vector<std::byte>(reply_buf.begin(), reply_buf.begin() + static_cast<std::ptrdiff_t>(*final_res)),
+            .peer = job.peer,
+        });
+      }
+      notify_wakeup();
+    }
+  }
 }
 
 void DnsServer::send_reply(std::span<const std::byte> reply_wire, const SocketAddr &peer) {
@@ -217,24 +349,12 @@ void DnsServer::send_reply(std::span<const std::byte> reply_wire, const SocketAd
   }
 }
 
-Result<std::size_t> DnsServer::process_query(std::span<const std::byte> query_wire, const SocketAddr &peer,
-                                             std::span<std::byte> response_buf, bool is_tcp) {
-  const auto started_at = std::chrono::steady_clock::now();
-
-  DnsQuestion question{};
-  if (const auto st = parse_dns_query(query_wire, question); !st) {
-    return std::unexpected(st.error());
-  }
-
-  std::shared_ptr<const RuleSnapshot> snapshot;
-  if (rule_store_ != nullptr) {
-    snapshot = rule_store_->load();
-  }
-
-  const ClientContext client_ctx = (client_registry_ != nullptr)
-                                       ? client_registry_->resolve(peer)
-                                       : ClientContext{.ip = IpAddr::from_socket_addr(peer), .name = {}, .tags = {}};
-
+Result<std::size_t> DnsServer::finalize_resolved_response(std::span<const std::byte> query_wire,
+                                                          const DnsQuestion &question, const ClientContext &client_ctx,
+                                                          const std::shared_ptr<const RuleSnapshot> &snapshot,
+                                                          std::chrono::steady_clock::time_point started_at,
+                                                          const Result<DnsResponse> &resp_res,
+                                                          std::span<std::byte> response_buf) const {
   const auto record_obs = [&](MatchAction action, CacheLookupStatus cache_status, bool upstream_error,
                               bool has_rule_loc, std::uint16_t list_idx, std::uint64_t file_offset) {
     NXDROP_TU::record_query_obs(config_, started_at, question, client_ctx,
@@ -248,28 +368,6 @@ Result<std::size_t> DnsServer::process_query(std::span<const std::byte> query_wi
                                 });
   };
 
-  if (snapshot != nullptr) {
-    const MatchQuery mq{.qname = question.qname(), .qtype = question.qtype, .client = &client_ctx};
-    const MatchResult match = snapshot->match(mq);
-    if (match.action == MatchAction::Block) {
-      record_obs(MatchAction::Block, CacheLookupStatus::Miss, false, true, match.list_idx, match.file_offset);
-      return build_blocked_response(query_wire, question, config_.block_mode, response_buf);
-    }
-    if (match.action == MatchAction::Rewrite && match.rewrite.has_value() && match.rewrite->rrtype == 0) {
-      BlockMode mode = config_.block_mode;
-      if (match.rewrite->rcode == kDnsRcodeNxDomain) {
-        mode = BlockMode::NxDomain;
-      } else if (match.rewrite->rcode == kDnsRcodeRefused) {
-        mode = BlockMode::Refused;
-      }
-      record_obs(MatchAction::Rewrite, CacheLookupStatus::Miss, false, true, match.list_idx, match.file_offset);
-      return build_blocked_response(query_wire, question, mode, response_buf);
-    }
-  }
-
-  auto resp_res =
-      resolver_.resolve(resolver_.ctx, DnsQueryView{.wire = query_wire, .client_port = peer.port(), .is_tcp = is_tcp})
-          .sync_wait();
   if (!resp_res) {
     record_obs(MatchAction::Allow, CacheLookupStatus::Miss, true, false, 0, 0);
     return std::unexpected(resp_res.error());
@@ -301,6 +399,61 @@ Result<std::size_t> DnsServer::process_query(std::span<const std::byte> query_wi
   return resp_res->wire.size();
 }
 
+Result<std::size_t> DnsServer::process_query(std::span<const std::byte> query_wire, const SocketAddr &peer,
+                                             std::span<std::byte> response_buf, bool is_tcp) {
+  const auto started_at = std::chrono::steady_clock::now();
+
+  DnsQuestion question{};
+  if (const auto st = parse_dns_query(query_wire, question); !st) {
+    return std::unexpected(st.error());
+  }
+
+  std::shared_ptr<const RuleSnapshot> snapshot;
+  if (rule_store_ != nullptr) {
+    snapshot = rule_store_->load();
+  }
+
+  const ClientContext client_ctx = (client_registry_ != nullptr)
+                                       ? client_registry_->resolve(peer)
+                                       : ClientContext{.ip = IpAddr::from_socket_addr(peer), .name = {}, .tags = {}};
+
+  if (snapshot != nullptr) {
+    const MatchQuery mq{.qname = question.qname(), .qtype = question.qtype, .client = &client_ctx};
+    const MatchResult match = snapshot->match(mq);
+    if (match.action == MatchAction::Block) {
+      NXDROP_TU::record_query_obs(config_, started_at, question, client_ctx,
+                                  NXDROP_TU::QueryObsRecord{.action = MatchAction::Block,
+                                                            .cache_status = CacheLookupStatus::Miss,
+                                                            .upstream_error = false,
+                                                            .has_rule_loc = true,
+                                                            .list_idx = match.list_idx,
+                                                            .file_offset = match.file_offset});
+      return build_blocked_response(query_wire, question, config_.block_mode, response_buf);
+    }
+    if (match.action == MatchAction::Rewrite && match.rewrite.has_value() && match.rewrite->rrtype == 0) {
+      BlockMode mode = config_.block_mode;
+      if (match.rewrite->rcode == kDnsRcodeNxDomain) {
+        mode = BlockMode::NxDomain;
+      } else if (match.rewrite->rcode == kDnsRcodeRefused) {
+        mode = BlockMode::Refused;
+      }
+      NXDROP_TU::record_query_obs(config_, started_at, question, client_ctx,
+                                  NXDROP_TU::QueryObsRecord{.action = MatchAction::Rewrite,
+                                                            .cache_status = CacheLookupStatus::Miss,
+                                                            .upstream_error = false,
+                                                            .has_rule_loc = true,
+                                                            .list_idx = match.list_idx,
+                                                            .file_offset = match.file_offset});
+      return build_blocked_response(query_wire, question, mode, response_buf);
+    }
+  }
+
+  const auto resp_res =
+      resolver_.resolve(resolver_.ctx, DnsQueryView{.wire = query_wire, .client_port = peer.port(), .is_tcp = is_tcp})
+          .sync_wait();
+  return finalize_resolved_response(query_wire, question, client_ctx, snapshot, started_at, resp_res, response_buf);
+}
+
 Result<std::size_t> DnsServer::query_handler_trampoline(void *ctx, std::span<const std::byte> query_wire,
                                                         const SocketAddr &peer, std::span<std::byte> response_buf) {
   auto *server = static_cast<DnsServer *>(ctx);
@@ -308,13 +461,93 @@ Result<std::size_t> DnsServer::query_handler_trampoline(void *ctx, std::span<con
 }
 
 void DnsServer::handle_query(std::span<const std::byte> query_wire, const SocketAddr &peer) {
-  std::array<std::byte, 4096> reply_buf{};
-  if (const auto res = process_query(query_wire, peer, reply_buf, false); res.has_value()) {
-    send_reply(std::span<const std::byte>(reply_buf.data(), *res), peer);
+  const auto started_at = std::chrono::steady_clock::now();
+
+  DnsQuestion question{};
+  if (!parse_dns_query(query_wire, question)) {
+    return;
   }
+
+  std::shared_ptr<const RuleSnapshot> snapshot;
+  if (rule_store_ != nullptr) {
+    snapshot = rule_store_->load();
+  }
+
+  const ClientContext client_ctx = (client_registry_ != nullptr)
+                                       ? client_registry_->resolve(peer)
+                                       : ClientContext{.ip = IpAddr::from_socket_addr(peer), .name = {}, .tags = {}};
+
+  std::array<std::byte, 4096> reply_buf{};
+  if (snapshot != nullptr) {
+    const MatchQuery mq{.qname = question.qname(), .qtype = question.qtype, .client = &client_ctx};
+    const MatchResult match = snapshot->match(mq);
+    if (match.action == MatchAction::Block) {
+      NXDROP_TU::record_query_obs(config_, started_at, question, client_ctx,
+                                  NXDROP_TU::QueryObsRecord{.action = MatchAction::Block,
+                                                            .cache_status = CacheLookupStatus::Miss,
+                                                            .upstream_error = false,
+                                                            .has_rule_loc = true,
+                                                            .list_idx = match.list_idx,
+                                                            .file_offset = match.file_offset});
+      if (const auto res = build_blocked_response(query_wire, question, config_.block_mode, reply_buf);
+          res.has_value()) {
+        send_reply(std::span<const std::byte>(reply_buf.data(), *res), peer);
+      }
+      return;
+    }
+    if (match.action == MatchAction::Rewrite && match.rewrite.has_value() && match.rewrite->rrtype == 0) {
+      BlockMode mode = config_.block_mode;
+      if (match.rewrite->rcode == kDnsRcodeNxDomain) {
+        mode = BlockMode::NxDomain;
+      } else if (match.rewrite->rcode == kDnsRcodeRefused) {
+        mode = BlockMode::Refused;
+      }
+      NXDROP_TU::record_query_obs(config_, started_at, question, client_ctx,
+                                  NXDROP_TU::QueryObsRecord{.action = MatchAction::Rewrite,
+                                                            .cache_status = CacheLookupStatus::Miss,
+                                                            .upstream_error = false,
+                                                            .has_rule_loc = true,
+                                                            .list_idx = match.list_idx,
+                                                            .file_offset = match.file_offset});
+      if (const auto res = build_blocked_response(query_wire, question, mode, reply_buf); res.has_value()) {
+        send_reply(std::span<const std::byte>(reply_buf.data(), *res), peer);
+      }
+      return;
+    }
+  }
+
+  // Fast path: serve cache hits synchronously on the worker loop without thread-pool hop.
+  if (resolver_.try_resolve_cached != nullptr) {
+    const auto cached_res = resolver_.try_resolve_cached(
+        resolver_.ctx, DnsQueryView{.wire = query_wire, .client_port = peer.port(), .is_tcp = false});
+    if (cached_res.has_value()) {
+      if (const auto res =
+              finalize_resolved_response(query_wire, question, client_ctx, snapshot, started_at, cached_res, reply_buf);
+          res.has_value()) {
+        send_reply(std::span<const std::byte>(reply_buf.data(), *res), peer);
+      }
+      return;
+    }
+  }
+
+  // Slow path: dispatch cache misses asynchronously so concurrent UDP queries do not serialize.
+  {
+    const std::scoped_lock lock(job_mu_);
+    pending_jobs_.push_back(PendingQueryJob{
+        .query_wire = std::vector<std::byte>(query_wire.begin(), query_wire.end()),
+        .peer = peer,
+        .started_at = started_at,
+        .question = question,
+        .client_ctx = client_ctx,
+        .snapshot = std::move(snapshot),
+    });
+  }
+  job_cv_.notify_one();
 }
 
 Status DnsServer::poll_once(int timeout_ms) {
+  drain_completed_replies();
+
   std::array<Completion, 16> comps{};
   const auto polled = backend_.poll_completions(backend_.ctx, comps, timeout_ms);
   if (!polled) {
@@ -334,12 +567,19 @@ Status DnsServer::poll_once(int timeout_ms) {
       if (const auto st = post_recv(); !st) {
         return st;
       }
+    } else if (c.user_data == kWakeupOpTag) {
+      wakeup_armed_ = false;
+      drain_completed_replies();
+      if (const auto st = post_wakeup_recv(); !st) {
+        return st;
+      }
     } else if (const auto it = in_flight_sends_.find(c.user_data); it != in_flight_sends_.end()) {
       [[maybe_unused]] const auto rel = pool_.release(it->second);
       in_flight_sends_.erase(it);
     }
   }
 
+  drain_completed_replies();
   return {};
 }
 

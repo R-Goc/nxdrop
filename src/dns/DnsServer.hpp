@@ -1,18 +1,23 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <common/Result.hpp>
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <dns/DnsMessage.hpp>
 #include <io/BufferPool.hpp>
 #include <io/IoBackend.hpp>
 #include <io/SocketUtil.hpp>
 #include <memory>
+#include <mutex>
 #include <obs/Metrics.hpp>
 #include <obs/QueryLog.hpp>
 #include <resolver/ResolverBackend.hpp>
 #include <rules/RuleEngine.hpp>
 #include <span>
+#include <thread>
 #include <transport/EncryptedListener.hpp>
 #include <unordered_map>
 #include <vector>
@@ -30,6 +35,7 @@ struct DnsServerConfig {
   Metrics *metrics{nullptr};
   QueryLog *query_log{nullptr};
   std::size_t worker_id{0};
+  std::uint32_t async_workers{4};
 };
 
 class DnsServer {
@@ -62,13 +68,37 @@ public:
   }
 
 private:
+  struct PendingQueryJob {
+    std::vector<std::byte> query_wire;
+    SocketAddr peer{};
+    std::chrono::steady_clock::time_point started_at;
+    DnsQuestion question{};
+    ClientContext client_ctx{};
+    std::shared_ptr<const RuleSnapshot> snapshot;
+  };
+
+  struct CompletedUdpReply {
+    std::vector<std::byte> reply_wire;
+    SocketAddr peer{};
+  };
+
   DnsServer() = default;
 
   [[nodiscard]] Status post_recv();
+  [[nodiscard]] Status post_wakeup_recv();
+  void notify_wakeup() const noexcept;
+  void drain_completed_replies();
+  void async_worker_loop();
+  [[nodiscard]] Result<std::size_t>
+  finalize_resolved_response(std::span<const std::byte> query_wire, const DnsQuestion &question,
+                             const ClientContext &client_ctx, const std::shared_ptr<const RuleSnapshot> &snapshot,
+                             std::chrono::steady_clock::time_point started_at, const Result<DnsResponse> &resp_res,
+                             std::span<std::byte> response_buf) const;
   void handle_query(std::span<const std::byte> query_wire, const SocketAddr &peer);
   void send_reply(std::span<const std::byte> reply_wire, const SocketAddr &peer);
 
   static constexpr std::uint64_t kRecvOpTag = 1;
+  static constexpr std::uint64_t kWakeupOpTag = 2;
 
   DnsServerConfig config_{};
   ResolverBackend resolver_{};
@@ -81,13 +111,29 @@ private:
   FileHandle sock_handle_{kInvalidFileHandle};
   SocketAddr bound_addr_{};
 
+  int wakeup_rx_fd_{-1};
+  int wakeup_tx_fd_{-1};
+  FileHandle wakeup_handle_{kInvalidFileHandle};
+  BufHandle wakeup_buf_{};
+  bool wakeup_armed_{false};
+
   BufHandle recv_buf_{};
   SocketAddr recv_peer_{};
   bool recv_armed_{false};
 
-  std::uint64_t next_send_tag_{2};
+  std::uint64_t next_send_tag_{3};
   std::unordered_map<std::uint64_t, BufHandle> in_flight_sends_;
   std::vector<std::unique_ptr<EncryptedListener>> encrypted_listeners_;
+
+  std::mutex job_mu_;
+  std::condition_variable job_cv_;
+  bool workers_stopping_{false};
+  std::deque<PendingQueryJob> pending_jobs_;
+
+  std::mutex reply_mu_;
+  std::deque<CompletedUdpReply> completed_replies_;
+
+  std::vector<std::thread> async_workers_;
   std::atomic<bool> stop_requested_{false};
 };
 

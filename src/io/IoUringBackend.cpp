@@ -24,6 +24,7 @@ struct UringBufRing {
 struct UringPendingOp {
   std::uint64_t user_data{0};
   bool is_recvmsg{false};
+  bool is_multishot{false};
   iovec iov{};
   msghdr msg{};
   SocketAddr peer_copy{};
@@ -252,6 +253,42 @@ Status uring_submit_recvfrom(void *raw_ctx, FileHandle sock, BufHandle buf, Sock
   return {};
 }
 
+Status uring_submit_recv_multishot(void *raw_ctx, FileHandle sock, std::uint16_t bgid, std::uint64_t user_data) {
+  auto *ctx = static_cast<IoUringContext *>(raw_ctx);
+  if (!sock.valid() || sock.slot >= ctx->file_slots.size() || ctx->file_slots[sock.slot] < 0) {
+    return std::unexpected(
+        Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "FileHandle not registered"});
+  }
+  if (!ctx->buf_rings.contains(bgid)) {
+    return std::unexpected(
+        Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "unknown buffer group id"});
+  }
+
+  const auto sqe_res = uring_acquire_sqe(ctx);
+  if (!sqe_res) {
+    return std::unexpected(sqe_res.error());
+  }
+
+  const std::uint64_t slot_idx =
+      uring_alloc_op_slot(ctx, UringPendingOp{.user_data = user_data, .is_recvmsg = false, .is_multishot = true});
+  UringPendingOp &op = ctx->op_slots[static_cast<std::size_t>(slot_idx)];
+  op.msg = msghdr{};
+  op.msg.msg_namelen = sizeof(sockaddr_storage);
+
+  io_uring_sqe *sqe = *sqe_res;
+  io_uring_prep_recvmsg_multishot(sqe, static_cast<int>(sock.slot), &op.msg, 0);
+  io_uring_sqe_set_flags(sqe, IOSQE_FIXED_FILE | IOSQE_BUFFER_SELECT);
+  sqe->buf_group = bgid;
+  io_uring_sqe_set_data64(sqe, slot_idx);
+
+  const int rc = io_uring_submit(&ctx->ring);
+  if (rc < 0) {
+    ctx->free_op_slots.push_back(slot_idx);
+    return std::unexpected(Error{.code = ErrorCode::IoError, .sys_errno = -rc, .message = "io_uring_submit failed"});
+  }
+  return {};
+}
+
 Status uring_submit_sendto(void *raw_ctx, FileHandle sock, BufHandle buf, const SocketAddr &peer,
                            std::uint64_t user_data) {
   if (!peer.valid()) {
@@ -305,6 +342,42 @@ Status uring_submit_sendto(void *raw_ctx, FileHandle sock, BufHandle buf, const 
   return {};
 }
 
+Status uring_submit_recv_multishot(void *raw_ctx, FileHandle sock, std::uint16_t bgid, std::uint64_t user_data) {
+  auto *ctx = static_cast<IoUringContext *>(raw_ctx);
+  if (!sock.valid() || sock.slot >= ctx->file_slots.size() || ctx->file_slots[sock.slot] < 0) {
+    return std::unexpected(
+        Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "FileHandle not registered"});
+  }
+  if (!ctx->buf_rings.contains(bgid)) {
+    return std::unexpected(
+        Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "unknown buffer group id"});
+  }
+
+  const auto sqe_res = uring_acquire_sqe(ctx);
+  if (!sqe_res) {
+    return std::unexpected(sqe_res.error());
+  }
+
+  const std::uint64_t slot_idx =
+      uring_alloc_op_slot(ctx, UringPendingOp{.user_data = user_data, .is_recvmsg = false, .is_multishot = true});
+  UringPendingOp &op = ctx->op_slots[static_cast<std::size_t>(slot_idx)];
+  op.msg = msghdr{};
+  op.msg.msg_namelen = sizeof(sockaddr_storage);
+
+  io_uring_sqe *sqe = *sqe_res;
+  io_uring_prep_recvmsg_multishot(sqe, static_cast<int>(sock.slot), &op.msg, 0);
+  io_uring_sqe_set_flags(sqe, IOSQE_FIXED_FILE | IOSQE_BUFFER_SELECT);
+  sqe->buf_group = bgid;
+  io_uring_sqe_set_data64(sqe, slot_idx);
+
+  const int rc = io_uring_submit(&ctx->ring);
+  if (rc < 0) {
+    ctx->free_op_slots.push_back(slot_idx);
+    return std::unexpected(Error{.code = ErrorCode::IoError, .sys_errno = -rc, .message = "io_uring_submit failed"});
+  }
+  return {};
+}
+
 Result<std::size_t> uring_poll_completions(void *raw_ctx, std::span<Completion> out, int timeout_ms) {
   if (out.empty()) {
     return std::size_t{0};
@@ -345,7 +418,10 @@ Result<std::size_t> uring_poll_completions(void *raw_ctx, std::span<Completion> 
       if (op.is_recvmsg && op.peer_out != nullptr) {
         op.peer_out->len = op.msg.msg_namelen;
       }
-      ctx->free_op_slots.push_back(slot_idx);
+      const bool keep_slot = op.is_multishot && ((cqe->flags & IORING_CQE_F_MORE) != 0U);
+      if (!keep_slot) {
+        ctx->free_op_slots.push_back(slot_idx);
+      }
     }
     const std::uint16_t buf_id =
         (cqe->flags & IORING_CQE_F_BUFFER) ? static_cast<std::uint16_t>(cqe->flags >> IORING_CQE_BUFFER_SHIFT) : 0;
@@ -413,6 +489,7 @@ Result<IoBackend> try_create_io_uring_backend(const IoBackendConfig &config) {
       .return_buf = &uring_return_buf,
       .submit_read_batch = &uring_submit_read_batch,
       .submit_recvfrom = &uring_submit_recvfrom,
+      .submit_recv_multishot = &uring_submit_recv_multishot,
       .submit_sendto = &uring_submit_sendto,
       .poll_completions = &uring_poll_completions,
       .destroy = &uring_destroy,

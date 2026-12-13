@@ -22,10 +22,12 @@
 #include <string_view>
 #include <sys/socket.h>
 #include <thread>
+#include <transport/ConnectionPool.hpp>
 #include <transport/DnsTransport.hpp>
 #include <transport/EncryptedListener.hpp>
 #include <transport/UpstreamEndpoint.hpp>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 using namespace nxdrop;
@@ -523,4 +525,183 @@ TEST_CASE("ForwardingResolver RoundRobin, live set_policy, and conditional forwa
   REQUIRE(resolver->policy() == UpstreamPolicy::Parallel);
   resolver->set_policy(UpstreamPolicy::Fastest);
   REQUIRE(resolver->policy() == UpstreamPolicy::Fastest);
+}
+
+TEST_CASE("ConnectionPool reuses persistent TCP, DoT, and DoH connections and reconnects on server restart",
+          "[transport][pool]") {
+  const TlsCredentials creds = NXDROP_TU::generate_ephemeral_self_signed_tls();
+  const auto lo_zero = SocketAddr::from_ipv4("127.0.0.1", 0);
+  REQUIRE(lo_zero.has_value());
+
+  const std::array<TransportProto, 3> protos = {
+      TransportProto::Tcp,
+      TransportProto::DoT,
+      TransportProto::DoH,
+  };
+
+  for (const TransportProto proto : protos) {
+    DYNAMIC_SECTION("Pooled transport " << transport_proto_name(proto)) {
+      NXDROP_TU::MockAnswerHandler mock;
+      const EncryptedListenerConfig lcfg{
+          .proto = proto,
+          .bind_addr = *lo_zero,
+          .reuse_port = true,
+          .tls = (proto == TransportProto::Tcp) ? TlsCredentials{} : creds,
+          .doh_path = "/dns-query",
+          .io_timeout_ms = 2000,
+      };
+      auto listener_res = EncryptedListener::create(lcfg, &NXDROP_TU::MockAnswerHandler::handle, &mock);
+      REQUIRE(listener_res.has_value());
+      auto listener = std::move(*listener_res);
+      const SocketAddr bound = listener->bound_addr();
+
+      std::thread srv_thread([&] { listener->run(); });
+
+      const UpstreamEndpoint ep = UpstreamEndpoint::from_socket_addr(bound, proto, "localhost", "/dns-query", true);
+      auto resolver_res = ForwardingResolver::create(ForwardingResolverConfig{
+          .upstreams = {ep},
+          .upstream_timeout_ms = 2000,
+          .cache_config = DnsCacheConfig{.shard_count = 1, .max_entries_per_shard = 64},
+          .connection_pool_config = ConnectionPoolConfig{.max_idle_per_endpoint = 4, .idle_timeout_ms = 30000},
+      });
+      REQUIRE(resolver_res.has_value());
+      auto resolver = std::move(*resolver_res);
+
+      // Send 3 sequential distinct queries (cache misses) -> 1 connection created, 2 reused.
+      for (int i = 0; i < 3; ++i) {
+        const auto txid = static_cast<std::uint16_t>(0x9000 + i);
+        const auto q = NXDROP_TU::make_query(txid, "pool" + std::to_string(i) + ".example.com");
+        const auto r = resolver->resolve(DnsQueryView{.wire = q}).sync_wait();
+        REQUIRE(r.has_value());
+        DnsHeader hdr{};
+        REQUIRE(parse_dns_header(r->wire, hdr).has_value());
+        REQUIRE(hdr.id == txid);
+      }
+
+      const ConnectionPoolStats mid_stats = resolver->connection_pool_stats();
+      REQUIRE(mid_stats.connections_created == 1);
+      REQUIRE(mid_stats.connections_reused == 2);
+      REQUIRE(mock.hits.load() == 3);
+
+      // Restart the listener on the same bound port to simulate idle peer closure / server restart.
+      listener->stop();
+      srv_thread.join();
+      listener.reset();
+
+      EncryptedListenerConfig restart_cfg = lcfg;
+      restart_cfg.bind_addr = bound;
+      auto listener2_res = EncryptedListener::create(restart_cfg, &NXDROP_TU::MockAnswerHandler::handle, &mock);
+      REQUIRE(listener2_res.has_value());
+      auto listener2 = std::move(*listener2_res);
+      std::thread srv_thread2([&] { listener2->run(); });
+
+      // 4th query transparently discards the stale pooled connection and reconnects once.
+      const auto q4 = NXDROP_TU::make_query(0x9003, "reconnect.example.com");
+      const auto r4 = resolver->resolve(DnsQueryView{.wire = q4}).sync_wait();
+      REQUIRE(r4.has_value());
+      DnsHeader hdr4{};
+      REQUIRE(parse_dns_header(r4->wire, hdr4).has_value());
+      REQUIRE(hdr4.id == 0x9003);
+
+      const ConnectionPoolStats after_stats = resolver->connection_pool_stats();
+      REQUIRE(after_stats.connections_created == 2);
+      REQUIRE(after_stats.reconnect_retries == 1);
+      REQUIRE(mock.hits.load() == 4);
+
+      listener2->stop();
+      srv_thread2.join();
+    }
+  }
+}
+
+TEST_CASE("DnsServer dispatches UDP cache misses asynchronously without blocking concurrent queries",
+          "[dns][server][async]") {
+  const auto lo_zero = SocketAddr::from_ipv4("127.0.0.1", 0);
+  REQUIRE(lo_zero.has_value());
+
+  NXDROP_TU::MockUdpUpstream slow_up({198, 51, 100, 99}, 250);
+  NXDROP_TU::MockUdpUpstream fast_up({198, 51, 100, 88}, 0);
+
+  auto resolver_res = create_forwarding_resolver(ForwardingResolverConfig{
+      .upstreams = {fast_up.addr},
+      .upstream_timeout_ms = 2000,
+      .cache_config = DnsCacheConfig{},
+      .conditional_rules =
+          {
+              ConditionalRule{.domain_suffix = ".slow.example", .upstreams = {slow_up.addr}},
+          },
+  });
+  REQUIRE(resolver_res.has_value());
+
+  RuleStore rule_store;
+  RuleCompiler compiler;
+  compiler.add_list("||blocked.example^\n", 0);
+  rule_store.publish(compiler.build(1));
+
+  auto server_res = DnsServer::create(
+      DnsServerConfig{
+          .bind_addr = *lo_zero,
+          .reuse_port = true,
+          .block_mode = BlockMode::NullIp,
+          .io_config =
+              IoBackendConfig{.max_files = 32, .queue_depth = 64, .disk_io_threads = 1, .prefer_io_uring = false},
+          .async_workers = 4,
+      },
+      *resolver_res, &rule_store);
+  REQUIRE(server_res.has_value());
+  auto server = std::move(*server_res);
+  const SocketAddr server_addr = server->bound_addr();
+
+  std::thread srv_thread([&] { server->run(); });
+
+  const int slow_sock = ::socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+  const int fast_sock = ::socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+  const int blk_sock = ::socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+  REQUIRE(slow_sock >= 0);
+  REQUIRE(fast_sock >= 0);
+  REQUIRE(blk_sock >= 0);
+
+  const auto q_slow = NXDROP_TU::make_query(0xA101, "wait.slow.example");
+  const auto q_fast = NXDROP_TU::make_query(0xA102, "quick.example.com");
+  const auto q_blk = NXDROP_TU::make_query(0xA103, "blocked.example");
+
+  const auto t0 = std::chrono::steady_clock::now();
+  REQUIRE(::sendto(slow_sock, q_slow.data(), q_slow.size(), 0, server_addr.raw(), server_addr.len) ==
+          static_cast<ssize_t>(q_slow.size()));
+  // Give the server loop a brief moment to accept q_slow before sending q_fast and q_blk.
+  std::this_thread::sleep_for(std::chrono::milliseconds(15));
+  REQUIRE(::sendto(fast_sock, q_fast.data(), q_fast.size(), 0, server_addr.raw(), server_addr.len) ==
+          static_cast<ssize_t>(q_fast.size()));
+  REQUIRE(::sendto(blk_sock, q_blk.data(), q_blk.size(), 0, server_addr.raw(), server_addr.len) ==
+          static_cast<ssize_t>(q_blk.size()));
+
+  const auto recv_with_timeout = [](int fd, int timeout_ms) {
+    pollfd pfd{};
+    pfd.fd = fd;
+    pfd.events = POLLIN;
+    REQUIRE(::poll(&pfd, 1, timeout_ms) == 1);
+    std::array<std::byte, 4096> buf{};
+    const ssize_t n = ::recvfrom(fd, buf.data(), buf.size(), 0, nullptr, nullptr);
+    REQUIRE(std::cmp_greater_equal(n, kDnsHeaderSize));
+    return std::vector<std::byte>(buf.begin(), buf.begin() + n);
+  };
+
+  // Both fast and blocked queries must complete well before slow_up's 250ms delay.
+  const auto r_blk = recv_with_timeout(blk_sock, 150);
+  const auto r_fast = recv_with_timeout(fast_sock, 150);
+  const auto fast_elapsed_ms =
+      std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+  REQUIRE(fast_elapsed_ms < 180);
+  REQUIRE(std::to_integer<std::uint8_t>(r_blk.back()) == 0);
+  REQUIRE(std::to_integer<std::uint8_t>(r_fast.back()) == 88);
+
+  // Slow query also completes cleanly.
+  const auto r_slow = recv_with_timeout(slow_sock, 1000);
+  REQUIRE(std::to_integer<std::uint8_t>(r_slow.back()) == 99);
+
+  ::close(slow_sock);
+  ::close(fast_sock);
+  ::close(blk_sock);
+  server->stop();
+  srv_thread.join();
 }

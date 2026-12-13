@@ -27,6 +27,7 @@ struct ResolverBackend {
   void (*destroy)(void *ctx) = nullptr;
   void *ctx = nullptr;
   const char *name = nullptr;
+  Result<DnsResponse> (*try_resolve_cached)(void *ctx, DnsQueryView query) = nullptr;
 };
 
 } // namespace nxdrop

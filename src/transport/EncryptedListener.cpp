@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstring>
@@ -19,6 +20,7 @@
 #include <string>
 #include <string_view>
 #include <sys/socket.h>
+#include <thread>
 #include <transport/DnsTransport.hpp>
 #include <unistd.h>
 #include <unordered_map>
@@ -88,27 +90,29 @@ using Nghttp2SessionPtr = std::unique_ptr<nghttp2_session, Nghttp2SessionDeleter
   return ms > 0 ? static_cast<int>(ms) : 1;
 }
 
-[[nodiscard]] Status poll_fd(int fd, std::int16_t events, Clock::time_point deadline) {
-  while (true) {
+[[nodiscard]] Status poll_fd(int fd, std::int16_t events, Clock::time_point deadline,
+                             const std::atomic<bool> &stop_requested) {
+  while (!stop_requested.load(std::memory_order_relaxed)) {
     const int rem = remaining_ms_until(deadline);
     if (rem <= 0) {
       return std::unexpected(Error{.code = ErrorCode::WouldBlock, .sys_errno = ETIMEDOUT, .message = "I/O timeout"});
     }
+    const int slice_ms = std::min(rem, 20);
     pollfd pfd{};
     pfd.fd = fd;
     pfd.events = events;
-    const int rc = ::poll(&pfd, 1, rem);
+    const int rc = ::poll(&pfd, 1, slice_ms);
     if (rc < 0) {
       if (errno == EINTR) {
         continue;
       }
       return std::unexpected(Error{.code = ErrorCode::IoError, .sys_errno = errno, .message = "poll failed"});
     }
-    if (rc == 0) {
-      return std::unexpected(Error{.code = ErrorCode::WouldBlock, .sys_errno = ETIMEDOUT, .message = "I/O timeout"});
+    if (rc > 0) {
+      return {};
     }
-    return {};
   }
+  return std::unexpected(Error{.code = ErrorCode::Closed, .sys_errno = 0, .message = "listener stopping"});
 }
 
 [[nodiscard]] Result<int> create_tcp_listen_socket(const SocketAddr &bind_addr, bool reuse_port) {
@@ -234,7 +238,8 @@ int alpn_select_cb(SSL * /*ssl*/, const unsigned char **out, unsigned char *outl
   return ctx;
 }
 
-[[nodiscard]] Status tcp_read_exact(int fd, std::span<std::byte> dst, Clock::time_point deadline) {
+[[nodiscard]] Status tcp_read_exact(int fd, std::span<std::byte> dst, Clock::time_point deadline,
+                                    const std::atomic<bool> &stop_requested) {
   std::size_t off = 0;
   while (off < dst.size()) {
     const ssize_t n = ::recv(fd, dst.data() + off, dst.size() - off, 0);
@@ -249,7 +254,7 @@ int alpn_select_cb(SSL * /*ssl*/, const unsigned char **out, unsigned char *outl
       continue;
     }
     if (errno == EAGAIN || errno == EWOULDBLOCK) {
-      if (const auto st = poll_fd(fd, POLLIN, deadline); !st) {
+      if (const auto st = poll_fd(fd, POLLIN, deadline, stop_requested); !st) {
         return st;
       }
       continue;
@@ -259,7 +264,8 @@ int alpn_select_cb(SSL * /*ssl*/, const unsigned char **out, unsigned char *outl
   return {};
 }
 
-[[nodiscard]] Status tcp_write_all(int fd, std::span<const std::byte> data, Clock::time_point deadline) {
+[[nodiscard]] Status tcp_write_all(int fd, std::span<const std::byte> data, Clock::time_point deadline,
+                                   const std::atomic<bool> &stop_requested) {
   std::size_t off = 0;
   while (off < data.size()) {
     const ssize_t n = ::send(fd, data.data() + off, data.size() - off, MSG_NOSIGNAL);
@@ -271,7 +277,7 @@ int alpn_select_cb(SSL * /*ssl*/, const unsigned char **out, unsigned char *outl
       continue;
     }
     if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-      if (const auto st = poll_fd(fd, POLLOUT, deadline); !st) {
+      if (const auto st = poll_fd(fd, POLLOUT, deadline, stop_requested); !st) {
         return st;
       }
       continue;
@@ -281,30 +287,33 @@ int alpn_select_cb(SSL * /*ssl*/, const unsigned char **out, unsigned char *outl
   return {};
 }
 
-[[nodiscard]] Status ssl_wait_io(int fd, int ssl_err, Clock::time_point deadline) {
+[[nodiscard]] Status ssl_wait_io(int fd, int ssl_err, Clock::time_point deadline,
+                                 const std::atomic<bool> &stop_requested) {
   if (ssl_err == SSL_ERROR_WANT_READ) {
-    return poll_fd(fd, POLLIN, deadline);
+    return poll_fd(fd, POLLIN, deadline, stop_requested);
   }
   if (ssl_err == SSL_ERROR_WANT_WRITE) {
-    return poll_fd(fd, POLLOUT, deadline);
+    return poll_fd(fd, POLLOUT, deadline, stop_requested);
   }
   return std::unexpected(Error{.code = ErrorCode::IoError, .sys_errno = 0, .message = "TLS error"});
 }
 
-[[nodiscard]] Status ssl_accept_loop(SSL *ssl, int fd, Clock::time_point deadline) {
+[[nodiscard]] Status ssl_accept_loop(SSL *ssl, int fd, Clock::time_point deadline,
+                                     const std::atomic<bool> &stop_requested) {
   while (true) {
     const int rc = SSL_accept(ssl);
     if (rc == 1) {
       return {};
     }
     const int err = SSL_get_error(ssl, rc);
-    if (const auto st = ssl_wait_io(fd, err, deadline); !st) {
+    if (const auto st = ssl_wait_io(fd, err, deadline, stop_requested); !st) {
       return st;
     }
   }
 }
 
-[[nodiscard]] Status ssl_read_exact(SSL *ssl, int fd, std::span<std::byte> dst, Clock::time_point deadline) {
+[[nodiscard]] Status ssl_read_exact(SSL *ssl, int fd, std::span<std::byte> dst, Clock::time_point deadline,
+                                    const std::atomic<bool> &stop_requested) {
   std::size_t off = 0;
   while (off < dst.size()) {
     const int n = SSL_read(ssl, dst.data() + off, static_cast<int>(dst.size() - off));
@@ -316,14 +325,15 @@ int alpn_select_cb(SSL * /*ssl*/, const unsigned char **out, unsigned char *outl
     if (err == SSL_ERROR_ZERO_RETURN) {
       return std::unexpected(Error{.code = ErrorCode::Closed, .sys_errno = 0, .message = "TLS peer closed"});
     }
-    if (const auto st = ssl_wait_io(fd, err, deadline); !st) {
+    if (const auto st = ssl_wait_io(fd, err, deadline, stop_requested); !st) {
       return st;
     }
   }
   return {};
 }
 
-[[nodiscard]] Status ssl_write_all(SSL *ssl, int fd, std::span<const std::byte> data, Clock::time_point deadline) {
+[[nodiscard]] Status ssl_write_all(SSL *ssl, int fd, std::span<const std::byte> data, Clock::time_point deadline,
+                                   const std::atomic<bool> &stop_requested) {
   std::size_t off = 0;
   while (off < data.size()) {
     const int n = SSL_write(ssl, data.data() + off, static_cast<int>(data.size() - off));
@@ -332,7 +342,7 @@ int alpn_select_cb(SSL * /*ssl*/, const unsigned char **out, unsigned char *outl
       continue;
     }
     const int err = SSL_get_error(ssl, n);
-    if (const auto st = ssl_wait_io(fd, err, deadline); !st) {
+    if (const auto st = ssl_wait_io(fd, err, deadline, stop_requested); !st) {
       return st;
     }
   }
@@ -340,71 +350,80 @@ int alpn_select_cb(SSL * /*ssl*/, const unsigned char **out, unsigned char *outl
 }
 
 void handle_tcp_client(int client_fd, const SocketAddr &peer, DnsQueryHandlerFn handler, void *handler_ctx,
-                       int timeout_ms) {
-  const auto deadline = Clock::now() + std::chrono::milliseconds(timeout_ms);
-  std::array<std::byte, 2> len_buf{};
-  if (!tcp_read_exact(client_fd, len_buf, deadline)) {
-    return;
-  }
-  const std::size_t qlen = (static_cast<std::size_t>(std::to_integer<std::uint8_t>(len_buf[0])) << 8U) |
-                           static_cast<std::size_t>(std::to_integer<std::uint8_t>(len_buf[1]));
-  if (qlen == 0 || qlen > kMaxDnsMessageSize) {
-    return;
-  }
-  std::vector<std::byte> query(qlen);
-  if (!tcp_read_exact(client_fd, query, deadline)) {
-    return;
-  }
-
+                       int timeout_ms, const std::atomic<bool> &stop_requested) {
   std::vector<std::byte> resp_buf(4096);
-  const auto resp_res = handler(handler_ctx, query, peer, resp_buf);
-  if (!resp_res || *resp_res == 0 || *resp_res > kMaxDnsMessageSize) {
-    return;
-  }
+  while (!stop_requested.load(std::memory_order_relaxed)) {
+    const auto deadline = Clock::now() + std::chrono::milliseconds(timeout_ms);
+    std::array<std::byte, 2> len_buf{};
+    if (!tcp_read_exact(client_fd, len_buf, deadline, stop_requested)) {
+      return;
+    }
+    const std::size_t qlen = (static_cast<std::size_t>(std::to_integer<std::uint8_t>(len_buf[0])) << 8U) |
+                             static_cast<std::size_t>(std::to_integer<std::uint8_t>(len_buf[1]));
+    if (qlen == 0 || qlen > kMaxDnsMessageSize) {
+      return;
+    }
+    std::vector<std::byte> query(qlen);
+    if (!tcp_read_exact(client_fd, query, deadline, stop_requested)) {
+      return;
+    }
 
-  std::vector<std::byte> frame(2 + *resp_res);
-  frame[0] = static_cast<std::byte>((*resp_res >> 8U) & 0xFFU);
-  frame[1] = static_cast<std::byte>(*resp_res & 0xFFU);
-  std::memcpy(frame.data() + 2, resp_buf.data(), *resp_res);
-  [[maybe_unused]] const auto write_st = tcp_write_all(client_fd, frame, deadline);
+    const auto resp_res = handler(handler_ctx, query, peer, resp_buf);
+    if (!resp_res || *resp_res == 0 || *resp_res > kMaxDnsMessageSize) {
+      return;
+    }
+
+    std::vector<std::byte> frame(2 + *resp_res);
+    frame[0] = static_cast<std::byte>((*resp_res >> 8U) & 0xFFU);
+    frame[1] = static_cast<std::byte>(*resp_res & 0xFFU);
+    std::memcpy(frame.data() + 2, resp_buf.data(), *resp_res);
+    if (!tcp_write_all(client_fd, frame, deadline, stop_requested)) {
+      return;
+    }
+  }
 }
 
 void handle_dot_client(int client_fd, const SocketAddr &peer, SSL_CTX *ssl_ctx, DnsQueryHandlerFn handler,
-                       void *handler_ctx, int timeout_ms) {
-  const auto deadline = Clock::now() + std::chrono::milliseconds(timeout_ms);
+                       void *handler_ctx, int timeout_ms, const std::atomic<bool> &stop_requested) {
+  const auto hs_deadline = Clock::now() + std::chrono::milliseconds(timeout_ms);
   const SslPtr ssl(SSL_new(ssl_ctx));
   if (!ssl || SSL_set_fd(ssl.get(), client_fd) != 1) {
     return;
   }
-  if (!ssl_accept_loop(ssl.get(), client_fd, deadline)) {
-    return;
-  }
-
-  std::array<std::byte, 2> len_buf{};
-  if (!ssl_read_exact(ssl.get(), client_fd, len_buf, deadline)) {
-    return;
-  }
-  const std::size_t qlen = (static_cast<std::size_t>(std::to_integer<std::uint8_t>(len_buf[0])) << 8U) |
-                           static_cast<std::size_t>(std::to_integer<std::uint8_t>(len_buf[1]));
-  if (qlen == 0 || qlen > kMaxDnsMessageSize) {
-    return;
-  }
-  std::vector<std::byte> query(qlen);
-  if (!ssl_read_exact(ssl.get(), client_fd, query, deadline)) {
+  if (!ssl_accept_loop(ssl.get(), client_fd, hs_deadline, stop_requested)) {
     return;
   }
 
   std::vector<std::byte> resp_buf(4096);
-  const auto resp_res = handler(handler_ctx, query, peer, resp_buf);
-  if (!resp_res || *resp_res == 0 || *resp_res > kMaxDnsMessageSize) {
-    return;
-  }
+  while (!stop_requested.load(std::memory_order_relaxed)) {
+    const auto deadline = Clock::now() + std::chrono::milliseconds(timeout_ms);
+    std::array<std::byte, 2> len_buf{};
+    if (!ssl_read_exact(ssl.get(), client_fd, len_buf, deadline, stop_requested)) {
+      break;
+    }
+    const std::size_t qlen = (static_cast<std::size_t>(std::to_integer<std::uint8_t>(len_buf[0])) << 8U) |
+                             static_cast<std::size_t>(std::to_integer<std::uint8_t>(len_buf[1]));
+    if (qlen == 0 || qlen > kMaxDnsMessageSize) {
+      break;
+    }
+    std::vector<std::byte> query(qlen);
+    if (!ssl_read_exact(ssl.get(), client_fd, query, deadline, stop_requested)) {
+      break;
+    }
 
-  std::vector<std::byte> frame(2 + *resp_res);
-  frame[0] = static_cast<std::byte>((*resp_res >> 8U) & 0xFFU);
-  frame[1] = static_cast<std::byte>(*resp_res & 0xFFU);
-  std::memcpy(frame.data() + 2, resp_buf.data(), *resp_res);
-  [[maybe_unused]] const auto write_st = ssl_write_all(ssl.get(), client_fd, frame, deadline);
+    const auto resp_res = handler(handler_ctx, query, peer, resp_buf);
+    if (!resp_res || *resp_res == 0 || *resp_res > kMaxDnsMessageSize) {
+      break;
+    }
+
+    std::vector<std::byte> frame(2 + *resp_res);
+    frame[0] = static_cast<std::byte>((*resp_res >> 8U) & 0xFFU);
+    frame[1] = static_cast<std::byte>(*resp_res & 0xFFU);
+    std::memcpy(frame.data() + 2, resp_buf.data(), *resp_res);
+    if (!ssl_write_all(ssl.get(), client_fd, frame, deadline, stop_requested)) {
+      break;
+    }
+  }
   SSL_shutdown(ssl.get());
 }
 
@@ -520,14 +539,21 @@ int doh_srv_frame_recv_cb(nghttp2_session *session, const nghttp2_frame *frame, 
   return 0;
 }
 
+int doh_srv_stream_close_cb(nghttp2_session * /*session*/, std::int32_t stream_id, std::uint32_t /*error_code*/,
+                            void *user_data) {
+  auto *st = static_cast<DohServerState *>(user_data);
+  st->streams.erase(stream_id);
+  return 0;
+}
+
 void handle_doh_client(int client_fd, const SocketAddr &peer, SSL_CTX *ssl_ctx, DnsQueryHandlerFn handler,
-                       void *handler_ctx, int timeout_ms) {
-  const auto deadline = Clock::now() + std::chrono::milliseconds(timeout_ms);
+                       void *handler_ctx, int timeout_ms, const std::atomic<bool> &stop_requested) {
+  auto deadline = Clock::now() + std::chrono::milliseconds(timeout_ms);
   const SslPtr ssl(SSL_new(ssl_ctx));
   if (!ssl || SSL_set_fd(ssl.get(), client_fd) != 1) {
     return;
   }
-  if (!ssl_accept_loop(ssl.get(), client_fd, deadline)) {
+  if (!ssl_accept_loop(ssl.get(), client_fd, deadline, stop_requested)) {
     return;
   }
 
@@ -538,6 +564,7 @@ void handle_doh_client(int client_fd, const SocketAddr &peer, SSL_CTX *ssl_ctx, 
   nghttp2_session_callbacks_set_send_callback2(cbs, &doh_srv_send_cb);
   nghttp2_session_callbacks_set_on_data_chunk_recv_callback(cbs, &doh_srv_data_cb);
   nghttp2_session_callbacks_set_on_frame_recv_callback(cbs, &doh_srv_frame_recv_cb);
+  nghttp2_session_callbacks_set_on_stream_close_callback(cbs, &doh_srv_stream_close_cb);
 
   DohServerState st;
   st.ssl = ssl.get();
@@ -555,22 +582,26 @@ void handle_doh_client(int client_fd, const SocketAddr &peer, SSL_CTX *ssl_ctx, 
   (void)nghttp2_submit_settings(session.get(), NGHTTP2_FLAG_NONE, nullptr, 0);
 
   std::array<std::uint8_t, 8192> io_buf{};
-  while (true) {
-    if (nghttp2_session_want_write(session.get()) != 0 && nghttp2_session_send(session.get()) != 0) {
-      break;
+  while (!stop_requested.load(std::memory_order_relaxed)) {
+    if (nghttp2_session_want_write(session.get()) != 0) {
+      if (nghttp2_session_send(session.get()) != 0) {
+        break;
+      }
+      deadline = Clock::now() + std::chrono::milliseconds(timeout_ms);
     }
-    if (st.responded && nghttp2_session_want_write(session.get()) == 0) {
+    if (nghttp2_session_want_read(session.get()) == 0 && nghttp2_session_want_write(session.get()) == 0) {
       break;
     }
     if (SSL_pending(ssl.get()) == 0) {
       const auto events = static_cast<std::int16_t>(
           POLLIN | ((st.want_ssl_write || nghttp2_session_want_write(session.get()) != 0) ? POLLOUT : 0));
-      if (!poll_fd(client_fd, events, deadline)) {
+      if (!poll_fd(client_fd, events, deadline, stop_requested)) {
         break;
       }
     }
     const int n = SSL_read(ssl.get(), io_buf.data(), static_cast<int>(io_buf.size()));
     if (n > 0) {
+      deadline = Clock::now() + std::chrono::milliseconds(timeout_ms);
       if (nghttp2_session_mem_recv2(session.get(), io_buf.data(), static_cast<std::size_t>(n)) < 0) {
         break;
       }
@@ -588,7 +619,7 @@ void handle_doh_client(int client_fd, const SocketAddr &peer, SSL_CTX *ssl_ctx, 
   pollfd drain_pfd{};
   drain_pfd.fd = client_fd;
   drain_pfd.events = POLLIN;
-  if (::poll(&drain_pfd, 1, 50) > 0) {
+  if (::poll(&drain_pfd, 1, 20) > 0) {
     (void)SSL_read(ssl.get(), io_buf.data(), static_cast<int>(io_buf.size()));
   }
 }
@@ -1041,6 +1072,11 @@ accept_quic_session(TransportProto proto, int udp_fd, const SocketAddr &local_ad
 } // namespace
 
 struct EncryptedListener::Impl {
+  struct ClientWorker {
+    std::atomic<bool> finished{false};
+    std::thread worker;
+  };
+
   EncryptedListenerConfig config;
   DnsQueryHandlerFn handler{nullptr};
   void *handler_ctx{nullptr};
@@ -1048,30 +1084,63 @@ struct EncryptedListener::Impl {
   SocketAddr bound_addr{};
   NXDROP_TU::SslCtxPtr ssl_ctx;
   std::vector<std::unique_ptr<NXDROP_TU::QuicServerSession>> quic_sessions;
+  std::vector<std::unique_ptr<ClientWorker>> client_workers;
   std::atomic<bool> stop_requested{false};
 
+  void reap_finished_workers() {
+    std::erase_if(client_workers, [](const auto &w) {
+      if (!w || !w->finished.load(std::memory_order_acquire)) {
+        return false;
+      }
+      if (w->worker.joinable()) {
+        w->worker.join();
+      }
+      return true;
+    });
+  }
+
+  void join_all_workers() {
+    for (auto &w : client_workers) {
+      if (w && w->worker.joinable()) {
+        w->worker.join();
+      }
+    }
+    client_workers.clear();
+  }
+
   ~Impl() {
+    stop_requested.store(true, std::memory_order_relaxed);
+    join_all_workers();
     quic_sessions.clear();
     if (listen_fd >= 0) {
       ::close(listen_fd);
     }
   }
 
-  void handle_tcp_accept() const {
+  void handle_tcp_accept() {
+    reap_finished_workers();
     SocketAddr peer{};
     peer.len = sizeof(peer.storage);
     const int client_fd = ::accept4(listen_fd, peer.raw(), &peer.len, SOCK_NONBLOCK | SOCK_CLOEXEC);
     if (client_fd < 0) {
       return;
     }
-    const NXDROP_TU::FdGuard guard(client_fd);
-    if (config.proto == TransportProto::Tcp) {
-      NXDROP_TU::handle_tcp_client(guard.fd, peer, handler, handler_ctx, config.io_timeout_ms);
-    } else if (config.proto == TransportProto::DoT) {
-      NXDROP_TU::handle_dot_client(guard.fd, peer, ssl_ctx.get(), handler, handler_ctx, config.io_timeout_ms);
-    } else if (config.proto == TransportProto::DoH) {
-      NXDROP_TU::handle_doh_client(guard.fd, peer, ssl_ctx.get(), handler, handler_ctx, config.io_timeout_ms);
-    }
+    auto cw = std::make_unique<ClientWorker>();
+    auto *cw_ptr = cw.get();
+    cw->worker = std::thread([this, cw_ptr, client_fd, peer] {
+      const NXDROP_TU::FdGuard guard(client_fd);
+      if (config.proto == TransportProto::Tcp) {
+        NXDROP_TU::handle_tcp_client(guard.fd, peer, handler, handler_ctx, config.io_timeout_ms, stop_requested);
+      } else if (config.proto == TransportProto::DoT) {
+        NXDROP_TU::handle_dot_client(guard.fd, peer, ssl_ctx.get(), handler, handler_ctx, config.io_timeout_ms,
+                                     stop_requested);
+      } else if (config.proto == TransportProto::DoH) {
+        NXDROP_TU::handle_doh_client(guard.fd, peer, ssl_ctx.get(), handler, handler_ctx, config.io_timeout_ms,
+                                     stop_requested);
+      }
+      cw_ptr->finished.store(true, std::memory_order_release);
+    });
+    client_workers.push_back(std::move(cw));
   }
 
   [[nodiscard]] NXDROP_TU::QuicServerSession *
@@ -1224,6 +1293,7 @@ void EncryptedListener::run() {
       break;
     }
   }
+  impl_->join_all_workers();
 }
 
 void EncryptedListener::stop() noexcept { impl_->stop_requested.store(true, std::memory_order_relaxed); }

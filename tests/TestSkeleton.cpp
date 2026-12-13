@@ -10,14 +10,17 @@
 #include <fcntl.h>
 #include <io/BufferPool.hpp>
 #include <io/IoBackend.hpp>
+#include <io/SocketUtil.hpp>
 #include <memory>
 #include <resolver/ResolverBackend.hpp>
 #include <rules/RuleEngine.hpp>
 #include <string>
 #include <string_view>
+#include <sys/socket.h>
 #include <unistd.h>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 using namespace nxdrop;
 
@@ -35,6 +38,33 @@ Task<void> nested_void(int &out) {
   const int val = co_await nested_compute(5);
   out = val;
   co_return;
+}
+
+Result<int> checked_double(int x) {
+  if (x < 0) {
+    return std::unexpected(Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "negative input"});
+  }
+  return x * 2;
+}
+
+Status check_limit(int x) {
+  if (x > 100) {
+    return std::unexpected(Error{.code = ErrorCode::ResourceExhausted, .sys_errno = 0, .message = "limit exceeded"});
+  }
+  return {};
+}
+
+Task<Result<int>> try_await_pipeline(int input, bool &reached_after_error) {
+  const int doubled = co_await checked_double(input);
+  co_await check_limit(doubled);
+  reached_after_error = true;
+  co_return doubled + 1;
+}
+
+Task<Result<int>> nested_try_await(int input, bool &reached_after_error) {
+  const Result<int> inner = co_await try_await_pipeline(input, reached_after_error);
+  const int val = co_await inner;
+  co_return val * 10;
 }
 
 } // namespace
@@ -256,4 +286,111 @@ TEST_CASE("RuleStore publishes and loads immutable snapshots atomically", "[rule
 
   // Old reader still observes the immutable initial snapshot.
   REQUIRE(initial->generation == 0);
+}
+
+TEST_CASE("Task<Result<T>> TryAwaiter unwraps values and short-circuits errors with zero heap fallbacks", "[coro]") {
+#ifdef NXDROP_ENABLE_SLAB_STATS
+  SlabAllocator &slab = SlabAllocator::current();
+  slab.reset_stats();
+#endif
+
+  {
+    bool reached = false;
+    auto ok_task = nested_try_await(21, reached);
+    const auto res = ok_task.sync_wait();
+    REQUIRE(res.has_value());
+    REQUIRE(*res == 430);
+    REQUIRE(reached);
+  }
+
+  {
+    bool reached = false;
+    auto err_task = nested_try_await(-5, reached);
+    const auto res = err_task.sync_wait();
+    REQUIRE_FALSE(res.has_value());
+    REQUIRE(res.error().code == ErrorCode::InvalidArgument);
+    REQUIRE_FALSE(reached);
+  }
+
+  {
+    bool reached = false;
+    auto status_err_task = try_await_pipeline(60, reached);
+    const auto res = status_err_task.sync_wait();
+    REQUIRE_FALSE(res.has_value());
+    REQUIRE(res.error().code == ErrorCode::ResourceExhausted);
+    REQUIRE_FALSE(reached);
+  }
+
+#ifdef NXDROP_ENABLE_SLAB_STATS
+  const SlabStats stats = slab.stats();
+  REQUIRE(stats.heap_fallbacks == 0);
+  REQUIRE(stats.slab_allocs >= 5);
+  REQUIRE(stats.slab_frees == stats.slab_allocs);
+  REQUIRE(stats.in_use == 0);
+#endif
+}
+
+TEST_CASE("IoBackend submit_recv_multishot receives UDP datagrams into provided buffer ring", "[io][backend]") {
+  const auto lo_zero = SocketAddr::from_ipv4("127.0.0.1", 0);
+  REQUIRE(lo_zero.has_value());
+
+  const auto rx_fd_res = create_udp_socket(*lo_zero, false);
+  REQUIRE(rx_fd_res.has_value());
+  const int rx_fd = *rx_fd_res;
+  const auto rx_addr_res = get_bound_addr(rx_fd);
+  REQUIRE(rx_addr_res.has_value());
+
+  const int tx_fd = ::socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+  REQUIRE(tx_fd >= 0);
+
+  auto backend_res = select_io_backend(IoBackendConfig{
+      .max_files = 16,
+      .queue_depth = 32,
+      .disk_io_threads = 1,
+      .prefer_io_uring = false,
+  });
+  REQUIRE(backend_res.has_value());
+  IoBackend backend = *backend_res;
+  REQUIRE(backend.submit_recv_multishot != nullptr);
+
+  constexpr std::uint16_t kBgid = 7;
+  constexpr std::uint32_t kBufSize = 256;
+  constexpr std::uint32_t kBufCount = 4;
+  std::vector<std::byte> ring_storage(static_cast<std::size_t>(kBufSize) * kBufCount);
+  REQUIRE(backend.register_buf_ring(backend.ctx, kBgid, ring_storage, kBufSize, kBufCount).has_value());
+
+  const auto fh_res = backend.register_file(backend.ctx, rx_fd);
+  REQUIRE(fh_res.has_value());
+  REQUIRE(backend.submit_recv_multishot(backend.ctx, *fh_res, kBgid, 0xBEEF).has_value());
+
+  const std::string_view msg1 = "hello-multishot-1";
+  const std::string_view msg2 = "hello-multishot-2";
+  REQUIRE(::sendto(tx_fd, msg1.data(), msg1.size(), 0, rx_addr_res->raw(), rx_addr_res->len) ==
+          static_cast<ssize_t>(msg1.size()));
+  REQUIRE(::sendto(tx_fd, msg2.data(), msg2.size(), 0, rx_addr_res->raw(), rx_addr_res->len) ==
+          static_cast<ssize_t>(msg2.size()));
+
+  std::vector<std::string> received;
+  std::array<Completion, 8> comps{};
+  for (int attempt = 0; attempt < 20 && received.size() < 2; ++attempt) {
+    const auto polled = backend.poll_completions(backend.ctx, comps, 100);
+    REQUIRE(polled.has_value());
+    for (std::size_t i = 0; i < *polled; ++i) {
+      REQUIRE(comps[i].user_data == 0xBEEF);
+      REQUIRE(comps[i].res > 0);
+      REQUIRE(comps[i].buf_id < kBufCount);
+      const std::byte *ptr = ring_storage.data() + (static_cast<std::size_t>(comps[i].buf_id) * kBufSize);
+      received.emplace_back(reinterpret_cast<const char *>(ptr), static_cast<std::size_t>(comps[i].res));
+      REQUIRE(backend.return_buf(backend.ctx, kBgid, comps[i].buf_id).has_value());
+    }
+  }
+
+  REQUIRE(received.size() == 2);
+  REQUIRE(received[0] == msg1);
+  REQUIRE(received[1] == msg2);
+
+  REQUIRE(backend.unregister_file(backend.ctx, *fh_res).has_value());
+  backend.destroy(backend.ctx);
+  ::close(tx_fd);
+  ::close(rx_fd);
 }

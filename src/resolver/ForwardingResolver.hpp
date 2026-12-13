@@ -6,6 +6,7 @@
 #include <memory>
 #include <resolver/ResolverBackend.hpp>
 #include <string>
+#include <transport/ConnectionPool.hpp>
 #include <transport/UpstreamEndpoint.hpp>
 #include <vector>
 
@@ -28,6 +29,7 @@ struct ForwardingResolverConfig {
   DnsCacheConfig cache_config{};
   UpstreamPolicy policy{UpstreamPolicy::Fastest};
   std::vector<ConditionalRule> conditional_rules{}; // NOLINT(readability-redundant-member-init)
+  ConnectionPoolConfig connection_pool_config{};
 };
 
 class ForwardingResolver {
@@ -45,7 +47,9 @@ public:
 
   void set_policy(UpstreamPolicy policy) noexcept;
   [[nodiscard]] UpstreamPolicy policy() const noexcept;
+  [[nodiscard]] ConnectionPoolStats connection_pool_stats() const noexcept;
 
+  [[nodiscard]] Result<DnsResponse> try_resolve_cached(DnsQueryView query);
   [[nodiscard]] Task<Result<DnsResponse>> resolve(DnsQueryView query);
 
   // Returns a non-owning ResolverBackend referencing this ForwardingResolver.

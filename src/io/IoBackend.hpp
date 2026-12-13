@@ -61,6 +61,7 @@ struct IoBackend {
   Status (*submit_read_batch)(void *ctx, std::span<const FileReadReq> reqs) = nullptr;
   Status (*submit_recvfrom)(void *ctx, FileHandle sock, BufHandle buf, SocketAddr *peer_out,
                             std::uint64_t user_data) = nullptr;
+  Status (*submit_recv_multishot)(void *ctx, FileHandle sock, std::uint16_t bgid, std::uint64_t user_data) = nullptr;
   Status (*submit_sendto)(void *ctx, FileHandle sock, BufHandle buf, const SocketAddr &peer,
                           std::uint64_t user_data) = nullptr;
   Result<std::size_t> (*poll_completions)(void *ctx, std::span<Completion> out, int timeout_ms) = nullptr;
