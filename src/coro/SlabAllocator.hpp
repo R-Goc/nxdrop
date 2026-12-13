@@ -22,7 +22,7 @@ public:
   static constexpr std::size_t kNumClasses = 3;
   static constexpr std::array<std::size_t, kNumClasses> kSlotSizes{128, 512, 2048};
   static constexpr std::array<std::size_t, kNumClasses> kSlotCounts{1024, 256, 64};
-  static constexpr std::size_t kClassBytes = 128 * 1024;
+  static constexpr std::size_t kClassBytes = std::size_t{128} * 1024;
   static constexpr std::size_t kTotalBytes = kClassBytes * kNumClasses;
   static constexpr std::size_t kMaxSlotSize = kSlotSizes[kNumClasses - 1];
 

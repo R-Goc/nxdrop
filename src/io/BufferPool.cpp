@@ -42,23 +42,28 @@ void BufferPool::reset() noexcept {
 
 Result<BufferPool> BufferPool::create(std::uint32_t buf_count, std::uint32_t buf_size, std::size_t alignment) {
   if (buf_count == 0 || buf_size == 0) {
-    return std::unexpected(Error{ErrorCode::InvalidArgument, 0, "buf_count and buf_size must be non-zero"});
+    return std::unexpected(Error{
+        .code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "buf_count and buf_size must be non-zero"});
   }
   if (alignment < sizeof(void *) || !std::has_single_bit(alignment)) {
-    return std::unexpected(Error{ErrorCode::InvalidArgument, 0, "alignment must be a power of two >= sizeof(void*)"});
+    return std::unexpected(Error{.code = ErrorCode::InvalidArgument,
+                                 .sys_errno = 0,
+                                 .message = "alignment must be a power of two >= sizeof(void*)"});
   }
 
   const std::size_t count = buf_count;
   const std::size_t size = buf_size;
   if (count > std::numeric_limits<std::size_t>::max() / size) {
-    return std::unexpected(Error{ErrorCode::InvalidArgument, 0, "buffer pool total size overflow"});
+    return std::unexpected(
+        Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "buffer pool total size overflow"});
   }
   const std::size_t total_bytes = count * size;
 
   void *raw = nullptr;
   const int rc = posix_memalign(&raw, alignment, total_bytes);
   if (rc != 0 || raw == nullptr) {
-    return std::unexpected(Error{ErrorCode::ResourceExhausted, rc, "posix_memalign failed"});
+    return std::unexpected(
+        Error{.code = ErrorCode::ResourceExhausted, .sys_errno = rc, .message = "posix_memalign failed"});
   }
 
   BufferPool pool;
@@ -85,7 +90,8 @@ Result<BufferPool> BufferPool::create(std::uint32_t buf_count, std::uint32_t buf
 
 Result<BufHandle> BufferPool::acquire() noexcept {
   if (free_list_.empty()) {
-    return std::unexpected(Error{ErrorCode::ResourceExhausted, 0, "buffer pool exhausted"});
+    return std::unexpected(
+        Error{.code = ErrorCode::ResourceExhausted, .sys_errno = 0, .message = "buffer pool exhausted"});
   }
   const std::uint32_t idx = free_list_.back();
   free_list_.pop_back();
@@ -95,10 +101,12 @@ Result<BufHandle> BufferPool::acquire() noexcept {
 
 Status BufferPool::release(std::uint32_t buf_index) noexcept {
   if (buf_index >= buf_count_) {
-    return std::unexpected(Error{ErrorCode::InvalidArgument, 0, "buf_index out of range"});
+    return std::unexpected(
+        Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "buf_index out of range"});
   }
   if (in_use_[buf_index] == 0) {
-    return std::unexpected(Error{ErrorCode::InvalidArgument, 0, "buffer already released"});
+    return std::unexpected(
+        Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "buffer already released"});
   }
   in_use_[buf_index] = 0;
   free_list_.push_back(buf_index);

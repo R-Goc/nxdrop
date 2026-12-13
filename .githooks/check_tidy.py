@@ -6,12 +6,14 @@ from __future__ import annotations
 import concurrent.futures
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 from pathlib import Path
 
 TU_EXTENSIONS = {".c", ".cc", ".cpp", ".cxx"}
+RE_UNITY_INCLUDE = re.compile(r'^\s*#\s*include\s+"([^"]+)"', re.MULTILINE)
 DEFAULT_BUILD_DIRS = (
     "build/dev",
     "build/Debug",
@@ -128,8 +130,11 @@ def run_tidy_one(
     repo_root: Path,
     tu: Path,
     strict: bool,
+    config_file: Path | None = None,
 ) -> tuple[int, str]:
     cmd = [clang_tidy, "-p", str(build_dir), "--quiet"]
+    if config_file is not None:
+        cmd.append(f"--config-file={config_file}")
     if strict:
         cmd.append("--warnings-as-errors=*")
     else:
@@ -170,16 +175,35 @@ def main() -> int:
     entries = json.loads(compile_db_path.read_text(encoding="utf-8"))
     refresh_pch_targets(build_dir, entries)
 
-    known_files = {
-        norm_path(Path(entry["file"]))
-        for entry in entries
-        if isinstance(entry.get("file"), str)
-    }
+    known_files: dict[str, Path] = {}
+    unity_map: dict[str, Path] = {}
+    for entry in entries:
+        raw_file = entry.get("file")
+        if not isinstance(raw_file, str):
+            continue
+        tu_path = Path(raw_file)
+        known_files[norm_path(tu_path)] = tu_path
+        if tu_path.parent.name == "Unity" and tu_path.is_file():
+            unity_text = tu_path.read_text(encoding="utf-8", errors="replace")
+            for inc in RE_UNITY_INCLUDE.findall(unity_text):
+                inc_path = Path(inc)
+                if not inc_path.is_absolute():
+                    inc_path = tu_path.parent / inc_path
+                unity_map[norm_path(inc_path)] = tu_path
 
-    target_tus: list[Path] = []
+    target_tus: list[tuple[Path, Path | None]] = []
+    seen_targets: set[str] = set()
+    tests_cfg = repo_root / "tests" / ".clang-tidy"
     for tu in tus:
-        if norm_path(tu) in known_files:
-            target_tus.append(tu)
+        key = norm_path(tu)
+        resolved = known_files.get(key) or unity_map.get(key)
+        if resolved is not None:
+            rkey = norm_path(resolved)
+            if rkey not in seen_targets:
+                seen_targets.add(rkey)
+                rel_parts = tu.resolve().relative_to(repo_root.resolve()).parts
+                cfg = tests_cfg if (rel_parts and rel_parts[0] == "tests" and tests_cfg.is_file()) else None
+                target_tus.append((resolved, cfg))
         else:
             print(
                 f"pre-commit: skipping {tu.relative_to(repo_root)} (not yet in {build_dir.relative_to(repo_root)}/compile_commands.json; reconfigure CMake)",
@@ -195,8 +219,8 @@ def main() -> int:
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
         futures = [
-            pool.submit(run_tidy_one, clang_tidy, build_dir, repo_root, tu, strict)
-            for tu in target_tus
+            pool.submit(run_tidy_one, clang_tidy, build_dir, repo_root, tu, strict, cfg)
+            for tu, cfg in target_tus
         ]
         for fut in futures:
             rc, output = fut.result()

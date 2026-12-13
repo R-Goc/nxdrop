@@ -17,6 +17,7 @@
 #include <string_view>
 #include <unistd.h>
 #include <unordered_map>
+#include <utility>
 
 using namespace nxdrop;
 
@@ -68,15 +69,15 @@ TEST_CASE("BufferPool alignment, acquire/release, span bounds, and iovec view", 
   REQUIRE(exhausted.error().code == ErrorCode::ResourceExhausted);
 
   // Valid sub-span resolution
-  BufHandle sub{.buf_index = handles[1].buf_index, .offset = 64, .len = 128};
-  auto span = pool.resolve(sub);
+  const BufHandle sub{.buf_index = handles[1].buf_index, .offset = 64, .len = 128};
+  const auto span = pool.resolve(sub);
   REQUIRE(span.size() == 128);
   REQUIRE(span.data() == pool.base() + (static_cast<std::size_t>(handles[1].buf_index) * 4096) + 64);
 
   // Out-of-bounds span returns empty
-  BufHandle oob_len{.buf_index = handles[1].buf_index, .offset = 4000, .len = 200};
+  const BufHandle oob_len{.buf_index = handles[1].buf_index, .offset = 4000, .len = 200};
   REQUIRE(pool.resolve(oob_len).empty());
-  BufHandle oob_idx{.buf_index = 99, .offset = 0, .len = 16};
+  const BufHandle oob_idx{.buf_index = 99, .offset = 0, .len = 16};
   REQUIRE(pool.resolve(oob_idx).empty());
 
   // Release and double-release detection
@@ -161,7 +162,7 @@ TEST_CASE("select_io_backend executes out-of-order read_batch against a real fil
 
   const std::string payload = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz__END__";
   const ssize_t written = ::write(fd, payload.data(), payload.size());
-  REQUIRE(written == static_cast<ssize_t>(payload.size()));
+  REQUIRE(std::cmp_equal(written, payload.size()));
 
   auto backend_res = select_io_backend(IoBackendConfig{
       .max_files = 16,
@@ -219,7 +220,7 @@ TEST_CASE("select_io_backend executes out-of-order read_batch against a real fil
   REQUIRE(completed[200] == 10);
   REQUIRE(completed[300] == 26);
 
-  auto as_sv = [](std::span<const std::byte> s) {
+  const auto as_sv = [](std::span<const std::byte> s) {
     return std::string_view(reinterpret_cast<const char *>(s.data()), s.size());
   };
 
@@ -240,7 +241,7 @@ TEST_CASE("RuleStore publishes and loads immutable snapshots atomically", "[rule
   REQUIRE(initial->rule_count == 0);
   REQUIRE(initial->default_result.action == MatchAction::Allow);
 
-  auto next = std::make_shared<RuleSnapshot>(RuleSnapshot{
+  const auto next = std::make_shared<RuleSnapshot>(RuleSnapshot{
       .generation = 1,
       .rule_count = 42000,
       .default_result = MatchResult{.action = MatchAction::Block, .list_idx = 3, .file_offset = 8192, .flags = 1},

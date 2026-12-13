@@ -1,0 +1,5 @@
+---
+InheritParentConfig: true
+Checks: >
+  -misc-use-anonymous-namespace,
+  -readability-function-cognitive-complexity

@@ -14,28 +14,33 @@ template <typename T = void> class Task;
 namespace detail {
 
 struct FinalAwaiter {
-  bool await_ready() const noexcept { return false; }
+  // NOLINTNEXTLINE(readability-convert-member-functions-to-static)
+  [[nodiscard]] bool await_ready() const noexcept { return false; }
 
   template <typename Promise>
-  std::coroutine_handle<> await_suspend(std::coroutine_handle<Promise> handle) const noexcept {
+  // NOLINTNEXTLINE(readability-convert-member-functions-to-static)
+  [[nodiscard]] std::coroutine_handle<> await_suspend(std::coroutine_handle<Promise> handle) const noexcept {
     if (handle.promise().continuation) {
       return handle.promise().continuation;
     }
     return std::noop_coroutine();
   }
 
+  // NOLINTNEXTLINE(readability-convert-member-functions-to-static)
   void await_resume() const noexcept {}
 };
 
 struct PromiseBase {
-  std::coroutine_handle<> continuation{};
-  std::exception_ptr exception{};
+  std::coroutine_handle<> continuation;
+  std::exception_ptr exception;
 
   static void *operator new(std::size_t size) { return SlabAllocator::current().allocate(size); }
   static void operator delete(void *ptr, std::size_t size) noexcept { SlabAllocator::current().deallocate(ptr, size); }
 
-  std::suspend_always initial_suspend() const noexcept { return {}; }
-  FinalAwaiter final_suspend() const noexcept { return {}; }
+  // NOLINTNEXTLINE(readability-convert-member-functions-to-static)
+  [[nodiscard]] std::suspend_always initial_suspend() const noexcept { return {}; }
+  // NOLINTNEXTLINE(readability-convert-member-functions-to-static)
+  [[nodiscard]] FinalAwaiter final_suspend() const noexcept { return {}; }
 
   void unhandled_exception() noexcept { exception = std::current_exception(); }
 };
@@ -56,6 +61,9 @@ public:
     T take_result() {
       if (exception) {
         std::rethrow_exception(exception);
+      }
+      if (!value.has_value()) {
+        std::terminate();
       }
       return std::move(*value);
     }
@@ -89,14 +97,14 @@ public:
   struct Awaiter {
     handle_type handle;
 
-    bool await_ready() const noexcept { return !handle || handle.done(); }
+    [[nodiscard]] bool await_ready() const noexcept { return !handle || handle.done(); }
 
-    std::coroutine_handle<> await_suspend(std::coroutine_handle<> continuation) noexcept {
+    [[nodiscard]] std::coroutine_handle<> await_suspend(std::coroutine_handle<> continuation) const noexcept {
       handle.promise().continuation = continuation;
       return handle;
     }
 
-    T await_resume() { return handle.promise().take_result(); }
+    [[nodiscard]] T await_resume() const { return handle.promise().take_result(); }
   };
 
   Awaiter operator co_await() && noexcept { return Awaiter{handle_}; }
@@ -115,6 +123,7 @@ public:
   struct promise_type : detail::PromiseBase {
     Task get_return_object() noexcept { return Task{std::coroutine_handle<promise_type>::from_promise(*this)}; }
 
+    // NOLINTNEXTLINE(readability-convert-member-functions-to-static)
     void return_void() const noexcept {}
 
     void check_result() const {
@@ -152,9 +161,9 @@ public:
   struct Awaiter {
     handle_type handle;
 
-    bool await_ready() const noexcept { return !handle || handle.done(); }
+    [[nodiscard]] bool await_ready() const noexcept { return !handle || handle.done(); }
 
-    std::coroutine_handle<> await_suspend(std::coroutine_handle<> continuation) noexcept {
+    [[nodiscard]] std::coroutine_handle<> await_suspend(std::coroutine_handle<> continuation) const noexcept {
       handle.promise().continuation = continuation;
       return handle;
     }

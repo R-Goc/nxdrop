@@ -90,7 +90,7 @@ struct EpollContext {
       }
 
       {
-        std::scoped_lock lock(comp_mu);
+        const std::scoped_lock lock(comp_mu);
         for (const Completion &c : done) {
           completions.push_back(c);
         }
@@ -102,11 +102,13 @@ struct EpollContext {
 
 Result<FileHandle> epoll_register_file(void *raw_ctx, int fd) {
   if (fd < 0) {
-    return std::unexpected(Error{ErrorCode::InvalidArgument, 0, "invalid file descriptor"});
+    return std::unexpected(
+        Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "invalid file descriptor"});
   }
   auto *ctx = static_cast<EpollContext *>(raw_ctx);
   if (ctx->free_file_slots.empty()) {
-    return std::unexpected(Error{ErrorCode::ResourceExhausted, 0, "file slot table full"});
+    return std::unexpected(
+        Error{.code = ErrorCode::ResourceExhausted, .sys_errno = 0, .message = "file slot table full"});
   }
   const std::uint32_t slot = ctx->free_file_slots.back();
   ctx->free_file_slots.pop_back();
@@ -117,7 +119,8 @@ Result<FileHandle> epoll_register_file(void *raw_ctx, int fd) {
 Status epoll_unregister_file(void *raw_ctx, FileHandle handle) {
   auto *ctx = static_cast<EpollContext *>(raw_ctx);
   if (!handle.valid() || handle.slot >= ctx->file_slots.size() || ctx->file_slots[handle.slot] < 0) {
-    return std::unexpected(Error{ErrorCode::InvalidArgument, 0, "invalid or unregistered FileHandle"});
+    return std::unexpected(
+        Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "invalid or unregistered FileHandle"});
   }
   ctx->file_slots[handle.slot] = -1;
   ctx->free_file_slots.push_back(handle.slot);
@@ -133,7 +136,8 @@ Status epoll_register_buffers(void *raw_ctx, std::span<const iovec> iovecs) {
 Status epoll_register_buf_ring(void *raw_ctx, std::uint16_t bgid, std::span<std::byte> storage, std::uint32_t buf_size,
                                std::uint32_t count) {
   if (buf_size == 0 || count == 0 || storage.size() < static_cast<std::size_t>(buf_size) * count) {
-    return std::unexpected(Error{ErrorCode::InvalidArgument, 0, "invalid buffer ring parameters"});
+    return std::unexpected(
+        Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "invalid buffer ring parameters"});
   }
   auto *ctx = static_cast<EpollContext *>(raw_ctx);
   ctx->buf_rings[bgid] = RegisteredBufRing{.storage = storage, .buf_size = buf_size, .count = count};
@@ -142,9 +146,10 @@ Status epoll_register_buf_ring(void *raw_ctx, std::uint16_t bgid, std::span<std:
 
 Status epoll_return_buf(void *raw_ctx, std::uint16_t bgid, std::uint16_t buf_id) {
   auto *ctx = static_cast<EpollContext *>(raw_ctx);
-  auto it = ctx->buf_rings.find(bgid);
+  const auto it = ctx->buf_rings.find(bgid);
   if (it == ctx->buf_rings.end() || buf_id >= it->second.count) {
-    return std::unexpected(Error{ErrorCode::InvalidArgument, 0, "unknown buffer group or buffer id"});
+    return std::unexpected(
+        Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "unknown buffer group or buffer id"});
   }
   return {};
 }
@@ -160,18 +165,22 @@ Status epoll_submit_read_batch(void *raw_ctx, std::span<const FileReadReq> reqs)
 
   for (const FileReadReq &req : reqs) {
     if (!req.file.valid() || req.file.slot >= ctx->file_slots.size()) {
-      return std::unexpected(Error{ErrorCode::InvalidArgument, 0, "FileHandle out of range"});
+      return std::unexpected(
+          Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "FileHandle out of range"});
     }
     const int fd = ctx->file_slots[req.file.slot];
     if (fd < 0) {
-      return std::unexpected(Error{ErrorCode::InvalidArgument, 0, "FileHandle not registered"});
+      return std::unexpected(
+          Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "FileHandle not registered"});
     }
     if (req.buf.buf_index >= ctx->registered_buffers.size()) {
-      return std::unexpected(Error{ErrorCode::InvalidArgument, 0, "BufHandle index out of range"});
+      return std::unexpected(
+          Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "BufHandle index out of range"});
     }
     const iovec &iov = ctx->registered_buffers[req.buf.buf_index];
     if (req.buf.offset > iov.iov_len || req.buf.len > iov.iov_len - req.buf.offset) {
-      return std::unexpected(Error{ErrorCode::InvalidArgument, 0, "BufHandle range exceeds registered iovec"});
+      return std::unexpected(Error{
+          .code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "BufHandle range exceeds registered iovec"});
     }
 
     auto *base = static_cast<std::byte *>(iov.iov_base);
@@ -194,7 +203,7 @@ Status epoll_submit_read_batch(void *raw_ctx, std::span<const FileReadReq> reqs)
   });
 
   {
-    std::scoped_lock lock(ctx->work_mu);
+    const std::scoped_lock lock(ctx->work_mu);
     ctx->work_batches.push_back(std::move(batch));
   }
   ctx->work_cv.notify_one();
@@ -207,8 +216,8 @@ Result<std::size_t> epoll_poll_completions(void *raw_ctx, std::span<Completion> 
   }
   auto *ctx = static_cast<EpollContext *>(raw_ctx);
 
-  auto drain = [&](std::span<Completion> dst) -> std::size_t {
-    std::scoped_lock lock(ctx->comp_mu);
+  const auto drain = [&](std::span<Completion> dst) -> std::size_t {
+    const std::scoped_lock lock(ctx->comp_mu);
     std::size_t count = 0;
     while (count < dst.size() && !ctx->completions.empty()) {
       dst[count++] = ctx->completions.front();
@@ -227,7 +236,7 @@ Result<std::size_t> epoll_poll_completions(void *raw_ctx, std::span<Completion> 
     if (errno == EINTR) {
       return std::size_t{0};
     }
-    return std::unexpected(Error{ErrorCode::IoError, errno, "epoll_wait failed"});
+    return std::unexpected(Error{.code = ErrorCode::IoError, .sys_errno = errno, .message = "epoll_wait failed"});
   }
 
   for (int i = 0; i < n; ++i) {
@@ -248,7 +257,7 @@ void epoll_destroy(void *raw_ctx) {
   }
 
   {
-    std::scoped_lock lock(ctx->work_mu);
+    const std::scoped_lock lock(ctx->work_mu);
     ctx->stopping = true;
   }
   ctx->work_cv.notify_all();
@@ -272,19 +281,20 @@ void epoll_destroy(void *raw_ctx) {
 
 Result<IoBackend> create_epoll_backend(const IoBackendConfig &config) {
   if (config.max_files == 0) {
-    return std::unexpected(Error{ErrorCode::InvalidArgument, 0, "max_files must be non-zero"});
+    return std::unexpected(
+        Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "max_files must be non-zero"});
   }
 
   const int epoll_fd = ::epoll_create1(EPOLL_CLOEXEC);
   if (epoll_fd < 0) {
-    return std::unexpected(Error{ErrorCode::IoError, errno, "epoll_create1 failed"});
+    return std::unexpected(Error{.code = ErrorCode::IoError, .sys_errno = errno, .message = "epoll_create1 failed"});
   }
 
   const int notify_fd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
   if (notify_fd < 0) {
     const int err = errno;
     ::close(epoll_fd);
-    return std::unexpected(Error{ErrorCode::IoError, err, "eventfd failed"});
+    return std::unexpected(Error{.code = ErrorCode::IoError, .sys_errno = err, .message = "eventfd failed"});
   }
 
   epoll_event ev{};
@@ -294,7 +304,8 @@ Result<IoBackend> create_epoll_backend(const IoBackendConfig &config) {
     const int err = errno;
     ::close(notify_fd);
     ::close(epoll_fd);
-    return std::unexpected(Error{ErrorCode::IoError, err, "epoll_ctl ADD notify_fd failed"});
+    return std::unexpected(
+        Error{.code = ErrorCode::IoError, .sys_errno = err, .message = "epoll_ctl ADD notify_fd failed"});
   }
 
   auto *ctx = new EpollContext();

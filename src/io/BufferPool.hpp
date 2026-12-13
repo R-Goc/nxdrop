@@ -29,15 +29,15 @@ public:
   Status release(std::uint32_t buf_index) noexcept;
   Status release(BufHandle handle) noexcept { return release(handle.buf_index); }
 
-  std::span<std::byte> resolve(BufHandle handle) noexcept;
-  std::span<const std::byte> resolve(BufHandle handle) const noexcept;
+  [[nodiscard]] std::span<std::byte> resolve(BufHandle handle) noexcept;
+  [[nodiscard]] std::span<const std::byte> resolve(BufHandle handle) const noexcept;
 
-  std::span<const iovec> iovecs() const noexcept { return iovecs_; }
-  std::byte *base() const noexcept { return base_; }
-  std::uint32_t capacity() const noexcept { return buf_count_; }
-  std::uint32_t available() const noexcept { return static_cast<std::uint32_t>(free_list_.size()); }
-  std::uint32_t buf_size() const noexcept { return buf_size_; }
-  std::size_t alignment() const noexcept { return alignment_; }
+  [[nodiscard]] std::span<const iovec> iovecs() const noexcept { return iovecs_; }
+  [[nodiscard]] std::byte *base() const noexcept { return base_; }
+  [[nodiscard]] std::uint32_t capacity() const noexcept { return buf_count_; }
+  [[nodiscard]] std::uint32_t available() const noexcept { return static_cast<std::uint32_t>(free_list_.size()); }
+  [[nodiscard]] std::uint32_t buf_size() const noexcept { return buf_size_; }
+  [[nodiscard]] std::size_t alignment() const noexcept { return alignment_; }
 
 private:
   void reset() noexcept;

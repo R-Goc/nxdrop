@@ -30,16 +30,19 @@ struct IoUringContext {
 
 Result<FileHandle> uring_register_file(void *raw_ctx, int fd) {
   if (fd < 0) {
-    return std::unexpected(Error{ErrorCode::InvalidArgument, 0, "invalid file descriptor"});
+    return std::unexpected(
+        Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "invalid file descriptor"});
   }
   auto *ctx = static_cast<IoUringContext *>(raw_ctx);
   if (ctx->free_file_slots.empty()) {
-    return std::unexpected(Error{ErrorCode::ResourceExhausted, 0, "file slot table full"});
+    return std::unexpected(
+        Error{.code = ErrorCode::ResourceExhausted, .sys_errno = 0, .message = "file slot table full"});
   }
   const std::uint32_t slot = ctx->free_file_slots.back();
   const int rc = io_uring_register_files_update(&ctx->ring, slot, &fd, 1);
   if (rc < 0) {
-    return std::unexpected(Error{ErrorCode::IoError, -rc, "io_uring_register_files_update failed"});
+    return std::unexpected(
+        Error{.code = ErrorCode::IoError, .sys_errno = -rc, .message = "io_uring_register_files_update failed"});
   }
   ctx->free_file_slots.pop_back();
   ctx->file_slots[slot] = fd;
@@ -49,12 +52,14 @@ Result<FileHandle> uring_register_file(void *raw_ctx, int fd) {
 Status uring_unregister_file(void *raw_ctx, FileHandle handle) {
   auto *ctx = static_cast<IoUringContext *>(raw_ctx);
   if (!handle.valid() || handle.slot >= ctx->file_slots.size() || ctx->file_slots[handle.slot] < 0) {
-    return std::unexpected(Error{ErrorCode::InvalidArgument, 0, "invalid or unregistered FileHandle"});
+    return std::unexpected(
+        Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "invalid or unregistered FileHandle"});
   }
   int empty_fd = -1;
   const int rc = io_uring_register_files_update(&ctx->ring, handle.slot, &empty_fd, 1);
   if (rc < 0) {
-    return std::unexpected(Error{ErrorCode::IoError, -rc, "io_uring_register_files_update clear failed"});
+    return std::unexpected(
+        Error{.code = ErrorCode::IoError, .sys_errno = -rc, .message = "io_uring_register_files_update clear failed"});
   }
   ctx->file_slots[handle.slot] = -1;
   ctx->free_file_slots.push_back(handle.slot);
@@ -68,7 +73,8 @@ Status uring_register_buffers(void *raw_ctx, std::span<const iovec> iovecs) {
   }
   const int rc = io_uring_register_buffers(&ctx->ring, iovecs.data(), static_cast<unsigned>(iovecs.size()));
   if (rc < 0) {
-    return std::unexpected(Error{ErrorCode::IoError, -rc, "io_uring_register_buffers failed"});
+    return std::unexpected(
+        Error{.code = ErrorCode::IoError, .sys_errno = -rc, .message = "io_uring_register_buffers failed"});
   }
   ctx->registered_buffers.assign(iovecs.begin(), iovecs.end());
   return {};
@@ -77,13 +83,15 @@ Status uring_register_buffers(void *raw_ctx, std::span<const iovec> iovecs) {
 Status uring_register_buf_ring(void *raw_ctx, std::uint16_t bgid, std::span<std::byte> storage, std::uint32_t buf_size,
                                std::uint32_t count) {
   if (buf_size == 0 || count == 0 || storage.size() < static_cast<std::size_t>(buf_size) * count) {
-    return std::unexpected(Error{ErrorCode::InvalidArgument, 0, "invalid buffer ring parameters"});
+    return std::unexpected(
+        Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "invalid buffer ring parameters"});
   }
   auto *ctx = static_cast<IoUringContext *>(raw_ctx);
   int err = 0;
   io_uring_buf_ring *br = io_uring_setup_buf_ring(&ctx->ring, count, bgid, 0, &err);
   if (br == nullptr) {
-    return std::unexpected(Error{ErrorCode::IoError, -err, "io_uring_setup_buf_ring failed"});
+    return std::unexpected(
+        Error{.code = ErrorCode::IoError, .sys_errno = -err, .message = "io_uring_setup_buf_ring failed"});
   }
   const int mask = io_uring_buf_ring_mask(count);
   for (std::uint32_t i = 0; i < count; ++i) {
@@ -100,7 +108,8 @@ Status uring_return_buf(void *raw_ctx, std::uint16_t bgid, std::uint16_t buf_id)
   auto *ctx = static_cast<IoUringContext *>(raw_ctx);
   auto it = ctx->buf_rings.find(bgid);
   if (it == ctx->buf_rings.end() || buf_id >= it->second.count) {
-    return std::unexpected(Error{ErrorCode::InvalidArgument, 0, "unknown buffer group or buffer id"});
+    return std::unexpected(
+        Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "unknown buffer group or buffer id"});
   }
   UringBufRing &br = it->second;
   const int mask = io_uring_buf_ring_mask(br.count);
@@ -117,25 +126,30 @@ Status uring_submit_read_batch(void *raw_ctx, std::span<const FileReadReq> reqs)
   auto *ctx = static_cast<IoUringContext *>(raw_ctx);
   for (const FileReadReq &req : reqs) {
     if (!req.file.valid() || req.file.slot >= ctx->file_slots.size() || ctx->file_slots[req.file.slot] < 0) {
-      return std::unexpected(Error{ErrorCode::InvalidArgument, 0, "FileHandle not registered"});
+      return std::unexpected(
+          Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "FileHandle not registered"});
     }
     if (req.buf.buf_index >= ctx->registered_buffers.size()) {
-      return std::unexpected(Error{ErrorCode::InvalidArgument, 0, "BufHandle index out of range"});
+      return std::unexpected(
+          Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "BufHandle index out of range"});
     }
     const iovec &iov = ctx->registered_buffers[req.buf.buf_index];
     if (req.buf.offset > iov.iov_len || req.buf.len > iov.iov_len - req.buf.offset) {
-      return std::unexpected(Error{ErrorCode::InvalidArgument, 0, "BufHandle range exceeds registered iovec"});
+      return std::unexpected(Error{
+          .code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "BufHandle range exceeds registered iovec"});
     }
 
     io_uring_sqe *sqe = io_uring_get_sqe(&ctx->ring);
     if (sqe == nullptr) {
       const int rc = io_uring_submit(&ctx->ring);
       if (rc < 0) {
-        return std::unexpected(Error{ErrorCode::IoError, -rc, "io_uring_submit failed"});
+        return std::unexpected(
+            Error{.code = ErrorCode::IoError, .sys_errno = -rc, .message = "io_uring_submit failed"});
       }
       sqe = io_uring_get_sqe(&ctx->ring);
       if (sqe == nullptr) {
-        return std::unexpected(Error{ErrorCode::ResourceExhausted, 0, "io_uring SQ full"});
+        return std::unexpected(
+            Error{.code = ErrorCode::ResourceExhausted, .sys_errno = 0, .message = "io_uring SQ full"});
       }
     }
     auto *dst = static_cast<std::byte *>(iov.iov_base) + req.buf.offset;
@@ -147,7 +161,7 @@ Status uring_submit_read_batch(void *raw_ctx, std::span<const FileReadReq> reqs)
 
   const int rc = io_uring_submit(&ctx->ring);
   if (rc < 0) {
-    return std::unexpected(Error{ErrorCode::IoError, -rc, "io_uring_submit failed"});
+    return std::unexpected(Error{.code = ErrorCode::IoError, .sys_errno = -rc, .message = "io_uring_submit failed"});
   }
   return {};
 }
@@ -175,7 +189,7 @@ Result<std::size_t> uring_poll_completions(void *raw_ctx, std::span<Completion> 
     return std::size_t{0};
   }
   if (rc < 0) {
-    return std::unexpected(Error{ErrorCode::IoError, -rc, "io_uring wait_cqe failed"});
+    return std::unexpected(Error{.code = ErrorCode::IoError, .sys_errno = -rc, .message = "io_uring wait_cqe failed"});
   }
 
   std::size_t count = 0;
@@ -215,14 +229,16 @@ void uring_destroy(void *raw_ctx) {
 
 Result<IoBackend> try_create_io_uring_backend(const IoBackendConfig &config) {
   if (config.max_files == 0 || config.queue_depth == 0) {
-    return std::unexpected(Error{ErrorCode::InvalidArgument, 0, "max_files and queue_depth must be non-zero"});
+    return std::unexpected(Error{
+        .code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "max_files and queue_depth must be non-zero"});
   }
 
   auto *ctx = new IoUringContext();
   const int rc = io_uring_queue_init(config.queue_depth, &ctx->ring, 0);
   if (rc < 0) {
     delete ctx;
-    return std::unexpected(Error{ErrorCode::NotSupported, -rc, "io_uring_queue_init failed"});
+    return std::unexpected(
+        Error{.code = ErrorCode::NotSupported, .sys_errno = -rc, .message = "io_uring_queue_init failed"});
   }
   ctx->ring_initialized = true;
 
@@ -230,7 +246,8 @@ Result<IoBackend> try_create_io_uring_backend(const IoBackendConfig &config) {
   if (reg_rc < 0) {
     io_uring_queue_exit(&ctx->ring);
     delete ctx;
-    return std::unexpected(Error{ErrorCode::NotSupported, -reg_rc, "io_uring_register_files_sparse failed"});
+    return std::unexpected(Error{
+        .code = ErrorCode::NotSupported, .sys_errno = -reg_rc, .message = "io_uring_register_files_sparse failed"});
   }
 
   ctx->file_slots.assign(config.max_files, -1);
@@ -260,7 +277,8 @@ Result<IoBackend> try_create_io_uring_backend(const IoBackendConfig &config) {
 namespace nxdrop {
 
 Result<IoBackend> try_create_io_uring_backend(const IoBackendConfig & /*config*/) {
-  return std::unexpected(Error{ErrorCode::NotSupported, 0, "liburing support not compiled in"});
+  return std::unexpected(
+      Error{.code = ErrorCode::NotSupported, .sys_errno = 0, .message = "liburing support not compiled in"});
 }
 
 } // namespace nxdrop
