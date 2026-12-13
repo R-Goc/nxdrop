@@ -14,6 +14,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <sys/resource.h>
 #include <unordered_set>
 #include <vector>
 
@@ -268,6 +269,68 @@ struct Dataset {
   std::vector<std::string> wildcard_sample_queries;
   std::vector<std::string> benign_queries;
 };
+
+double current_rss_mib() {
+  std::ifstream st("/proc/self/status");
+  std::string line;
+  while (std::getline(st, line)) {
+    if (line.starts_with("VmRSS:")) {
+      std::istringstream iss(line.substr(6));
+      std::uint64_t kib = 0;
+      if (iss >> kib) {
+        return static_cast<double>(kib) / 1024.0;
+      }
+    }
+  }
+  rusage ru{};
+  if (::getrusage(RUSAGE_SELF, &ru) == 0) {
+    return static_cast<double>(ru.ru_maxrss) / 1024.0;
+  }
+  return 0.0;
+}
+
+double peak_rss_mib() {
+  rusage ru{};
+  if (::getrusage(RUSAGE_SELF, &ru) == 0) {
+    return static_cast<double>(ru.ru_maxrss) / 1024.0;
+  }
+  return 0.0;
+}
+
+std::vector<std::string> build_mixed_workload(const Dataset &ds, std::size_t total_queries, std::size_t block_pct) {
+  std::vector<std::string> mixed;
+  if (total_queries == 0 || ds.benign_queries.empty()) {
+    return mixed;
+  }
+  const std::size_t clamped_pct = std::min<std::size_t>(block_pct, 100);
+  const std::size_t target_blocked = (total_queries * clamped_pct) / 100U;
+  const std::size_t target_benign = total_queries - target_blocked;
+
+  mixed.reserve(total_queries);
+  SplitMix64 rng(0x20B10C5EDCAFEULL);
+
+  for (std::size_t i = 0; i < target_benign; ++i) {
+    mixed.push_back(ds.benign_queries[i % ds.benign_queries.size()]);
+  }
+
+  const bool has_dom = !ds.blocked_sample_domains.empty();
+  const bool has_wc = !ds.wildcard_sample_queries.empty();
+  for (std::size_t i = 0; i < target_blocked; ++i) {
+    if (has_dom && (!has_wc || (i % 10U) != 0U)) {
+      mixed.push_back(ds.blocked_sample_domains[rng.next() % ds.blocked_sample_domains.size()]);
+    } else if (has_wc) {
+      mixed.push_back(ds.wildcard_sample_queries[rng.next() % ds.wildcard_sample_queries.size()]);
+    } else {
+      mixed.push_back(ds.benign_queries[i % ds.benign_queries.size()]);
+    }
+  }
+
+  for (std::size_t i = mixed.size(); i > 1; --i) {
+    const std::size_t j = rng.next() % i;
+    std::swap(mixed[i - 1], mixed[j]);
+  }
+  return mixed;
+}
 
 constexpr std::array<std::string_view, 16> kWords = {
     "ads",   "track",  "metric", "pixel",   "beacon", "click",  "promo",  "stat",
@@ -590,6 +653,7 @@ int run_bench(int argc, char **argv) {
   std::size_t num_wildcards = 10000;
   std::size_t num_queries = 200000;
   std::size_t num_runs = 5;
+  std::size_t block_pct = 20;
 
   const auto args = std::span<char *>(argv, static_cast<std::size_t>(argc));
   for (std::size_t i = 1; i < args.size(); ++i) {
@@ -604,8 +668,11 @@ int run_bench(int argc, char **argv) {
       num_queries = std::stoull(args[++i]);
     } else if (arg == "--runs" && i + 1 < args.size()) {
       num_runs = std::max<std::size_t>(1, std::stoull(args[++i]));
+    } else if (arg == "--block-pct" && i + 1 < args.size()) {
+      block_pct = std::min<std::size_t>(100, std::stoull(args[++i]));
     } else if (arg == "--help" || arg == "-h") {
-      std::println("Usage: nxdrop_bench [--list <path>] [--domains N] [--wildcards M] [--queries Q] [--runs R]");
+      std::println("Usage: nxdrop_bench [--list <path>] [--domains N] [--wildcards M] [--queries Q] [--runs R] "
+                   "[--block-pct P]");
       return 0;
     }
   }
@@ -631,6 +698,7 @@ int run_bench(int argc, char **argv) {
                  static_cast<double>(ds.raw_list.size()) / (1024.0 * 1024.0));
   }
 
+  const double rss_before = current_rss_mib();
   nxdrop::RuleCompiler compiler;
   const auto t_parse0 = Clock::now();
   compiler.add_list(ds.raw_list, 0);
@@ -639,30 +707,38 @@ int run_bench(int argc, char **argv) {
   const auto t_build0 = Clock::now();
   const auto snap = compiler.build(1);
   const auto build_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_build0).count();
+  const double rss_after = current_rss_mib();
 
   std::println("\n=== RuleCompiler::build() ===");
   std::println("  parse_list:         {:.2f} ms", parse_ms);
   std::println("  compiler.build:     {:.2f} ms", build_ms);
+  std::println("  rss_mib:            before={:.2f}, after={:.2f} (delta={:+.2f}), peak={:.2f}", rss_before, rss_after,
+               rss_after - rss_before, peak_rss_mib());
   std::println("  active_rules:       {}", snap->rule_count);
   std::println("  tier1_rules:        {}", snap->tier1_domains.rule_count());
   std::println("  tier1_arena_bytes:  {} ({:.2f} MiB)", snap->tier1_domains.arena_bytes(),
                static_cast<double>(snap->tier1_domains.arena_bytes()) / (1024.0 * 1024.0));
   const auto bstats = snap->tier2_shortcuts.bucket_stats();
-  std::println("  tier2_buckets:      {} (prefilter={}, {} B)", snap->tier2_shortcuts.bucket_count(),
+  std::println("  tier2_buckets:      {} (prefilter={}, {} B, overrides={})", snap->tier2_shortcuts.bucket_count(),
                snap->tier2_shortcuts.prefilter().uses_binary_fuse() ? "BinaryFuse8" : "Bloom",
-               snap->tier2_shortcuts.prefilter().memory_bytes());
+               snap->tier2_shortcuts.prefilter().memory_bytes(), snap->tier2_override_shortcuts.bucket_count());
   std::println("  tier2_bucket_stats: unique_keys={}, single={}/{} ({:.1f}%), mean={:.2f}, p99={}, max={}",
                bstats.unique_keys, bstats.single_entry_buckets, bstats.unique_keys,
                bstats.unique_keys > 0 ? (100.0 * static_cast<double>(bstats.single_entry_buckets) /
                                          static_cast<double>(bstats.unique_keys))
                                       : 0.0,
                bstats.mean_bucket, bstats.p99_bucket, bstats.max_bucket);
-  std::println("  tier3_fallback:     {}", snap->tier3_fallback_indices.size());
+  std::println("  tier3_fallback:     {} (overrides={})", snap->tier3_fallback_indices.size(),
+               snap->tier3_override_indices.size());
 
   bench_prefilter(ds.wildcard_patterns, num_runs);
   bench_shortcut_widths(ds.wildcard_patterns, ds.benign_queries, num_runs);
 
+  const auto mixed_queries = build_mixed_workload(ds, num_queries, block_pct);
+  const std::string mixed_label = "mixed(" + std::to_string(block_pct) + "%)";
+
   std::println("\n=== RuleSnapshot::match() throughput ({} runs) ===", num_runs);
+  bench_match_workload(mixed_label, *snap, mixed_queries, num_runs);
   bench_match_workload("allow", *snap, ds.benign_queries, num_runs);
   bench_match_workload("block", *snap, ds.blocked_sample_domains, num_runs);
   bench_match_workload("wildcard", *snap, ds.wildcard_sample_queries, num_runs);
