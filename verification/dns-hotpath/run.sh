@@ -119,6 +119,7 @@ build_fetcher() {
 run_fuzzer() {
     local name="$1"
     local corpus="$2"
+    local dict_file="$3"
     local args=(
         "${corpus}"
         "-max_len=${MAX_LEN}"
@@ -126,6 +127,9 @@ run_fuzzer() {
         "-artifact_prefix=${ART_DIR}/${name}-"
         "-print_final_stats=1"
     )
+    if [[ -f "${dict_file}" ]]; then
+        args+=("-dict=${dict_file}")
+    fi
     if [[ "${MAX_TIME}" != "0" ]]; then
         args+=("-max_total_time=${MAX_TIME}")
     else
@@ -140,26 +144,28 @@ run_fuzzer() {
     "${OUT_DIR}/${name}" "${args[@]}"
 }
 
+DICT_DIR="${REPO_ROOT}/verification/dns-hotpath/dicts"
+
 case "${TARGET}" in
     dns)
         build_dns
-        run_fuzzer "fuzz_dns_hotpath" "${OUT_DIR}/corpus_dns"
+        run_fuzzer "fuzz_dns_hotpath" "${OUT_DIR}/corpus_dns" "${DICT_DIR}/dns.dict"
         ;;
     rules)
         build_rules
-        run_fuzzer "fuzz_rule_engine" "${OUT_DIR}/corpus_rules"
+        run_fuzzer "fuzz_rule_engine" "${OUT_DIR}/corpus_rules" "${DICT_DIR}/rules.dict"
         ;;
     fetcher)
         build_fetcher
-        run_fuzzer "fuzz_list_fetcher" "${OUT_DIR}/corpus_fetcher"
+        run_fuzzer "fuzz_list_fetcher" "${OUT_DIR}/corpus_fetcher" "${DICT_DIR}/fetcher.dict"
         ;;
     all)
         build_dns
         build_rules
         build_fetcher
-        run_fuzzer "fuzz_dns_hotpath" "${OUT_DIR}/corpus_dns"
-        run_fuzzer "fuzz_rule_engine" "${OUT_DIR}/corpus_rules"
-        run_fuzzer "fuzz_list_fetcher" "${OUT_DIR}/corpus_fetcher"
+        run_fuzzer "fuzz_dns_hotpath" "${OUT_DIR}/corpus_dns" "${DICT_DIR}/dns.dict"
+        run_fuzzer "fuzz_rule_engine" "${OUT_DIR}/corpus_rules" "${DICT_DIR}/rules.dict"
+        run_fuzzer "fuzz_list_fetcher" "${OUT_DIR}/corpus_fetcher" "${DICT_DIR}/fetcher.dict"
         ;;
     build-only)
         build_dns
