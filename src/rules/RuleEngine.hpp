@@ -1,14 +1,27 @@
 #pragma once
 
 #include <atomic>
+#include <common/Result.hpp>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
+#include <rules/ClientMatcher.hpp>
+#include <rules/RuleParser.hpp>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
 
+struct pcre2_real_code_8;
+
 namespace nxdrop {
+
+inline constexpr std::uint32_t kNoModifierIdx = 0xFFFFFFFFU;
+inline constexpr std::size_t kShortcutWidth = 4;
+inline constexpr std::uint32_t kDefaultPcre2MatchLimit = 10000;
+inline constexpr std::uint32_t kDefaultPcre2DepthLimit = 1000;
 
 enum class MatchAction : std::uint8_t {
   Allow = 0,
@@ -16,13 +29,146 @@ enum class MatchAction : std::uint8_t {
   Rewrite,
 };
 
+struct MatchQuery {
+  std::string_view qname;
+  std::uint16_t qtype{0};
+  const ClientContext *client{nullptr};
+};
+
 struct MatchResult {
   MatchAction action{MatchAction::Allow};
   std::uint16_t list_idx{0};
   std::uint64_t file_offset{0};
   std::uint16_t flags{0};
+  std::optional<DnsRewriteSpec> rewrite;
 
-  constexpr bool operator==(const MatchResult &) const = default;
+  bool operator==(const MatchResult &) const = default;
+};
+
+struct Tier1Rule {
+  std::uint16_t list_idx{0};
+  std::uint16_t flags{0};
+  std::uint32_t modifier_idx{kNoModifierIdx};
+  std::uint64_t file_offset{0};
+  bool exact_only{false};
+};
+
+class SimpleDomainIndex {
+public:
+  struct Bucket {
+    std::uint64_t hash{0};
+    std::uint32_t name_off{0};
+    std::uint16_t name_len{0};
+    std::uint32_t rule_start{0};
+    std::uint32_t rule_count{0};
+  };
+
+  struct EntryInput {
+    std::string domain;
+    Tier1Rule rule{};
+  };
+
+  void build(std::vector<EntryInput> entries);
+
+  [[nodiscard]] std::span<const Tier1Rule> find(std::string_view domain) const noexcept;
+  [[nodiscard]] bool empty() const noexcept { return rules_.empty(); }
+  [[nodiscard]] std::size_t rule_count() const noexcept { return rules_.size(); }
+  [[nodiscard]] std::size_t arena_bytes() const noexcept { return arena_.size(); }
+
+private:
+  std::vector<char> arena_;
+  std::vector<Tier1Rule> rules_;
+  std::vector<Bucket> buckets_;
+  std::uint64_t mask_{0};
+};
+
+class ShortcutPrefilter {
+public:
+  void build(std::span<const std::uint32_t> keys);
+  [[nodiscard]] bool might_contain(std::uint32_t key) const noexcept;
+  [[nodiscard]] bool empty() const noexcept { return bits_.empty(); }
+  [[nodiscard]] std::size_t bit_count() const noexcept { return bits_.size() * 64U; }
+
+private:
+  std::vector<std::uint64_t> bits_;
+  std::uint64_t bit_mask_{0};
+};
+
+class ShortcutIndex {
+public:
+  struct Bucket {
+    std::uint32_t key{0};
+    std::uint32_t inline_rule_idx{0};
+    std::uint32_t overflow_start{0};
+    std::uint32_t count{0};
+  };
+
+  struct PairInput {
+    std::uint32_t key{0};
+    std::uint32_t rule_idx{0};
+  };
+
+  void build(std::vector<PairInput> pairs);
+
+  [[nodiscard]] bool empty() const noexcept { return buckets_.empty(); }
+  [[nodiscard]] std::size_t bucket_count() const noexcept { return buckets_.size(); }
+
+  template <typename Fn> void for_each_candidate(std::uint32_t key, Fn &&fn) const {
+    if (buckets_.empty() || !prefilter_.might_contain(key)) {
+      return;
+    }
+    const std::size_t idx = probe(key);
+    if (idx == buckets_.size()) {
+      return;
+    }
+    const Bucket &b = buckets_[idx];
+    if (b.count == 1) {
+      fn(b.inline_rule_idx);
+    } else {
+      for (std::uint32_t i = 0; i < b.count; ++i) {
+        fn(overflow_[b.overflow_start + i]);
+      }
+    }
+  }
+
+private:
+  [[nodiscard]] std::size_t probe(std::uint32_t key) const noexcept;
+
+  ShortcutPrefilter prefilter_;
+  std::vector<Bucket> buckets_;
+  std::vector<std::uint32_t> overflow_;
+  std::uint32_t mask_{0};
+};
+
+class Pcre2Pattern {
+public:
+  Pcre2Pattern() = default;
+  ~Pcre2Pattern();
+
+  Pcre2Pattern(const Pcre2Pattern &) = delete;
+  Pcre2Pattern &operator=(const Pcre2Pattern &) = delete;
+
+  Pcre2Pattern(Pcre2Pattern &&other) noexcept;
+  Pcre2Pattern &operator=(Pcre2Pattern &&other) noexcept;
+
+  [[nodiscard]] static Result<Pcre2Pattern> compile(std::string_view pattern, bool caseless = true);
+
+  [[nodiscard]] bool valid() const noexcept { return code_ != nullptr; }
+  [[nodiscard]] bool jit_enabled() const noexcept { return jit_compiled_; }
+  [[nodiscard]] bool matches(std::string_view subject, std::uint32_t match_limit = kDefaultPcre2MatchLimit,
+                             std::uint32_t depth_limit = kDefaultPcre2DepthLimit) const noexcept;
+
+private:
+  pcre2_real_code_8 *code_{nullptr};
+  bool jit_compiled_{false};
+};
+
+struct RegexRule {
+  Pcre2Pattern pattern;
+  std::uint16_t list_idx{0};
+  std::uint16_t flags{0};
+  std::uint32_t modifier_idx{kNoModifierIdx};
+  std::uint64_t file_offset{0};
 };
 
 struct RuleSnapshot {
@@ -31,21 +177,28 @@ struct RuleSnapshot {
   MatchResult default_result{};
   std::vector<std::string> blocked_domains;
 
+  SimpleDomainIndex tier1_domains;
+  ShortcutIndex tier2_shortcuts;
+  std::vector<RegexRule> regex_rules;
+  std::vector<std::uint32_t> tier3_fallback_indices;
+  std::vector<RuleModifiers> modifiers;
+
+  [[nodiscard]] MatchResult match(const MatchQuery &query) const noexcept;
   [[nodiscard]] MatchResult match(std::string_view qname) const noexcept {
-    if (default_result.action != MatchAction::Allow) {
-      return default_result;
-    }
-    for (const std::string &blocked : blocked_domains) {
-      if (qname == blocked) {
-        return MatchResult{.action = MatchAction::Block, .list_idx = 0, .file_offset = 0, .flags = 0};
-      }
-      if (qname.size() > blocked.size() && qname.ends_with(blocked) &&
-          qname[qname.size() - blocked.size() - 1] == '.') {
-        return MatchResult{.action = MatchAction::Block, .list_idx = 0, .file_offset = 0, .flags = 0};
-      }
-    }
-    return default_result;
+    return match(MatchQuery{.qname = qname, .qtype = 0, .client = nullptr});
   }
+};
+
+class RuleCompiler {
+public:
+  void add_rule(ParsedRule rule);
+  void add_rules(std::vector<ParsedRule> rules);
+  void add_list(std::string_view contents, std::uint16_t list_idx = 0);
+
+  [[nodiscard]] std::shared_ptr<const RuleSnapshot> build(std::uint64_t generation = 1) const;
+
+private:
+  std::vector<ParsedRule> rules_;
 };
 
 class RuleStore {

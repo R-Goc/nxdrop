@@ -26,7 +26,8 @@ struct DnsServerConfig {
 class DnsServer {
 public:
   [[nodiscard]] static Result<std::unique_ptr<DnsServer>> create(const DnsServerConfig &config,
-                                                                 ResolverBackend resolver, const RuleStore *rule_store);
+                                                                 ResolverBackend resolver, const RuleStore *rule_store,
+                                                                 const ClientRegistry *client_registry = nullptr);
 
   ~DnsServer();
 
@@ -54,6 +55,7 @@ private:
   DnsServerConfig config_{};
   ResolverBackend resolver_{};
   const RuleStore *rule_store_{nullptr};
+  const ClientRegistry *client_registry_{nullptr};
 
   IoBackend backend_{};
   BufferPool pool_;

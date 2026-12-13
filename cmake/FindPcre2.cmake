@@ -19,4 +19,12 @@ if(Pcre2_FOUND AND NOT TARGET Pcre2::8)
     )
 endif()
 
+if(Pcre2_FOUND AND NOT TARGET Pcre2::Pcre2)
+    add_library(Pcre2::Pcre2 UNKNOWN IMPORTED)
+    set_target_properties(Pcre2::Pcre2 PROPERTIES
+        IMPORTED_LOCATION "${PCRE2_8_LIBRARY}"
+        INTERFACE_INCLUDE_DIRECTORIES "${PCRE2_INCLUDE_DIR}"
+    )
+endif()
+
 mark_as_advanced(PCRE2_INCLUDE_DIR PCRE2_8_LIBRARY)

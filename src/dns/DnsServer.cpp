@@ -9,7 +9,8 @@
 namespace nxdrop {
 
 Result<std::unique_ptr<DnsServer>> DnsServer::create(const DnsServerConfig &config, ResolverBackend resolver,
-                                                     const RuleStore *rule_store) {
+                                                     const RuleStore *rule_store,
+                                                     const ClientRegistry *client_registry) {
   if (resolver.resolve == nullptr) {
     return std::unexpected(
         Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "resolver backend must not be null"});
@@ -80,6 +81,7 @@ Result<std::unique_ptr<DnsServer>> DnsServer::create(const DnsServerConfig &conf
   server->config_ = config;
   server->resolver_ = resolver;
   server->rule_store_ = rule_store;
+  server->client_registry_ = client_registry;
   server->backend_ = backend;
   server->pool_ = std::move(*pool_res);
   server->sock_fd_ = sock_fd;
@@ -153,13 +155,34 @@ void DnsServer::handle_query(std::span<const std::byte> query_wire, const Socket
     snapshot = rule_store_->load();
   }
 
-  if (snapshot != nullptr && snapshot->match(question.qname()).action == MatchAction::Block) {
-    std::array<std::byte, 512> blocked_buf{};
-    if (const auto built = build_blocked_response(query_wire, question, config_.block_mode, blocked_buf);
-        built.has_value()) {
-      send_reply(std::span<const std::byte>(blocked_buf.data(), *built), peer);
+  const ClientContext client_ctx = (client_registry_ != nullptr)
+                                       ? client_registry_->resolve(peer)
+                                       : ClientContext{.ip = IpAddr::from_socket_addr(peer), .name = {}, .tags = {}};
+
+  if (snapshot != nullptr) {
+    const MatchQuery mq{.qname = question.qname(), .qtype = question.qtype, .client = &client_ctx};
+    const MatchResult match = snapshot->match(mq);
+    if (match.action == MatchAction::Block) {
+      std::array<std::byte, 512> blocked_buf{};
+      if (const auto built = build_blocked_response(query_wire, question, config_.block_mode, blocked_buf);
+          built.has_value()) {
+        send_reply(std::span<const std::byte>(blocked_buf.data(), *built), peer);
+      }
+      return;
     }
-    return;
+    if (match.action == MatchAction::Rewrite && match.rewrite.has_value() && match.rewrite->rrtype == 0) {
+      BlockMode mode = config_.block_mode;
+      if (match.rewrite->rcode == kDnsRcodeNxDomain) {
+        mode = BlockMode::NxDomain;
+      } else if (match.rewrite->rcode == kDnsRcodeRefused) {
+        mode = BlockMode::Refused;
+      }
+      std::array<std::byte, 512> blocked_buf{};
+      if (const auto built = build_blocked_response(query_wire, question, mode, blocked_buf); built.has_value()) {
+        send_reply(std::span<const std::byte>(blocked_buf.data(), *built), peer);
+      }
+      return;
+    }
   }
 
   auto resp_res =
@@ -173,7 +196,8 @@ void DnsServer::handle_query(std::span<const std::byte> query_wire, const Socket
     std::vector<std::string> cnames;
     if (extract_cname_targets(resp_res->wire, cnames)) {
       for (const std::string &cname : cnames) {
-        if (snapshot->match(cname).action == MatchAction::Block) {
+        const MatchQuery cname_q{.qname = cname, .qtype = question.qtype, .client = &client_ctx};
+        if (snapshot->match(cname_q).action == MatchAction::Block) {
           std::array<std::byte, 512> blocked_buf{};
           if (const auto built = build_blocked_response(query_wire, question, config_.block_mode, blocked_buf);
               built.has_value()) {

@@ -452,12 +452,9 @@ TEST_CASE("End-to-end localhost UDP forwarding, caching, DNSSEC AD passthrough, 
 
   // 2. Configure RuleStore blocking ads.example.com.
   RuleStore rule_store;
-  rule_store.publish(std::make_shared<RuleSnapshot>(RuleSnapshot{
-      .generation = 1,
-      .rule_count = 1,
-      .default_result = MatchResult{.action = MatchAction::Allow},
-      .blocked_domains = {"ads.example.com"},
-  }));
+  RuleCompiler compiler;
+  compiler.add_list("||ads.example.com^\n", 0);
+  rule_store.publish(compiler.build(1));
 
   // 3. Create ForwardingResolver and DnsServer on 127.0.0.1:0.
   auto resolver_res = create_forwarding_resolver(ForwardingResolverConfig{

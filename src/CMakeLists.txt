@@ -8,11 +8,15 @@ add_library(nxdrop_core STATIC
     io/IoUringBackend.cpp
     io/SocketUtil.cpp
     resolver/ForwardingResolver.cpp
+    rules/ClientMatcher.cpp
+    rules/RuleEngine.cpp
+    rules/RuleParser.cpp
 )
 
 target_include_directories(nxdrop_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_precompile_headers(nxdrop_core PRIVATE Pch.hpp)
-target_link_libraries(nxdrop_core PUBLIC Threads::Threads)
+target_link_libraries(nxdrop_core PUBLIC Threads::Threads Pcre2::Pcre2)
+target_compile_definitions(nxdrop_core PRIVATE PCRE2_CODE_UNIT_WIDTH=8)
 target_compile_definitions(nxdrop_core PUBLIC $<$<NOT:$<CONFIG:Release>>:NXDROP_ENABLE_SLAB_STATS=1>)
 
 if(Uring_FOUND)
