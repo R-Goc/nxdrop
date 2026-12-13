@@ -196,7 +196,8 @@ public:
   Pcre2Pattern(Pcre2Pattern &&other) noexcept;
   Pcre2Pattern &operator=(Pcre2Pattern &&other) noexcept;
 
-  [[nodiscard]] static Result<Pcre2Pattern> compile(std::string_view pattern, bool caseless = true);
+  [[nodiscard]] static Result<Pcre2Pattern> compile(std::string_view pattern, bool caseless = true,
+                                                    bool enable_jit = true);
 
   [[nodiscard]] bool valid() const noexcept { return code_ != nullptr; }
   [[nodiscard]] bool jit_enabled() const noexcept { return jit_compiled_; }
@@ -247,6 +248,9 @@ struct RuleSnapshot {
 
 class RuleCompiler {
 public:
+  void set_jit_enabled(bool enabled) noexcept { jit_enabled_ = enabled; }
+  [[nodiscard]] bool jit_enabled() const noexcept { return jit_enabled_; }
+
   void add_rule(const ParsedRule &rule);
   void add_rule_view(const RuleView &rule);
   void add_rules(const std::vector<ParsedRule> &rules);
@@ -268,6 +272,7 @@ private:
   BumpArena arena_;
   std::vector<CompactRule> rules_;
   std::vector<RuleModifiers> modifiers_;
+  bool jit_enabled_{true};
 };
 
 class RuleStore {

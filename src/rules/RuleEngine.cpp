@@ -648,7 +648,7 @@ Pcre2Pattern &Pcre2Pattern::operator=(Pcre2Pattern &&other) noexcept {
   return *this;
 }
 
-Result<Pcre2Pattern> Pcre2Pattern::compile(std::string_view pattern, bool caseless) {
+Result<Pcre2Pattern> Pcre2Pattern::compile(std::string_view pattern, bool caseless, bool enable_jit) {
   int err_code = 0;
   PCRE2_SIZE err_offset = 0;
   const std::uint32_t options = caseless ? PCRE2_CASELESS : 0U;
@@ -663,7 +663,7 @@ Result<Pcre2Pattern> Pcre2Pattern::compile(std::string_view pattern, bool casele
 
   Pcre2Pattern out;
   out.code_ = code;
-  out.jit_compiled_ = (pcre2_jit_compile_8(code, PCRE2_JIT_COMPLETE) == 0);
+  out.jit_compiled_ = enable_jit && (pcre2_jit_compile_8(code, PCRE2_JIT_COMPLETE) == 0);
   return out;
 }
 
@@ -713,7 +713,7 @@ bool regex_has_backreference(std::string_view rx) noexcept {
   return false;
 }
 
-Pcre2Pattern build_tier3_prefilter(std::span<const std::string> sources) {
+Pcre2Pattern build_tier3_prefilter(std::span<const std::string> sources, bool enable_jit) {
   if (sources.size() < 2 || sources.size() > 64) {
     return {};
   }
@@ -736,8 +736,8 @@ Pcre2Pattern build_tier3_prefilter(std::span<const std::string> sources) {
     combined.push_back(')');
   }
 
-  auto compiled = Pcre2Pattern::compile(combined, true);
-  if (!compiled.has_value() || !compiled->jit_enabled()) {
+  auto compiled = Pcre2Pattern::compile(combined, true, enable_jit);
+  if (!compiled.has_value()) {
     return {};
   }
   return std::move(*compiled);
@@ -1052,7 +1052,7 @@ std::shared_ptr<const RuleSnapshot> RuleCompiler::build(std::uint64_t generation
       NXDROP_TU::extract_regex_shortcut_candidates(r.pattern, rule_candidates);
     }
 
-    auto compiled = Pcre2Pattern::compile(regex_src, true);
+    auto compiled = Pcre2Pattern::compile(regex_src, true, jit_enabled_);
     if (!compiled.has_value()) {
       continue;
     }
@@ -1099,8 +1099,8 @@ std::shared_ptr<const RuleSnapshot> RuleCompiler::build(std::uint64_t generation
   snap->tier1_domains.build(std::move(tier1_inputs));
   snap->tier2_shortcuts.build(std::move(tier2_pairs));
   snap->tier2_override_shortcuts.build(std::move(tier2_override_pairs));
-  snap->tier3_all_prefilter = NXDROP_TU::build_tier3_prefilter(tier3_all_sources);
-  snap->tier3_override_prefilter = NXDROP_TU::build_tier3_prefilter(tier3_override_sources);
+  snap->tier3_all_prefilter = NXDROP_TU::build_tier3_prefilter(tier3_all_sources, jit_enabled_);
+  snap->tier3_override_prefilter = NXDROP_TU::build_tier3_prefilter(tier3_override_sources, jit_enabled_);
   snap->rule_count = active_rules;
   return snap;
 }

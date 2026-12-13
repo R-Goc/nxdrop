@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <array>
+#include <barrier>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -15,6 +16,7 @@
 #include <string>
 #include <string_view>
 #include <sys/resource.h>
+#include <thread>
 #include <unordered_set>
 #include <vector>
 
@@ -290,6 +292,17 @@ double current_rss_mib() {
 }
 
 double peak_rss_mib() {
+  std::ifstream st("/proc/self/status");
+  std::string line;
+  while (std::getline(st, line)) {
+    if (line.starts_with("VmHWM:")) {
+      std::istringstream iss(line.substr(6));
+      std::uint64_t kib = 0;
+      if (iss >> kib) {
+        return static_cast<double>(kib) / 1024.0;
+      }
+    }
+  }
   rusage ru{};
   if (::getrusage(RUSAGE_SELF, &ru) == 0) {
     return static_cast<double>(ru.ru_maxrss) / 1024.0;
@@ -650,6 +663,75 @@ void bench_match_workload(std::string_view label, const nxdrop::RuleSnapshot &sn
                st.median, st.min_val, st.max_val, qps / 1e6, allow_cnt, block_cnt, rewrite_cnt);
 }
 
+void bench_match_workload_parallel(std::string_view label, const nxdrop::RuleSnapshot &snap,
+                                   std::span<const std::string> queries, std::size_t num_runs,
+                                   std::size_t num_threads) {
+  if (queries.empty() || num_threads <= 1) {
+    return;
+  }
+
+  struct alignas(64) ThreadResult {
+    std::uint64_t allow{0};
+    std::uint64_t block{0};
+    std::uint64_t rewrite{0};
+  };
+
+  std::vector<double> agg_ns_samples;
+  agg_ns_samples.reserve(num_runs);
+  const std::size_t total_queries = queries.size() * num_threads;
+
+  for (std::size_t run = 0; run < num_runs; ++run) {
+    std::vector<ThreadResult> results(num_threads);
+    std::barrier start_barrier(static_cast<std::ptrdiff_t>(num_threads + 1));
+    std::barrier end_barrier(static_cast<std::ptrdiff_t>(num_threads + 1));
+
+    std::vector<std::thread> workers;
+    workers.reserve(num_threads);
+    for (std::size_t tid = 0; tid < num_threads; ++tid) {
+      workers.emplace_back([&, tid] {
+        const std::size_t offset = (tid * queries.size()) / num_threads;
+        start_barrier.arrive_and_wait();
+        std::uint64_t a = 0;
+        std::uint64_t b = 0;
+        std::uint64_t rw = 0;
+        for (std::size_t i = 0; i < queries.size(); ++i) {
+          const auto res = snap.match(queries[(offset + i) % queries.size()]);
+          if (res.action == nxdrop::MatchAction::Allow) {
+            ++a;
+          } else if (res.action == nxdrop::MatchAction::Block) {
+            ++b;
+          } else {
+            ++rw;
+          }
+        }
+        results[tid] = ThreadResult{.allow = a, .block = b, .rewrite = rw};
+        end_barrier.arrive_and_wait();
+      });
+    }
+
+    start_barrier.arrive_and_wait();
+    const auto t0 = Clock::now();
+    end_barrier.arrive_and_wait();
+    const auto dt = std::chrono::duration<double, std::nano>(Clock::now() - t0).count();
+
+    for (auto &w : workers) {
+      w.join();
+    }
+
+    std::uint64_t sink = 0;
+    for (const auto &r : results) {
+      sink ^= r.allow ^ (r.block << 1U) ^ (r.rewrite << 2U);
+    }
+    do_not_optimize(sink);
+    agg_ns_samples.push_back(dt / static_cast<double>(total_queries));
+  }
+
+  const BenchStats st = summarize(std::move(agg_ns_samples));
+  const double agg_qps = (st.median > 0.0) ? (1e9 / st.median) : 0.0;
+  std::println("  {:<10}: {:.1f} ns/query agg (range {:.1f}..{:.1f}), {:.2f}M QPS total ({:.2f}M QPS/thread)", label,
+               st.median, st.min_val, st.max_val, agg_qps / 1e6, (agg_qps / 1e6) / static_cast<double>(num_threads));
+}
+
 int run_bench(int argc, char **argv) {
   std::string list_path;
   std::size_t num_domains = 500000;
@@ -657,6 +739,8 @@ int run_bench(int argc, char **argv) {
   std::size_t num_queries = 200000;
   std::size_t num_runs = 5;
   std::size_t block_pct = 20;
+  std::size_t num_threads = std::max<std::size_t>(1, std::thread::hardware_concurrency());
+  bool enable_jit = true;
 
   const auto args = std::span<char *>(argv, static_cast<std::size_t>(argc));
   for (std::size_t i = 1; i < args.size(); ++i) {
@@ -673,9 +757,13 @@ int run_bench(int argc, char **argv) {
       num_runs = std::max<std::size_t>(1, std::stoull(args[++i]));
     } else if (arg == "--block-pct" && i + 1 < args.size()) {
       block_pct = std::min<std::size_t>(100, std::stoull(args[++i]));
+    } else if (arg == "--threads" && i + 1 < args.size()) {
+      num_threads = std::max<std::size_t>(1, std::stoull(args[++i]));
+    } else if (arg == "--no-jit") {
+      enable_jit = false;
     } else if (arg == "--help" || arg == "-h") {
       std::println("Usage: nxdrop_bench [--list <path>] [--domains N] [--wildcards M] [--queries Q] [--runs R] "
-                   "[--block-pct P]");
+                   "[--block-pct P] [--threads T] [--no-jit]");
       return 0;
     }
   }
@@ -707,6 +795,7 @@ int run_bench(int argc, char **argv) {
   std::shared_ptr<const nxdrop::RuleSnapshot> snap;
   {
     nxdrop::RuleCompiler compiler;
+    compiler.set_jit_enabled(enable_jit);
     const auto t_parse0 = Clock::now();
     compiler.add_list(ds.raw_list, 0);
     parse_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_parse0).count();
@@ -745,11 +834,19 @@ int run_bench(int argc, char **argv) {
   const auto mixed_queries = build_mixed_workload(ds, num_queries, block_pct);
   const std::string mixed_label = "mixed(" + std::to_string(block_pct) + "%)";
 
-  std::println("\n=== RuleSnapshot::match() throughput ({} runs) ===", num_runs);
+  std::println("\n=== RuleSnapshot::match() throughput — 1 thread ({} runs) ===", num_runs);
   bench_match_workload(mixed_label, *snap, mixed_queries, num_runs);
   bench_match_workload("allow", *snap, ds.benign_queries, num_runs);
   bench_match_workload("block", *snap, ds.blocked_sample_domains, num_runs);
   bench_match_workload("wildcard", *snap, ds.wildcard_sample_queries, num_runs);
+
+  if (num_threads > 1) {
+    std::println("\n=== RuleSnapshot::match() throughput — {} threads ({} runs) ===", num_threads, num_runs);
+    bench_match_workload_parallel(mixed_label, *snap, mixed_queries, num_runs, num_threads);
+    bench_match_workload_parallel("allow", *snap, ds.benign_queries, num_runs, num_threads);
+    bench_match_workload_parallel("block", *snap, ds.blocked_sample_domains, num_runs, num_threads);
+    bench_match_workload_parallel("wildcard", *snap, ds.wildcard_sample_queries, num_runs, num_threads);
+  }
 
   return 0;
 }
