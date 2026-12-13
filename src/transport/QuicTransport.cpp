@@ -27,6 +27,7 @@ namespace NXDROP_TU {
 using Clock = std::chrono::steady_clock;
 
 constexpr std::size_t kMaxQuicUdpPayload = 1452;
+constexpr std::size_t kMaxQuicDnsRecvSize = 65537;
 
 [[nodiscard]] ngtcp2_tstamp quic_now_ns() noexcept {
   return static_cast<ngtcp2_tstamp>(
@@ -273,6 +274,10 @@ void send_quic_close_best_effort(const QuicClientBase &base) noexcept {
       return std::unexpected(Error{.code = ErrorCode::IoError, .sys_errno = errno, .message = "QUIC recv failed"});
     }
     const int rc = ngtcp2_conn_read_pkt(base.conn, &path, &pi, pkt.data(), static_cast<std::size_t>(n), quic_now_ns());
+    if (base.failed) {
+      return std::unexpected(
+          Error{.code = ErrorCode::ResourceExhausted, .sys_errno = 0, .message = "QUIC response exceeds max DNS size"});
+    }
     if (rc != 0) {
       if (rc == NGTCP2_ERR_DRAINING || rc == NGTCP2_ERR_CLOSING) {
         base.done = true;
@@ -309,6 +314,11 @@ int doq_recv_stream_data_cb(ngtcp2_conn *conn, std::uint32_t flags, std::int64_t
     return 0;
   }
   if (datalen > 0) {
+    if (datalen > kMaxQuicDnsRecvSize || st->recv_buf.size() > kMaxQuicDnsRecvSize - datalen) {
+      st->base.failed = true;
+      st->base.done = true;
+      return NGTCP2_ERR_CALLBACK_FAILURE;
+    }
     const auto *ptr = reinterpret_cast<const std::byte *>(data);
     st->recv_buf.insert(st->recv_buf.end(), ptr, ptr + datalen);
     ngtcp2_conn_extend_max_stream_offset(conn, stream_id, datalen);
@@ -416,6 +426,11 @@ int h3_recv_data_cb(nghttp3_conn * /*conn*/, std::int64_t stream_id, const std::
                     void *user_data, void * /*stream_user_data*/) {
   auto *st = static_cast<Doh3ClientState *>(user_data);
   if (stream_id == st->req_stream_id && datalen > 0) {
+    if (datalen > kMaxQuicDnsRecvSize || st->response_body.size() > kMaxQuicDnsRecvSize - datalen) {
+      st->base.failed = true;
+      st->base.done = true;
+      return NGHTTP3_ERR_CALLBACK_FAILURE;
+    }
     const auto *ptr = reinterpret_cast<const std::byte *>(data);
     st->response_body.insert(st->response_body.end(), ptr, ptr + datalen);
   }
@@ -685,6 +700,10 @@ Result<std::vector<std::byte>> exchange_doq(const UpstreamEndpoint &endpoint, st
   }
   NXDROP_TU::send_quic_close_best_effort(st.base);
 
+  if (st.base.failed) {
+    return std::unexpected(
+        Error{.code = ErrorCode::ResourceExhausted, .sys_errno = 0, .message = "DoQ response exceeds max DNS size"});
+  }
   if (st.recv_buf.size() < 2 + kDnsHeaderSize) {
     return std::unexpected(Error{.code = ErrorCode::IoError, .sys_errno = 0, .message = "truncated DoQ response"});
   }
@@ -748,6 +767,10 @@ Result<std::vector<std::byte>> exchange_doh3(const UpstreamEndpoint &endpoint, s
   }
   NXDROP_TU::send_quic_close_best_effort(st.base);
 
+  if (st.base.failed) {
+    return std::unexpected(
+        Error{.code = ErrorCode::ResourceExhausted, .sys_errno = 0, .message = "DoH3 response exceeds max DNS size"});
+  }
   if (st.status_code != 200) {
     return std::unexpected(Error{.code = ErrorCode::IoError, .sys_errno = 0, .message = "DoH3 non-200 HTTP status"});
   }

@@ -22,7 +22,7 @@ if(NXDROP_ENABLE_SANITIZERS)
     endif()
 endif()
 
-if(UNIX AND NOT APPLE)
+if(UNIX AND NOT APPLE AND NOT CMAKE_CROSSCOMPILING)
     add_compile_options(-gz=zstd)
     add_link_options(-Xlinker --compress-debug-sections=zstd)
     if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")

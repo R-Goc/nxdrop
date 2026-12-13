@@ -20,6 +20,7 @@
 #include <string>
 #include <string_view>
 #include <sys/socket.h>
+#include <system_error>
 #include <thread>
 #include <transport/DnsTransport.hpp>
 #include <unistd.h>
@@ -33,8 +34,11 @@ namespace NXDROP_TU {
 using Clock = std::chrono::steady_clock;
 
 constexpr std::size_t kMaxDnsMessageSize = 65535;
+constexpr std::size_t kMaxDoqFrameSize = 2 + kMaxDnsMessageSize;
 constexpr std::size_t kMaxQuicUdpPayload = 1452;
 constexpr std::size_t kServerScidLen = 16;
+constexpr std::uint32_t kDefaultMaxConnections = 128;
+constexpr std::uint32_t kH2MaxConcurrentStreams = 16;
 
 struct FdGuard {
   int fd{-1};
@@ -351,7 +355,7 @@ int alpn_select_cb(SSL * /*ssl*/, const unsigned char **out, unsigned char *outl
 
 void handle_tcp_client(int client_fd, const SocketAddr &peer, DnsQueryHandlerFn handler, void *handler_ctx,
                        int timeout_ms, const std::atomic<bool> &stop_requested) {
-  std::vector<std::byte> resp_buf(4096);
+  std::vector<std::byte> resp_buf(kMaxDnsMessageSize);
   while (!stop_requested.load(std::memory_order_relaxed)) {
     const auto deadline = Clock::now() + std::chrono::milliseconds(timeout_ms);
     std::array<std::byte, 2> len_buf{};
@@ -394,7 +398,7 @@ void handle_dot_client(int client_fd, const SocketAddr &peer, SSL_CTX *ssl_ctx, 
     return;
   }
 
-  std::vector<std::byte> resp_buf(4096);
+  std::vector<std::byte> resp_buf(kMaxDnsMessageSize);
   while (!stop_requested.load(std::memory_order_relaxed)) {
     const auto deadline = Clock::now() + std::chrono::milliseconds(timeout_ms);
     std::array<std::byte, 2> len_buf{};
@@ -441,6 +445,7 @@ struct DohServerState {
   DnsQueryHandlerFn handler{nullptr};
   void *handler_ctx{nullptr};
   std::unordered_map<std::int32_t, std::unique_ptr<DohServerStream>> streams;
+  std::vector<std::byte> resp_buf;
   bool responded{false};
   bool want_ssl_write{false};
 };
@@ -471,14 +476,19 @@ nghttp2_ssize doh_srv_send_cb(nghttp2_session * /*session*/, const std::uint8_t 
   return NGHTTP2_ERR_CALLBACK_FAILURE;
 }
 
-int doh_srv_data_cb(nghttp2_session * /*session*/, std::uint8_t /*flags*/, std::int32_t stream_id,
-                    const std::uint8_t *data, std::size_t len, void *user_data) {
+int doh_srv_data_cb(nghttp2_session *session, std::uint8_t /*flags*/, std::int32_t stream_id, const std::uint8_t *data,
+                    std::size_t len, void *user_data) {
   auto *st = static_cast<DohServerState *>(user_data);
   auto &stream = st->streams[stream_id];
   if (!stream) {
     stream = std::make_unique<DohServerStream>();
   }
   if (len > 0) {
+    if (len > kMaxDnsMessageSize || stream->req_body.size() > kMaxDnsMessageSize - len) {
+      stream->req_body.clear();
+      (void)nghttp2_submit_rst_stream(session, NGHTTP2_FLAG_NONE, stream_id, NGHTTP2_REFUSED_STREAM);
+      return 0;
+    }
     const auto *ptr = reinterpret_cast<const std::byte *>(data);
     stream->req_body.insert(stream->req_body.end(), ptr, ptr + len);
   }
@@ -513,16 +523,18 @@ int doh_srv_frame_recv_cb(nghttp2_session *session, const nghttp2_frame *frame, 
     return 0;
   }
   DohServerStream *stream = it->second.get();
-  std::vector<std::byte> resp_buf(4096);
-  const auto res = st->handler(st->handler_ctx, stream->req_body, st->peer, resp_buf);
-  if (!res || *res == 0) {
+  if (st->resp_buf.size() < kMaxDnsMessageSize) {
+    st->resp_buf.resize(kMaxDnsMessageSize);
+  }
+  const auto res = st->handler(st->handler_ctx, stream->req_body, st->peer, st->resp_buf);
+  if (!res || *res == 0 || *res > kMaxDnsMessageSize) {
     const std::array<nghttp2_nv, 1> err_hdrs = {make_h2_nv(":status", "400")};
     (void)nghttp2_submit_response2(session, frame->hd.stream_id, err_hdrs.data(), err_hdrs.size(), nullptr);
     st->responded = true;
     return 0;
   }
 
-  stream->resp_body.assign(resp_buf.begin(), resp_buf.begin() + static_cast<std::ptrdiff_t>(*res));
+  stream->resp_body.assign(st->resp_buf.begin(), st->resp_buf.begin() + static_cast<std::ptrdiff_t>(*res));
   stream->resp_offset = 0;
 
   const std::string content_len = std::to_string(stream->resp_body.size());
@@ -579,7 +591,10 @@ void handle_doh_client(int client_fd, const SocketAddr &peer, SSL_CTX *ssl_ctx, 
   }
   const Nghttp2SessionPtr session(raw_session);
 
-  (void)nghttp2_submit_settings(session.get(), NGHTTP2_FLAG_NONE, nullptr, 0);
+  const std::array<nghttp2_settings_entry, 1> h2_settings = {{
+      {.settings_id = NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS, .value = kH2MaxConcurrentStreams},
+  }};
+  (void)nghttp2_submit_settings(session.get(), NGHTTP2_FLAG_NONE, h2_settings.data(), h2_settings.size());
 
   std::array<std::uint8_t, 8192> io_buf{};
   while (!stop_requested.load(std::memory_order_relaxed)) {
@@ -648,6 +663,7 @@ struct QuicServerSession {
   std::string scid_key;
   std::string orig_dcid_key;
   std::unordered_map<std::int64_t, std::unique_ptr<QuicStreamBuf>> streams;
+  std::vector<std::byte> resp_buf;
   bool h3_ready{false};
   bool closed{false};
 
@@ -715,6 +731,13 @@ int srv_h3_recv_data_cb(nghttp3_conn * /*conn*/, std::int64_t stream_id, const s
     sb = std::make_unique<QuicStreamBuf>();
   }
   if (datalen > 0) {
+    if (datalen > kMaxDnsMessageSize || sb->rx.size() > kMaxDnsMessageSize - datalen) {
+      sb->rx.clear();
+      if (sess->conn != nullptr) {
+        (void)ngtcp2_conn_shutdown_stream(sess->conn, 0, stream_id, 0);
+      }
+      return NGHTTP3_ERR_CALLBACK_FAILURE;
+    }
     const auto *ptr = reinterpret_cast<const std::byte *>(data);
     sb->rx.insert(sb->rx.end(), ptr, ptr + datalen);
   }
@@ -759,15 +782,17 @@ int srv_h3_end_stream_cb(nghttp3_conn *conn, std::int64_t stream_id, void *user_
   QuicStreamBuf *sb = it->second.get();
   sb->handled = true;
 
-  std::vector<std::byte> resp_buf(4096);
-  const auto res = sess->handler(sess->handler_ctx, sb->rx, sess->remote_addr, resp_buf);
-  if (!res || *res == 0) {
+  if (sess->resp_buf.size() < kMaxDnsMessageSize) {
+    sess->resp_buf.resize(kMaxDnsMessageSize);
+  }
+  const auto res = sess->handler(sess->handler_ctx, sb->rx, sess->remote_addr, sess->resp_buf);
+  if (!res || *res == 0 || *res > kMaxDnsMessageSize) {
     const std::array<nghttp3_nv, 1> err_hdrs = {make_h3_nv(":status", "400")};
     (void)nghttp3_conn_submit_response(conn, stream_id, err_hdrs.data(), err_hdrs.size(), nullptr);
     return 0;
   }
 
-  sb->tx.assign(resp_buf.begin(), resp_buf.begin() + static_cast<std::ptrdiff_t>(*res));
+  sb->tx.assign(sess->resp_buf.begin(), sess->resp_buf.begin() + static_cast<std::ptrdiff_t>(*res));
   sb->tx_offset = 0;
 
   const std::string content_len = std::to_string(sb->tx.size());
@@ -847,6 +872,11 @@ int srv_quic_recv_stream_data_cb(ngtcp2_conn *conn, std::uint32_t flags, std::in
     sb = std::make_unique<QuicStreamBuf>();
   }
   if (datalen > 0) {
+    if (sb->handled || datalen > kMaxDoqFrameSize || sb->rx.size() > kMaxDoqFrameSize - datalen) {
+      sb->rx.clear();
+      (void)ngtcp2_conn_shutdown_stream(conn, 0, stream_id, 0);
+      return 0;
+    }
     const auto *ptr = reinterpret_cast<const std::byte *>(data);
     sb->rx.insert(sb->rx.end(), ptr, ptr + datalen);
     ngtcp2_conn_extend_max_stream_offset(conn, stream_id, datalen);
@@ -858,13 +888,15 @@ int srv_quic_recv_stream_data_cb(ngtcp2_conn *conn, std::uint32_t flags, std::in
     if (sb->rx.size() >= 2 + qlen) {
       sb->handled = true;
       const auto query_span = std::span<const std::byte>(sb->rx.data() + 2, qlen);
-      std::vector<std::byte> resp_buf(4096);
-      if (const auto res = sess->handler(sess->handler_ctx, query_span, sess->remote_addr, resp_buf);
+      if (sess->resp_buf.size() < kMaxDnsMessageSize) {
+        sess->resp_buf.resize(kMaxDnsMessageSize);
+      }
+      if (const auto res = sess->handler(sess->handler_ctx, query_span, sess->remote_addr, sess->resp_buf);
           res && *res > 0 && *res <= kMaxDnsMessageSize) {
         sb->tx.resize(2 + *res);
         sb->tx[0] = static_cast<std::byte>((*res >> 8U) & 0xFFU);
         sb->tx[1] = static_cast<std::byte>(*res & 0xFFU);
-        std::memcpy(sb->tx.data() + 2, resp_buf.data(), *res);
+        std::memcpy(sb->tx.data() + 2, sess->resp_buf.data(), *res);
         sb->tx_offset = 0;
       }
     }
@@ -883,10 +915,11 @@ int srv_quic_acked_stream_data_cb(ngtcp2_conn * /*conn*/, std::int64_t stream_id
 
 int srv_quic_stream_close_cb(ngtcp2_conn * /*conn*/, std::uint32_t /*flags*/, std::int64_t stream_id,
                              std::uint64_t app_error_code, void *user_data, void * /*stream_user_data*/) {
-  const auto *sess = static_cast<QuicServerSession *>(user_data);
+  auto *sess = static_cast<QuicServerSession *>(user_data);
   if (sess->h3_conn != nullptr) {
     (void)nghttp3_conn_close_stream(sess->h3_conn, stream_id, app_error_code);
   }
+  sess->streams.erase(stream_id);
   return 0;
 }
 
@@ -1084,7 +1117,9 @@ struct EncryptedListener::Impl {
   SocketAddr bound_addr{};
   NXDROP_TU::SslCtxPtr ssl_ctx;
   std::vector<std::unique_ptr<NXDROP_TU::QuicServerSession>> quic_sessions;
+  std::unordered_map<std::string, std::size_t> quic_cid_index;
   std::vector<std::unique_ptr<ClientWorker>> client_workers;
+  std::atomic<std::uint32_t> active_connections{0};
   std::atomic<bool> stop_requested{false};
 
   void reap_finished_workers() {
@@ -1111,6 +1146,7 @@ struct EncryptedListener::Impl {
   ~Impl() {
     stop_requested.store(true, std::memory_order_relaxed);
     join_all_workers();
+    quic_cid_index.clear();
     quic_sessions.clear();
     if (listen_fd >= 0) {
       ::close(listen_fd);
@@ -1125,33 +1161,78 @@ struct EncryptedListener::Impl {
     if (client_fd < 0) {
       return;
     }
+    const std::uint32_t max_conn =
+        (config.max_connections > 0) ? config.max_connections : NXDROP_TU::kDefaultMaxConnections;
+    if (active_connections.load(std::memory_order_relaxed) >= max_conn) {
+      ::close(client_fd);
+      return;
+    }
+    active_connections.fetch_add(1, std::memory_order_relaxed);
     auto cw = std::make_unique<ClientWorker>();
     auto *cw_ptr = cw.get();
-    cw->worker = std::thread([this, cw_ptr, client_fd, peer] {
-      const NXDROP_TU::FdGuard guard(client_fd);
-      if (config.proto == TransportProto::Tcp) {
-        NXDROP_TU::handle_tcp_client(guard.fd, peer, handler, handler_ctx, config.io_timeout_ms, stop_requested);
-      } else if (config.proto == TransportProto::DoT) {
-        NXDROP_TU::handle_dot_client(guard.fd, peer, ssl_ctx.get(), handler, handler_ctx, config.io_timeout_ms,
-                                     stop_requested);
-      } else if (config.proto == TransportProto::DoH) {
-        NXDROP_TU::handle_doh_client(guard.fd, peer, ssl_ctx.get(), handler, handler_ctx, config.io_timeout_ms,
-                                     stop_requested);
-      }
-      cw_ptr->finished.store(true, std::memory_order_release);
-    });
+    try {
+      cw->worker = std::thread([this, cw_ptr, client_fd, peer] {
+        struct ActiveConnGuard {
+          std::atomic<std::uint32_t> *counter;
+          ~ActiveConnGuard() { counter->fetch_sub(1, std::memory_order_relaxed); }
+        };
+        const ActiveConnGuard conn_guard{.counter = &active_connections};
+        const NXDROP_TU::FdGuard guard(client_fd);
+        if (config.proto == TransportProto::Tcp) {
+          NXDROP_TU::handle_tcp_client(guard.fd, peer, handler, handler_ctx, config.io_timeout_ms, stop_requested);
+        } else if (config.proto == TransportProto::DoT) {
+          NXDROP_TU::handle_dot_client(guard.fd, peer, ssl_ctx.get(), handler, handler_ctx, config.io_timeout_ms,
+                                       stop_requested);
+        } else if (config.proto == TransportProto::DoH) {
+          NXDROP_TU::handle_doh_client(guard.fd, peer, ssl_ctx.get(), handler, handler_ctx, config.io_timeout_ms,
+                                       stop_requested);
+        }
+        cw_ptr->finished.store(true, std::memory_order_release);
+      });
+    } catch (const std::system_error &) {
+      active_connections.fetch_sub(1, std::memory_order_relaxed);
+      ::close(client_fd);
+      return;
+    }
     client_workers.push_back(std::move(cw));
+  }
+
+  void erase_closed_quic_sessions() {
+    std::size_t i = 0;
+    while (i < quic_sessions.size()) {
+      if (!quic_sessions[i] || quic_sessions[i]->closed) {
+        if (quic_sessions[i]) {
+          quic_cid_index.erase(quic_sessions[i]->scid_key);
+          quic_cid_index.erase(quic_sessions[i]->orig_dcid_key);
+        }
+        const std::size_t last = quic_sessions.size() - 1;
+        if (i != last) {
+          quic_sessions[i] = std::move(quic_sessions[last]);
+          if (quic_sessions[i]) {
+            quic_cid_index[quic_sessions[i]->scid_key] = i;
+            quic_cid_index[quic_sessions[i]->orig_dcid_key] = i;
+          }
+        }
+        quic_sessions.pop_back();
+      } else {
+        ++i;
+      }
+    }
   }
 
   [[nodiscard]] NXDROP_TU::QuicServerSession *
   find_or_accept_quic_session(const SocketAddr &peer, std::span<const std::uint8_t> pkt, const ngtcp2_version_cid &vc) {
-    const std::string_view dcid_sv(reinterpret_cast<const char *>(vc.dcid), vc.dcidlen);
-    for (const auto &sess : quic_sessions) {
-      if (sess->scid_key == dcid_sv || sess->orig_dcid_key == dcid_sv) {
-        return sess.get();
-      }
+    const std::string dcid_key(reinterpret_cast<const char *>(vc.dcid), vc.dcidlen);
+    if (const auto it = quic_cid_index.find(dcid_key); it != quic_cid_index.end()) {
+      return quic_sessions[it->second].get();
     }
-    if ((pkt[0] & 0x80U) == 0U) {
+    const std::size_t max_conn =
+        (config.max_connections > 0) ? config.max_connections : NXDROP_TU::kDefaultMaxConnections;
+    if (quic_sessions.size() >= max_conn) {
+      return nullptr;
+    }
+    ngtcp2_pkt_hd hd{};
+    if (ngtcp2_accept(&hd, pkt.data(), pkt.size()) != 0 || hd.type != NGTCP2_PKT_INITIAL) {
       return nullptr;
     }
     auto created = NXDROP_TU::accept_quic_session(config.proto, listen_fd, bound_addr, peer, ssl_ctx.get(), handler,
@@ -1160,7 +1241,10 @@ struct EncryptedListener::Impl {
       return nullptr;
     }
     auto *ptr = created.get();
+    const std::size_t idx = quic_sessions.size();
     quic_sessions.push_back(std::move(created));
+    quic_cid_index[ptr->scid_key] = idx;
+    quic_cid_index[ptr->orig_dcid_key] = idx;
     return ptr;
   }
 
@@ -1208,7 +1292,7 @@ struct EncryptedListener::Impl {
         }
       }
     }
-    std::erase_if(quic_sessions, [](const auto &s) { return !s || s->closed; });
+    erase_closed_quic_sessions();
   }
 };
 

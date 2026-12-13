@@ -177,7 +177,11 @@ code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;back
 
   $('reloadBtn').addEventListener('click', async () => {
     try {
-      const r = await fetchJson('/api/reload', { method: 'POST' });
+      const r = await fetchJson('/api/reload', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}'
+      });
       setStatus('Reloaded (gen #' + r.generation + ', ' + r.rule_count + ' rules)');
       refresh();
     } catch (err) {

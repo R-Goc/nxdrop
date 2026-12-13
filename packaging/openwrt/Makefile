@@ -36,6 +36,9 @@ define Package/nxdrop/conffiles
 /etc/nxdrop/config.toml
 endef
 
+# Requires OpenWrt 25.12+ with OpenSSL 3.5+ for ngtcp2_crypto_ossl QUIC TLS support.
+# When building offline with vendored header-only deps (tomlplusplus, cpp-httplib),
+# also pass -DFETCHCONTENT_FULLY_DISCONNECTED=ON (and corresponding source dirs or preinstalled CMake packages).
 # Set -DNXDROP_GLOBAL_ALLOCATOR=mimalloc to link mimalloc-static for non-sanitizer builds.
 CMAKE_OPTIONS += \
 	-DCMAKE_BUILD_TYPE=Release \
@@ -44,7 +47,7 @@ CMAKE_OPTIONS += \
 
 define Package/nxdrop/install
 	$(INSTALL_DIR) $(1)/usr/sbin
-	$(INSTALL_BIN) $(PKG_BUILD_DIR)/bin/nxdrop $(1)/usr/sbin/nxdrop
+	$(INSTALL_BIN) $(PKG_INSTALL_DIR)/usr/bin/nxdrop $(1)/usr/sbin/nxdrop
 	$(INSTALL_DIR) $(1)/etc/init.d
 	$(INSTALL_BIN) ./files/nxdrop.init $(1)/etc/init.d/nxdrop
 	$(INSTALL_DIR) $(1)/etc/nxdrop

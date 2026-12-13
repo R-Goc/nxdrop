@@ -10,10 +10,12 @@
 #include <fcntl.h>
 #include <fstream>
 #include <httplib.h>
+#include <limits>
 #include <memory>
 #include <netdb.h>
 #include <openssl/ssl.h>
 #include <openssl/x509v3.h>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -267,7 +269,7 @@ struct SslDeleter {
   return write_file_atomic(meta_path, content);
 }
 
-[[nodiscard]] Result<std::string> decode_chunked_body(std::string_view raw, std::size_t max_bytes) {
+[[nodiscard]] Result<std::string> decode_chunked_body_impl(std::string_view raw, std::size_t max_bytes) {
   std::string out;
   std::size_t pos = 0;
   while (pos < raw.size()) {
@@ -290,18 +292,19 @@ struct SslDeleter {
     if (chunk_len == 0) {
       return out;
     }
-    if (out.size() + chunk_len > max_bytes) {
+    if (chunk_len > max_bytes - out.size()) {
       return std::unexpected(
           Error{.code = ErrorCode::ResourceExhausted, .sys_errno = 0, .message = "filter list exceeds max_bytes"});
     }
-    if (pos + chunk_len + 2 > raw.size()) {
+    if (chunk_len > raw.size() - pos || raw.size() - pos - chunk_len < 2) {
       return std::unexpected(
           Error{.code = ErrorCode::IoError, .sys_errno = 0, .message = "truncated chunked HTTP body"});
     }
     out.append(raw.data() + pos, chunk_len);
     pos += chunk_len + 2;
   }
-  return out;
+  return std::unexpected(
+      Error{.code = ErrorCode::IoError, .sys_errno = 0, .message = "missing terminating chunk in HTTP body"});
 }
 
 [[nodiscard]] Result<HttpRawResponse> fetch_http(const ParsedUrl &u, const ListFetchRequest &req,
@@ -321,14 +324,27 @@ struct SslDeleter {
     headers.emplace("If-Modified-Since", meta.last_modified);
   }
 
-  const httplib::Result res = client.Get(u.path, headers);
+  std::string body;
+  bool exceeded = false;
+  const httplib::Result res = client.Get(u.path, headers, [&](const char *data, std::size_t data_length) -> bool {
+    if (data_length > req.max_bytes || body.size() > req.max_bytes - data_length) {
+      exceeded = true;
+      return false;
+    }
+    body.append(data, data_length);
+    return true;
+  });
+  if (exceeded) {
+    return std::unexpected(
+        Error{.code = ErrorCode::ResourceExhausted, .sys_errno = 0, .message = "filter list exceeds max_bytes"});
+  }
   if (!res) {
     return std::unexpected(Error{.code = ErrorCode::IoError, .sys_errno = 0, .message = "HTTP GET request failed"});
   }
 
   HttpRawResponse out{};
   out.status_code = res->status;
-  out.body = res->body;
+  out.body = std::move(body);
   if (res->has_header("ETag")) {
     out.etag = res->get_header_value("ETag");
   }
@@ -400,6 +416,7 @@ struct SslDeleter {
   HttpRawResponse out{};
   out.status_code = status_code;
   bool chunked = false;
+  std::optional<std::size_t> expected_content_length;
 
   std::size_t pos = (first_crlf == std::string_view::npos) ? header_block.size() : first_crlf + 2;
   while (pos < header_block.size()) {
@@ -420,20 +437,33 @@ struct SslDeleter {
       out.last_modified = std::string(val);
     } else if (iequals_ascii(name, "Transfer-Encoding") && iequals_ascii(val, "chunked")) {
       chunked = true;
+    } else if (iequals_ascii(name, "Content-Length")) {
+      std::size_t parsed_len = 0;
+      const auto [cl_ptr, cl_ec] = std::from_chars(val.data(), val.data() + val.size(), parsed_len);
+      if (cl_ec != std::errc{} || cl_ptr != val.data() + val.size()) {
+        return std::unexpected(
+            Error{.code = ErrorCode::IoError, .sys_errno = 0, .message = "invalid Content-Length header"});
+      }
+      expected_content_length = parsed_len;
     }
   }
 
   if (status_code == 200) {
     if (chunked) {
-      auto decoded = decode_chunked_body(raw_body, max_bytes);
+      auto decoded = decode_chunked_body_impl(raw_body, max_bytes);
       if (!decoded) {
         return std::unexpected(decoded.error());
       }
       out.body = std::move(*decoded);
     } else {
-      if (raw_body.size() > max_bytes) {
+      if ((expected_content_length.has_value() && *expected_content_length > max_bytes) ||
+          raw_body.size() > max_bytes) {
         return std::unexpected(
             Error{.code = ErrorCode::ResourceExhausted, .sys_errno = 0, .message = "filter list exceeds max_bytes"});
+      }
+      if (expected_content_length.has_value() && raw_body.size() != *expected_content_length) {
+        return std::unexpected(
+            Error{.code = ErrorCode::IoError, .sys_errno = 0, .message = "HTTPS response body length mismatch"});
       }
       out.body = std::string(raw_body);
     }
@@ -498,18 +528,33 @@ struct SslDeleter {
 
   std::string raw_resp;
   std::array<char, 16384> buf{};
-  const std::size_t max_raw = req.max_bytes + 65536U;
+  const std::size_t max_raw = (req.max_bytes <= std::numeric_limits<std::size_t>::max() - 65536U)
+                                  ? (req.max_bytes + 65536U)
+                                  : std::numeric_limits<std::size_t>::max();
   while (true) {
     const int n = SSL_read(ssl.get(), buf.data(), static_cast<int>(buf.size()));
     if (n > 0) {
-      if (raw_resp.size() + static_cast<std::size_t>(n) > max_raw) {
+      const auto un = static_cast<std::size_t>(n);
+      if (un > max_raw || raw_resp.size() > max_raw - un) {
         return std::unexpected(
             Error{.code = ErrorCode::ResourceExhausted, .sys_errno = 0, .message = "HTTPS response exceeds max_bytes"});
       }
-      raw_resp.append(buf.data(), static_cast<std::size_t>(n));
-    } else {
+      raw_resp.append(buf.data(), un);
+      continue;
+    }
+    const int ssl_err = SSL_get_error(ssl.get(), n);
+    if (ssl_err == SSL_ERROR_ZERO_RETURN) {
       break;
     }
+    if (ssl_err == SSL_ERROR_WANT_READ || ssl_err == SSL_ERROR_WANT_WRITE) {
+      continue;
+    }
+    if (ssl_err == SSL_ERROR_SYSCALL && errno == EINTR) {
+      continue;
+    }
+    return std::unexpected(Error{.code = ErrorCode::IoError,
+                                 .sys_errno = (ssl_err == SSL_ERROR_SYSCALL) ? errno : 0,
+                                 .message = "TLS read error or premature EOF while fetching filter list"});
   }
   (void)SSL_shutdown(ssl.get());
   return parse_http1_response(raw_resp, req.max_bytes);
@@ -517,6 +562,14 @@ struct SslDeleter {
 
 } // namespace NXDROP_TU
 } // namespace
+
+namespace detail {
+
+Result<std::string> decode_chunked_body(std::string_view raw, std::size_t max_bytes) {
+  return NXDROP_TU::decode_chunked_body_impl(raw, max_bytes);
+}
+
+} // namespace detail
 
 Result<ListFetchResult> fetch_filter_list(const ListFetchRequest &req) {
   if (req.url.empty() || req.dest_path.empty()) {

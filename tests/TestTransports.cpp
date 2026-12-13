@@ -705,3 +705,96 @@ TEST_CASE("DnsServer dispatches UDP cache misses asynchronously without blocking
   server->stop();
   srv_thread.join();
 }
+
+TEST_CASE("EncryptedListener serves DNS responses larger than 4096 bytes over TCP and DoT", "[transport][large]") {
+  const TlsCredentials creds = NXDROP_TU::generate_ephemeral_self_signed_tls();
+  const auto lo_zero = SocketAddr::from_ipv4("127.0.0.1", 0);
+  REQUIRE(lo_zero.has_value());
+
+  struct LargeTxtHandler {
+    static Result<std::size_t> handle(void * /*ctx*/, std::span<const std::byte> query_wire,
+                                      const SocketAddr & /*peer*/, std::span<std::byte> response_buf) {
+      DnsQuestion q{};
+      if (const auto st = parse_dns_query(query_wire, q); !st) {
+        return std::unexpected(st.error());
+      }
+      std::vector<std::byte> pkt;
+      pkt.reserve(5400);
+      const auto flags = static_cast<std::uint16_t>(static_cast<std::uint32_t>(kDnsFlagQr) | kDnsFlagRd | kDnsFlagRa);
+      NXDROP_TU::append_u16(pkt, q.id);
+      NXDROP_TU::append_u16(pkt, flags);
+      NXDROP_TU::append_u16(pkt, 1);
+      NXDROP_TU::append_u16(pkt, 1);
+      NXDROP_TU::append_u16(pkt, 0);
+      NXDROP_TU::append_u16(pkt, 0);
+      NXDROP_TU::append_qname(pkt, q.qname());
+      NXDROP_TU::append_u16(pkt, kDnsTypeTxt);
+      NXDROP_TU::append_u16(pkt, kDnsClassIn);
+
+      // Build a 5000-byte TXT RR composed of 25-byte character-strings (200 * 26 = 5200 bytes RDATA).
+      constexpr std::uint16_t kChunkCount = 200;
+      constexpr std::uint8_t kChunkLen = 25;
+      constexpr std::uint16_t kRdLen = kChunkCount * (1U + kChunkLen);
+      NXDROP_TU::append_u16(pkt, 0xC00CU);
+      NXDROP_TU::append_u16(pkt, kDnsTypeTxt);
+      NXDROP_TU::append_u16(pkt, kDnsClassIn);
+      NXDROP_TU::append_u32(pkt, 60);
+      NXDROP_TU::append_u16(pkt, kRdLen);
+      for (std::uint16_t c = 0; c < kChunkCount; ++c) {
+        pkt.push_back(static_cast<std::byte>(kChunkLen));
+        for (std::uint8_t j = 0; j < kChunkLen; ++j) {
+          pkt.push_back(static_cast<std::byte>('A' + ((c + j) % 26)));
+        }
+      }
+
+      if (pkt.size() > response_buf.size()) {
+        return std::unexpected(Error{.code = ErrorCode::ResourceExhausted, .sys_errno = 0, .message = "buf too small"});
+      }
+      std::memcpy(response_buf.data(), pkt.data(), pkt.size());
+      return pkt.size();
+    }
+  };
+
+  const std::array<TransportProto, 2> protos = {TransportProto::Tcp, TransportProto::DoT};
+  for (const TransportProto proto : protos) {
+    DYNAMIC_SECTION("Large DNS response over " << transport_proto_name(proto)) {
+      const EncryptedListenerConfig lcfg{
+          .proto = proto,
+          .bind_addr = *lo_zero,
+          .reuse_port = true,
+          .tls = (proto == TransportProto::Tcp) ? TlsCredentials{} : creds,
+          .doh_path = "/dns-query",
+          .io_timeout_ms = 2000,
+      };
+      auto listener_res = EncryptedListener::create(lcfg, &LargeTxtHandler::handle, nullptr);
+      REQUIRE(listener_res.has_value());
+      auto listener = std::move(*listener_res);
+
+      std::thread srv_thread([&] { listener->run(); });
+      struct StopJoin {
+        EncryptedListener *l;
+        std::thread *t;
+        ~StopJoin() {
+          l->stop();
+          if (t->joinable()) {
+            t->join();
+          }
+        }
+      };
+      const StopJoin guard{.l = listener.get(), .t = &srv_thread};
+
+      const UpstreamEndpoint ep =
+          UpstreamEndpoint::from_socket_addr(listener->bound_addr(), proto, "localhost", "/dns-query", true);
+      const auto txid = static_cast<std::uint16_t>(0xB000U + static_cast<std::uint16_t>(proto));
+      const auto query = NXDROP_TU::make_query(txid, "large-dnssec.example.com", kDnsTypeTxt);
+
+      const auto resp_res = exchange_dns(ep, query, txid, 3000);
+      REQUIRE(resp_res.has_value());
+      CHECK(resp_res->size() > 5000U);
+      DnsHeader hdr{};
+      REQUIRE(parse_dns_header(*resp_res, hdr).has_value());
+      CHECK(hdr.id == txid);
+      CHECK(hdr.ancount == 1);
+    }
+  }
+}

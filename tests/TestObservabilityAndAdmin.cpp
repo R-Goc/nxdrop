@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <fstream>
 #include <httplib.h>
+#include <limits>
 #include <obs/Metrics.hpp>
 #include <obs/QueryLog.hpp>
 #include <resolver/ForwardingResolver.hpp>
@@ -442,10 +443,23 @@ TEST_CASE("AdminServer end-to-end HTTP API, annotation, live policy switch, rule
   CHECK(mode_res->status == 200);
   CHECK(resolver.policy() == nxdrop::UpstreamPolicy::Parallel);
 
-  const auto mode_rr = cli.Post("/api/upstream-mode", auth_hdr, "round_robin", "text/plain");
+  // Non-JSON Content-Type is rejected with 415 to prevent cross-site form/text CSRF.
+  const auto mode_plain = cli.Post("/api/upstream-mode", auth_hdr, "round_robin", "text/plain");
+  REQUIRE(mode_plain != nullptr);
+  CHECK(mode_plain->status == 415);
+  CHECK(resolver.policy() == nxdrop::UpstreamPolicy::Parallel);
+
+  const auto mode_rr =
+      cli.Post("/api/upstream-mode", auth_hdr, R"({"mode":"round_robin"})", "application/json; charset=utf-8");
   REQUIRE(mode_rr != nullptr);
   CHECK(mode_rr->status == 200);
   CHECK(resolver.policy() == nxdrop::UpstreamPolicy::RoundRobin);
+
+  // Oversized payload (> 64 KiB) is rejected.
+  const std::string huge_body = R"({"rule":")" + std::string(std::size_t{70} * 1024U, 'a') + R"("})";
+  const auto huge_res = cli.Post("/api/rules", auth_hdr, huge_body, "application/json");
+  REQUIRE(huge_res != nullptr);
+  CHECK(huge_res->status == 413);
 
   // POST /api/rules appends custom rule and immediately blocks in RuleStore
   CHECK(rule_store.load()->match("freshly-blocked.example").action == nxdrop::MatchAction::Allow);
@@ -462,6 +476,46 @@ TEST_CASE("AdminServer end-to-end HTTP API, annotation, live policy switch, rule
   CHECK(rule_store.load()->generation == gen_before + 1);
 
   admin.stop();
+}
+
+TEST_CASE("AdminServer rejects non-loopback bind without auth_token", "[admin][security]") {
+  const auto bad = nxdrop::AdminServer::create(nxdrop::AdminServerConfig{
+      .listen_host = "0.0.0.0",
+      .listen_port = 0,
+      .auth_token = "",
+      .on_reload = {},
+      .on_add_rule = {},
+  });
+  REQUIRE_FALSE(bad.has_value());
+  CHECK(bad.error().code == nxdrop::ErrorCode::InvalidArgument);
+
+  const auto bad_lan = nxdrop::AdminServer::create(nxdrop::AdminServerConfig{
+      .listen_host = "192.168.1.1",
+      .listen_port = 0,
+      .auth_token = "",
+      .on_reload = {},
+      .on_add_rule = {},
+  });
+  REQUIRE_FALSE(bad_lan.has_value());
+  CHECK(bad_lan.error().code == nxdrop::ErrorCode::InvalidArgument);
+
+  const auto ok_loopback = nxdrop::AdminServer::create(nxdrop::AdminServerConfig{
+      .listen_host = "127.0.0.1",
+      .listen_port = 0,
+      .auth_token = "",
+      .on_reload = {},
+      .on_add_rule = {},
+  });
+  CHECK(ok_loopback.has_value());
+
+  const auto ok_with_token = nxdrop::AdminServer::create(nxdrop::AdminServerConfig{
+      .listen_host = "0.0.0.0",
+      .listen_port = 0,
+      .auth_token = "strong-token",
+      .on_reload = {},
+      .on_add_rule = {},
+  });
+  CHECK(ok_with_token.has_value());
 }
 
 TEST_CASE("ListFetcher fetches over HTTP, caches ETag for 304 Not Modified, and atomically replaces on update",
@@ -542,4 +596,62 @@ TEST_CASE("ListFetcher fetches over HTTP, caches ETag for 304 Not Modified, and 
   CHECK(NXDROP_TU::read_file_contents(dest_file.path) == "||ads-v2.example^\n||tracker-v2.example^\n");
 
   std::filesystem::remove(meta_path);
+}
+
+TEST_CASE("ListFetcher aborts oversized plain HTTP responses and rejects chunked length overflows",
+          "[rules][fetcher][security]") {
+  std::atomic<std::size_t> chunks_sent{0};
+  httplib::Server svr;
+  svr.Get("/huge.txt", [&](const httplib::Request & /*req*/, httplib::Response &res) {
+    res.set_content_provider(std::size_t{2} * 1024U * 1024U, "text/plain",
+                             [&chunks_sent](std::size_t /*offset*/, std::size_t length, httplib::DataSink &sink) {
+                               const std::size_t n = std::min<std::size_t>(length, 16384U);
+                               const std::string chunk(n, 'x');
+                               chunks_sent.fetch_add(1, std::memory_order_relaxed);
+                               return sink.write(chunk.data(), chunk.size());
+                             });
+  });
+
+  const int port = svr.bind_to_any_port("127.0.0.1");
+  REQUIRE(port > 0);
+  std::thread svr_thread([&] { svr.listen_after_bind(); });
+  struct ServerStopGuard {
+    httplib::Server *s;
+    std::thread *t;
+    ~ServerStopGuard() {
+      s->stop();
+      if (t->joinable()) {
+        t->join();
+      }
+    }
+  };
+  const ServerStopGuard stop_guard{.s = &svr, .t = &svr_thread};
+
+  const NXDROP_TU::TempFileGuard dest_file("oversized_list.txt");
+  std::filesystem::remove(dest_file.path);
+
+  const nxdrop::ListFetchRequest req{
+      .url = "http://127.0.0.1:" + std::to_string(port) + "/huge.txt",
+      .dest_path = dest_file.path.string(),
+      .timeout_ms = 5000,
+      .max_bytes = 4096,
+  };
+  const auto res = nxdrop::fetch_filter_list(req);
+  REQUIRE_FALSE(res.has_value());
+  CHECK(res.error().code == nxdrop::ErrorCode::ResourceExhausted);
+  CHECK_FALSE(std::filesystem::exists(dest_file.path));
+
+  // Verify chunked decoder rejects 64-bit wraparound lengths safely without overflow.
+  const auto valid_chunked = nxdrop::detail::decode_chunked_body("5\r\nhello\r\n0\r\n\r\n", 1024);
+  REQUIRE(valid_chunked.has_value());
+  CHECK(*valid_chunked == "hello");
+
+  const auto overflow_max = nxdrop::detail::decode_chunked_body("ffffffffffffffff\r\nabcd\r\n0\r\n\r\n", 1024);
+  REQUIRE_FALSE(overflow_max.has_value());
+  CHECK(overflow_max.error().code == nxdrop::ErrorCode::ResourceExhausted);
+
+  const auto overflow_pos = nxdrop::detail::decode_chunked_body("ffffffffffffffff\r\nabcd\r\n0\r\n\r\n",
+                                                                std::numeric_limits<std::size_t>::max());
+  REQUIRE_FALSE(overflow_pos.has_value());
+  CHECK(overflow_pos.error().code == nxdrop::ErrorCode::IoError);
 }

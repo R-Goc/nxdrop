@@ -8,6 +8,7 @@
 #include <config/Config.hpp>
 #include <format>
 #include <httplib.h>
+#include <openssl/crypto.h>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -26,6 +27,24 @@ namespace NXDROP_TU {
   }
   return sv;
 }
+
+[[nodiscard]] bool iequals_ascii(std::string_view a, std::string_view b) noexcept {
+  if (a.size() != b.size()) {
+    return false;
+  }
+  for (std::size_t i = 0; i < a.size(); ++i) {
+    if (std::tolower(static_cast<unsigned char>(a[i])) != std::tolower(static_cast<unsigned char>(b[i]))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+[[nodiscard]] bool is_loopback_host(std::string_view host) noexcept {
+  return host == "127.0.0.1" || host == "::1" || host == "localhost";
+}
+
+constexpr std::size_t kMaxAdminPayloadBytes = std::size_t{64} * 1024U;
 
 // Extracts a string value for `"key":"value"` from a flat JSON object body, handling basic escapes.
 [[nodiscard]] std::optional<std::string> extract_json_string_field(std::string_view body, std::string_view key) {
@@ -134,7 +153,10 @@ struct AdminServer::Impl {
   std::atomic<std::uint16_t> bound_port{0};
   std::atomic<bool> running{false};
 
-  explicit Impl(AdminServerConfig cfg) : config(std::move(cfg)) { register_routes(); }
+  explicit Impl(AdminServerConfig cfg) : config(std::move(cfg)) {
+    server.set_payload_max_length(NXDROP_TU::kMaxAdminPayloadBytes);
+    register_routes();
+  }
 
   ~Impl() { stop(); }
 
@@ -143,11 +165,26 @@ struct AdminServer::Impl {
       return true;
     }
     const std::string expected = std::format("Bearer {}", config.auth_token);
-    if (req.get_header_value("Authorization") == expected) {
+    const std::string provided = req.get_header_value("Authorization");
+    if (provided.size() == expected.size() && CRYPTO_memcmp(provided.data(), expected.data(), expected.size()) == 0) {
       return true;
     }
     res.status = 401;
     res.set_content(R"({"error":"unauthorized"})", "application/json");
+    return false;
+  }
+
+  [[nodiscard]] static bool check_json_content_type(const httplib::Request &req, httplib::Response &res) {
+    const std::string ct = req.get_header_value("Content-Type");
+    std::string_view media_type = NXDROP_TU::trim_ascii(ct);
+    if (const std::size_t semi = media_type.find(';'); semi != std::string_view::npos) {
+      media_type = NXDROP_TU::trim_ascii(media_type.substr(0, semi));
+    }
+    if (NXDROP_TU::iequals_ascii(media_type, "application/json")) {
+      return true;
+    }
+    res.status = 415;
+    res.set_content(R"({"error":"Content-Type must be application/json"})", "application/json");
     return false;
   }
 
@@ -223,7 +260,7 @@ struct AdminServer::Impl {
   }
 
   void handle_upstream_mode(const httplib::Request &req, httplib::Response &res) const {
-    if (!check_auth(req, res)) {
+    if (!check_auth(req, res) || !check_json_content_type(req, res)) {
       return;
     }
     const std::string mode_str = NXDROP_TU::extract_body_value(req, "mode");
@@ -258,7 +295,7 @@ struct AdminServer::Impl {
   }
 
   void handle_reload(const httplib::Request &req, httplib::Response &res) const {
-    if (!check_auth(req, res)) {
+    if (!check_auth(req, res) || !check_json_content_type(req, res)) {
       return;
     }
     if (!config.on_reload) {
@@ -275,7 +312,7 @@ struct AdminServer::Impl {
   }
 
   void handle_add_rule(const httplib::Request &req, httplib::Response &res) const {
-    if (!check_auth(req, res)) {
+    if (!check_auth(req, res) || !check_json_content_type(req, res)) {
       return;
     }
     const std::string rule = std::string(NXDROP_TU::trim_ascii(NXDROP_TU::extract_body_value(req, "rule")));
@@ -360,6 +397,11 @@ Result<std::unique_ptr<AdminServer>> AdminServer::create(AdminServerConfig confi
   if (config.listen_host.empty()) {
     return std::unexpected(
         Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "admin listen_host must not be empty"});
+  }
+  if (!NXDROP_TU::is_loopback_host(config.listen_host) && config.auth_token.empty()) {
+    return std::unexpected(Error{.code = ErrorCode::InvalidArgument,
+                                 .sys_errno = 0,
+                                 .message = "admin auth_token is required for non-loopback bind address"});
   }
   auto impl = std::make_unique<Impl>(std::move(config));
   return std::unique_ptr<AdminServer>(new AdminServer(std::move(impl)));

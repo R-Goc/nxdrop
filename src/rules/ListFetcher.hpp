@@ -3,6 +3,7 @@
 #include <common/Result.hpp>
 #include <cstddef>
 #include <string>
+#include <string_view>
 
 namespace nxdrop {
 
@@ -23,5 +24,9 @@ struct ListFetchResult {
 };
 
 [[nodiscard]] Result<ListFetchResult> fetch_filter_list(const ListFetchRequest &req);
+
+namespace detail {
+[[nodiscard]] Result<std::string> decode_chunked_body(std::string_view raw, std::size_t max_bytes);
+} // namespace detail
 
 } // namespace nxdrop

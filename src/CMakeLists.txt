@@ -73,3 +73,5 @@ endif()
 
 target_compile_options(nxdrop_core PRIVATE -Wall -Wextra)
 target_compile_options(nxdrop PRIVATE -Wall -Wextra)
+
+install(TARGETS nxdrop RUNTIME DESTINATION bin)

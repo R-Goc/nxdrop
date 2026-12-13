@@ -3,6 +3,7 @@
 #include <atomic>
 #include <common/Result.hpp>
 #include <cstddef>
+#include <cstdint>
 #include <io/SocketUtil.hpp>
 #include <memory>
 #include <span>
@@ -32,6 +33,7 @@ struct EncryptedListenerConfig {
   TlsCredentials tls{};
   std::string doh_path{"/dns-query"};
   int io_timeout_ms{2000};
+  std::uint32_t max_connections{128};
 };
 
 class EncryptedListener {
