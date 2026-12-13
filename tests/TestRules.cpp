@@ -1,14 +1,18 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <chrono>
+#include <common/BumpArena.hpp>
 #include <cstdint>
+#include <cstring>
 #include <dns/DnsMessage.hpp>
 #include <io/SocketUtil.hpp>
+#include <rules/BinaryFuseFilter.hpp>
 #include <rules/ClientMatcher.hpp>
 #include <rules/RuleEngine.hpp>
 #include <rules/RuleParser.hpp>
 #include <string>
 #include <string_view>
+#include <vector>
 
 using namespace nxdrop;
 
@@ -274,4 +278,149 @@ TEST_CASE("RuleStore performs atomic RCU snapshot reloads", "[rules][rcu]") {
   REQUIRE(s2->generation == 2);
   REQUIRE(s2->match("ads.example.com").action == MatchAction::Allow);
   REQUIRE(s1->match("ads.example.com").action == MatchAction::Block);
+}
+
+TEST_CASE("BumpArena enforces alignment, grows slabs geometrically, and supports reset and release",
+          "[common][arena]") {
+  BumpArena arena(256);
+  REQUIRE(arena.slab_count() == 0);
+  REQUIRE(arena.total_slab_bytes() == 0);
+
+  // Zero-byte allocation still returns a valid MinAlign-aligned non-null pointer.
+  void *p0 = arena.allocate(0);
+  REQUIRE(p0 != nullptr);
+  REQUIRE((reinterpret_cast<std::uintptr_t>(p0) % BumpArena::kMinAlign) == 0);
+  REQUIRE(arena.slab_count() == 1);
+
+  // Check default MinAlign (8) and explicit higher alignments (16, 32, 64, 128).
+  for (const std::size_t align :
+       {std::size_t{8}, std::size_t{16}, std::size_t{32}, std::size_t{64}, std::size_t{128}}) {
+    void *p = arena.allocate(13, align);
+    REQUIRE(p != nullptr);
+    REQUIRE((reinterpret_cast<std::uintptr_t>(p) % align) == 0);
+    std::memset(p, 0xA5, 13);
+  }
+
+  // Trigger multiple slab growths including an oversized allocation.
+  for (int i = 0; i < 64; ++i) {
+    auto *arr = arena.allocate_array<std::uint64_t>(16);
+    REQUIRE(arr != nullptr);
+    REQUIRE((reinterpret_cast<std::uintptr_t>(arr) % alignof(std::uint64_t)) == 0);
+    arr[0] = static_cast<std::uint64_t>(i);
+    arr[15] = static_cast<std::uint64_t>(i) * 3ULL;
+  }
+  void *huge = arena.allocate(16384, 64);
+  REQUIRE(huge != nullptr);
+  REQUIRE((reinterpret_cast<std::uintptr_t>(huge) % 64) == 0);
+  std::memset(huge, 0x5A, 16384);
+
+  const std::size_t slabs_before_reset = arena.slab_count();
+  const std::size_t bytes_before_reset = arena.total_slab_bytes();
+  REQUIRE(slabs_before_reset >= 3);
+  REQUIRE(bytes_before_reset >= 16384);
+
+  // reset() reuses existing slabs without growing slab_count for equal/smaller workload.
+  arena.reset();
+  REQUIRE(arena.slab_count() == slabs_before_reset);
+  REQUIRE(arena.total_slab_bytes() == bytes_before_reset);
+
+  const std::string_view copied = arena.copy_string("ads.example.com");
+  REQUIRE(copied == "ads.example.com");
+  struct Pair {
+    std::uint32_t a;
+    std::uint32_t b;
+  };
+  const Pair *pair = arena.create<Pair>(Pair{.a = 42, .b = 99});
+  REQUIRE(pair->a == 42);
+  REQUIRE(pair->b == 99);
+  REQUIRE(arena.slab_count() == slabs_before_reset);
+
+  // Move semantics transfer slab ownership cleanly.
+  BumpArena moved(std::move(arena));
+  REQUIRE(moved.slab_count() == slabs_before_reset);
+
+  // release() frees all slabs and allows fresh allocation afterward.
+  moved.release();
+  REQUIRE(moved.slab_count() == 0);
+  REQUIRE(moved.total_slab_bytes() == 0);
+
+  void *fresh = moved.allocate(64);
+  REQUIRE(fresh != nullptr);
+  REQUIRE(moved.slab_count() == 1);
+}
+
+TEST_CASE("BinaryFuse8 has zero false negatives across 10k keys and FPR under 1%", "[rules][binary_fuse]") {
+  // Empty edge case
+  BinaryFuse8 empty_filter;
+  REQUIRE(empty_filter.build(std::span<const std::uint64_t>{}));
+  REQUIRE(empty_filter.empty());
+  REQUIRE_FALSE(empty_filter.contains(0ULL));
+  REQUIRE_FALSE(empty_filter.contains(12345ULL));
+
+  // Single-key edge case
+  BinaryFuse8 single_filter;
+  const std::array<std::uint64_t, 1> one_key = {0xDEADBEEFCAFEBABEULL};
+  REQUIRE(single_filter.build(std::span<const std::uint64_t>{one_key}));
+  REQUIRE_FALSE(single_filter.empty());
+  REQUIRE(single_filter.contains(one_key[0]));
+
+  // Duplicate keys edge case
+  BinaryFuse8 dup_filter;
+  const std::array<std::uint32_t, 5> dup_keys = {42U, 42U, 7U, 7U, 99U};
+  REQUIRE(dup_filter.build(std::span<const std::uint32_t>{dup_keys}));
+  REQUIRE(dup_filter.contains(42U));
+  REQUIRE(dup_filter.contains(7U));
+  REQUIRE(dup_filter.contains(99U));
+
+  // 10,000 keys: 0 false negatives, < 1% false positive rate on 100,000 disjoint keys.
+  constexpr std::size_t kNumKeys = 10000;
+  std::vector<std::uint64_t> keys;
+  keys.reserve(kNumKeys);
+  for (std::size_t i = 0; i < kNumKeys; ++i) {
+    keys.push_back((static_cast<std::uint64_t>(i) + 1ULL) * 0x9E3779B97F4A7C15ULL);
+  }
+
+  BinaryFuse8 filter;
+  REQUIRE(filter.build(std::span<const std::uint64_t>{keys}));
+  REQUIRE(filter.size_bytes() < kNumKeys * 2);
+
+  for (const std::uint64_t k : keys) {
+    REQUIRE(filter.contains(k));
+  }
+
+  constexpr std::size_t kNegProbes = 100000;
+  std::size_t false_positives = 0;
+  for (std::size_t i = 0; i < kNegProbes; ++i) {
+    const std::uint64_t probe = (static_cast<std::uint64_t>(kNumKeys + i + 1000)) * 0x9E3779B97F4A7C15ULL;
+    if (filter.contains(probe)) {
+      ++false_positives;
+    }
+  }
+  const double fpr = static_cast<double>(false_positives) / static_cast<double>(kNegProbes);
+  REQUIRE(fpr < 0.01);
+}
+
+TEST_CASE("ShortcutPrefilter uses BinaryFuse8 for normal sets and falls back to Bloom for tiny sets",
+          "[rules][prefilter]") {
+  ShortcutPrefilter tiny;
+  const std::array<std::uint32_t, 4> tiny_keys = {101U, 202U, 303U, 404U};
+  tiny.build(tiny_keys);
+  REQUIRE_FALSE(tiny.empty());
+  REQUIRE_FALSE(tiny.uses_binary_fuse());
+  for (const std::uint32_t k : tiny_keys) {
+    REQUIRE(tiny.might_contain(k));
+  }
+
+  ShortcutPrefilter large;
+  std::vector<std::uint32_t> large_keys;
+  large_keys.reserve(512);
+  for (std::uint32_t i = 0; i < 512; ++i) {
+    large_keys.push_back(0x10000000U + (i * 2654435761U));
+  }
+  large.build(large_keys);
+  REQUIRE_FALSE(large.empty());
+  REQUIRE(large.uses_binary_fuse());
+  for (const std::uint32_t k : large_keys) {
+    REQUIRE(large.might_contain(k));
+  }
 }

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <common/BumpArena.hpp>
 #include <cstring>
 #include <dns/DnsMessage.hpp>
 #include <pcre2.h>
@@ -399,7 +400,7 @@ void SimpleDomainIndex::build(std::vector<EntryInput> entries) {
 
   std::size_t i = 0;
   while (i < entries.size()) {
-    const std::string &dom = entries[i].domain;
+    const std::string_view dom = entries[i].domain;
     const auto name_off = static_cast<std::uint32_t>(arena_.size());
     const auto name_len = static_cast<std::uint16_t>(dom.size());
     arena_.insert(arena_.end(), dom.begin(), dom.end());
@@ -448,14 +449,25 @@ std::span<const Tier1Rule> SimpleDomainIndex::find(std::string_view domain) cons
 }
 
 void ShortcutPrefilter::build(std::span<const std::uint32_t> keys) {
-  bits_.clear();
+  mode_ = Mode::Empty;
+  fuse_.clear();
+  bloom_bits_.clear();
   bit_mask_ = 0;
   if (keys.empty()) {
     return;
   }
 
+  if (keys.size() >= kBinaryFuseMinKeys && fuse_.build(keys)) {
+    mode_ = Mode::BinaryFuse;
+    return;
+  }
+
+  build_bloom(keys);
+}
+
+void ShortcutPrefilter::build_bloom(std::span<const std::uint32_t> keys) {
   const std::size_t num_bits = std::max<std::size_t>(256, NXDROP_TU::next_pow2(keys.size() * 16));
-  bits_.assign(num_bits / 64U, 0ULL);
+  bloom_bits_.assign(num_bits / 64U, 0ULL);
   bit_mask_ = static_cast<std::uint64_t>(num_bits - 1);
 
   for (const std::uint32_t key : keys) {
@@ -463,20 +475,29 @@ void ShortcutPrefilter::build(std::span<const std::uint32_t> keys) {
     const std::uint32_t h2 = NXDROP_TU::mix32(key ^ 0x9E3779B9U);
     const std::uint64_t b1 = static_cast<std::uint64_t>(h1) & bit_mask_;
     const std::uint64_t b2 = static_cast<std::uint64_t>(h2) & bit_mask_;
-    bits_[b1 >> 6U] |= (1ULL << (b1 & 63U));
-    bits_[b2 >> 6U] |= (1ULL << (b2 & 63U));
+    bloom_bits_[b1 >> 6U] |= (1ULL << (b1 & 63U));
+    bloom_bits_[b2 >> 6U] |= (1ULL << (b2 & 63U));
   }
+  mode_ = Mode::Bloom;
 }
 
-bool ShortcutPrefilter::might_contain(std::uint32_t key) const noexcept {
-  if (bits_.empty()) {
-    return false;
-  }
+bool ShortcutPrefilter::bloom_might_contain(std::uint32_t key) const noexcept {
   const std::uint32_t h1 = NXDROP_TU::mix32(key);
   const std::uint32_t h2 = NXDROP_TU::mix32(key ^ 0x9E3779B9U);
   const std::uint64_t b1 = static_cast<std::uint64_t>(h1) & bit_mask_;
   const std::uint64_t b2 = static_cast<std::uint64_t>(h2) & bit_mask_;
-  return ((bits_[b1 >> 6U] >> (b1 & 63U)) & 1ULL) != 0ULL && ((bits_[b2 >> 6U] >> (b2 & 63U)) & 1ULL) != 0ULL;
+  return ((bloom_bits_[b1 >> 6U] >> (b1 & 63U)) & 1ULL) != 0ULL &&
+         ((bloom_bits_[b2 >> 6U] >> (b2 & 63U)) & 1ULL) != 0ULL;
+}
+
+bool ShortcutPrefilter::might_contain(std::uint32_t key) const noexcept {
+  if (mode_ == Mode::BinaryFuse) [[likely]] {
+    return fuse_.contains(key);
+  }
+  if (mode_ == Mode::Bloom) {
+    return bloom_might_contain(key);
+  }
+  return false;
 }
 
 void ShortcutIndex::build(std::vector<PairInput> pairs) {
@@ -747,10 +768,11 @@ std::shared_ptr<const RuleSnapshot> RuleCompiler::build(std::uint64_t generation
   auto snap = std::make_shared<RuleSnapshot>();
   snap->generation = generation;
 
-  std::unordered_set<std::string> badfilter_keys;
+  BumpArena scratch;
+  std::unordered_set<std::string_view> badfilter_keys;
   for (const ParsedRule &r : rules_) {
     if ((r.flags & kRuleFlagBadfilter) != 0U) {
-      badfilter_keys.insert(r.canonical_key);
+      badfilter_keys.insert(scratch.copy_string(r.canonical_key));
     }
   }
 
@@ -774,7 +796,7 @@ std::shared_ptr<const RuleSnapshot> RuleCompiler::build(std::uint64_t generation
 
     if (r.kind == RuleKind::ExactDomain || r.kind == RuleKind::PureDomain) {
       tier1_inputs.push_back(SimpleDomainIndex::EntryInput{
-          .domain = r.pattern,
+          .domain = scratch.copy_string(r.pattern),
           .rule =
               Tier1Rule{
                   .list_idx = r.list_idx,

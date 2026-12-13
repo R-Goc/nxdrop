@@ -12,6 +12,7 @@ add_library(nxdrop_core STATIC
     obs/Metrics.cpp
     obs/QueryLog.cpp
     resolver/ForwardingResolver.cpp
+    rules/BinaryFuseFilter.cpp
     rules/ClientMatcher.cpp
     rules/RuleAnnotator.cpp
     rules/RuleEngine.cpp

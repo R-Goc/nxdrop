@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <rules/BinaryFuseFilter.hpp>
 #include <rules/ClientMatcher.hpp>
 #include <rules/RuleParser.hpp>
 #include <span>
@@ -64,7 +65,7 @@ public:
   };
 
   struct EntryInput {
-    std::string domain;
+    std::string_view domain;
     Tier1Rule rule{};
   };
 
@@ -84,13 +85,36 @@ private:
 
 class ShortcutPrefilter {
 public:
+  static constexpr std::size_t kBinaryFuseMinKeys = 16;
+
   void build(std::span<const std::uint32_t> keys);
   [[nodiscard]] bool might_contain(std::uint32_t key) const noexcept;
-  [[nodiscard]] bool empty() const noexcept { return bits_.empty(); }
-  [[nodiscard]] std::size_t bit_count() const noexcept { return bits_.size() * 64U; }
+  [[nodiscard]] bool empty() const noexcept { return mode_ == Mode::Empty; }
+  [[nodiscard]] bool uses_binary_fuse() const noexcept { return mode_ == Mode::BinaryFuse; }
+  [[nodiscard]] std::size_t memory_bytes() const noexcept {
+    if (mode_ == Mode::BinaryFuse) {
+      return fuse_.size_bytes();
+    }
+    if (mode_ == Mode::Bloom) {
+      return bloom_bits_.size() * sizeof(std::uint64_t);
+    }
+    return 0;
+  }
+  [[nodiscard]] std::size_t bit_count() const noexcept { return memory_bytes() * 8U; }
 
 private:
-  std::vector<std::uint64_t> bits_;
+  enum class Mode : std::uint8_t {
+    Empty = 0,
+    BinaryFuse,
+    Bloom,
+  };
+
+  void build_bloom(std::span<const std::uint32_t> keys);
+  [[nodiscard]] bool bloom_might_contain(std::uint32_t key) const noexcept;
+
+  Mode mode_{Mode::Empty};
+  BinaryFuse8 fuse_;
+  std::vector<std::uint64_t> bloom_bits_;
   std::uint64_t bit_mask_{0};
 };
 
@@ -112,6 +136,7 @@ public:
 
   [[nodiscard]] bool empty() const noexcept { return buckets_.empty(); }
   [[nodiscard]] std::size_t bucket_count() const noexcept { return buckets_.size(); }
+  [[nodiscard]] const ShortcutPrefilter &prefilter() const noexcept { return prefilter_; }
 
   template <typename Fn> void for_each_candidate(std::uint32_t key, Fn &&fn) const {
     if (buckets_.empty() || !prefilter_.might_contain(key)) {
