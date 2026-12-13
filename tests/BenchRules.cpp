@@ -813,8 +813,10 @@ int run_bench(int argc, char **argv) {
                rss_after - rss_before, peak_rss_mib());
   std::println("  active_rules:       {}", snap->rule_count);
   std::println("  tier1_rules:        {}", snap->tier1_domains.rule_count());
-  std::println("  tier1_arena_bytes:  {} ({:.2f} MiB)", snap->tier1_domains.arena_bytes(),
-               static_cast<double>(snap->tier1_domains.arena_bytes()) / (1024.0 * 1024.0));
+  std::println("  tier1_arena_bytes:  {} ({:.2f} MiB), table_bytes={} ({:.2f} MiB)", snap->tier1_domains.arena_bytes(),
+               static_cast<double>(snap->tier1_domains.arena_bytes()) / (1024.0 * 1024.0),
+               snap->tier1_domains.table_bytes(),
+               static_cast<double>(snap->tier1_domains.table_bytes()) / (1024.0 * 1024.0));
   const auto bstats = snap->tier2_shortcuts.bucket_stats();
   std::println("  tier2_buckets:      {} (prefilter={}, {} B, overrides={})", snap->tier2_shortcuts.bucket_count(),
                snap->tier2_shortcuts.prefilter().uses_binary_fuse() ? "BinaryFuse8" : "Bloom",

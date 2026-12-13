@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <common/BumpArena.hpp>
 #include <common/Trace.hpp>
 #include <cstring>
@@ -22,15 +23,6 @@ constexpr char to_lower_ascii(char c) noexcept {
   return c;
 }
 
-std::uint64_t fnv1a_64(std::string_view sv) noexcept {
-  std::uint64_t h = 14695981039346656037ULL;
-  for (const char c : sv) {
-    h ^= static_cast<std::uint8_t>(c);
-    h *= 1099511628211ULL;
-  }
-  return h == 0 ? 1ULL : h;
-}
-
 std::uint64_t mix64(std::uint64_t k) noexcept {
   k ^= k >> 33U;
   k *= 0xFF51AFD7ED558CCDULL;
@@ -38,6 +30,65 @@ std::uint64_t mix64(std::uint64_t k) noexcept {
   k *= 0xC4CEB9FE1A85EC53ULL;
   k ^= k >> 33U;
   return k;
+}
+
+std::uint64_t wymix(std::uint64_t a, std::uint64_t b) noexcept {
+  const auto r = static_cast<unsigned __int128>(a) * static_cast<unsigned __int128>(b);
+  return static_cast<std::uint64_t>(r) ^ static_cast<std::uint64_t>(r >> 64U);
+}
+
+std::uint64_t load_u64_unaligned(const char *p) noexcept {
+  std::uint64_t v = 0;
+  std::memcpy(&v, p, sizeof(v));
+  return v;
+}
+
+std::uint64_t load_u32_unaligned(const char *p) noexcept {
+  std::uint32_t v = 0;
+  std::memcpy(&v, p, sizeof(v));
+  return v;
+}
+
+std::uint64_t hash_domain(std::string_view sv) noexcept {
+  constexpr std::uint64_t kSeed0 = 0xA0761D6478BD642FULL;
+  constexpr std::uint64_t kSeed1 = 0xE7037ED1A0B428DBULL;
+  constexpr std::uint64_t kSeed2 = 0x8EBC6AF09C88C6E3ULL;
+
+  const char *p = sv.data();
+  const std::size_t len = sv.size();
+  std::uint64_t a = 0;
+  std::uint64_t b = 0;
+  std::uint64_t seed = kSeed0;
+
+  if (len <= 16) {
+    if (len >= 4) {
+      a = (load_u32_unaligned(p) << 32U) | load_u32_unaligned(p + ((len >> 3U) << 2U));
+      b = (load_u32_unaligned(p + len - 4) << 32U) | load_u32_unaligned(p + len - 4 - ((len >> 3U) << 2U));
+    } else if (len > 0) {
+      a = (static_cast<std::uint64_t>(static_cast<std::uint8_t>(p[0])) << 16U) |
+          (static_cast<std::uint64_t>(static_cast<std::uint8_t>(p[len >> 1U])) << 8U) |
+          static_cast<std::uint64_t>(static_cast<std::uint8_t>(p[len - 1]));
+    }
+  } else {
+    std::size_t rem = len;
+    while (rem > 16) {
+      seed = wymix(load_u64_unaligned(p) ^ kSeed1, load_u64_unaligned(p + 8) ^ seed);
+      p += 16;
+      rem -= 16;
+    }
+    a = load_u64_unaligned(p + rem - 16);
+    b = load_u64_unaligned(p + rem - 8);
+  }
+  return wymix(kSeed1 ^ len, wymix(a ^ kSeed1, b ^ seed ^ kSeed2));
+}
+
+std::size_t fast_range(std::uint64_t h, std::size_t cap) noexcept {
+  return static_cast<std::size_t>((static_cast<unsigned __int128>(h) * static_cast<unsigned __int128>(cap)) >> 64U);
+}
+
+std::uint8_t h2_tag(std::uint64_t h) noexcept {
+  const auto tag = static_cast<std::uint8_t>(h >> 56U);
+  return tag == 0U ? std::uint8_t{1U} : tag;
 }
 
 std::uint64_t pack_shortcut6(const char *p) noexcept {
@@ -399,8 +450,8 @@ ThreadPcre2Scratch &pcre2_scratch() {
 void SimpleDomainIndex::build(std::vector<EntryInput> entries) {
   arena_.clear();
   rules_.clear();
-  buckets_.clear();
-  mask_ = 0;
+  ctrl_.clear();
+  slots_.clear();
 
   if (entries.empty()) {
     return;
@@ -417,9 +468,12 @@ void SimpleDomainIndex::build(std::vector<EntryInput> entries) {
     }
   }
 
-  const std::size_t table_cap = NXDROP_TU::next_pow2(unique_domains * 2);
-  buckets_.assign(table_cap, Bucket{});
-  mask_ = static_cast<std::uint64_t>(table_cap - 1);
+  // Tight ~75% load factor flat SoA table with 8-byte SWAR control groups (no power-of-2 rounding waste).
+  const std::size_t min_slots = ((unique_domains * 4U) / 3U) + 8U;
+  const std::size_t num_groups = std::max<std::size_t>(2, (min_slots + 7U) / 8U);
+  const std::size_t table_cap = num_groups * 8U;
+  ctrl_.assign(table_cap, 0U);
+  slots_.assign(table_cap, Slot{});
   arena_.reserve(total_chars);
   rules_.reserve(entries.size());
 
@@ -427,49 +481,74 @@ void SimpleDomainIndex::build(std::vector<EntryInput> entries) {
   while (i < entries.size()) {
     const std::string_view dom = entries[i].domain;
     const auto name_off = static_cast<std::uint32_t>(arena_.size());
-    const auto name_len = static_cast<std::uint16_t>(dom.size());
-    arena_.insert(arena_.end(), dom.begin(), dom.end());
+    const auto name_len = static_cast<std::uint32_t>(std::min<std::size_t>(dom.size(), 255U));
+    arena_.insert(arena_.end(), dom.begin(), dom.begin() + static_cast<std::ptrdiff_t>(name_len));
 
     const auto rule_start = static_cast<std::uint32_t>(rules_.size());
     while (i < entries.size() && entries[i].domain == dom) {
       rules_.push_back(entries[i].rule);
       ++i;
     }
-    const auto rule_count = static_cast<std::uint32_t>(rules_.size()) - rule_start;
+    const auto rule_count = std::min<std::uint32_t>(static_cast<std::uint32_t>(rules_.size()) - rule_start, 0xFFFFFFU);
 
-    const std::uint64_t h = NXDROP_TU::fnv1a_64(dom);
-    auto slot = static_cast<std::size_t>(h & mask_);
-    while (buckets_[slot].rule_count != 0) {
-      slot = (slot + 1) & static_cast<std::size_t>(mask_);
+    const std::uint64_t h = NXDROP_TU::hash_domain(dom.substr(0, name_len));
+    const std::uint8_t tag = NXDROP_TU::h2_tag(h);
+    std::size_t slot = NXDROP_TU::fast_range(h, num_groups) * 8U;
+    while (ctrl_[slot] != 0U) {
+      if (++slot == table_cap) [[unlikely]] {
+        slot = 0;
+      }
     }
-    buckets_[slot] = Bucket{
-        .hash = h,
+    ctrl_[slot] = tag;
+    slots_[slot] = Slot{
         .name_off = name_off,
-        .name_len = name_len,
         .rule_start = rule_start,
-        .rule_count = rule_count,
+        .len_and_count = name_len | (rule_count << 8U),
     };
   }
 }
 
 std::span<const Tier1Rule> SimpleDomainIndex::find(std::string_view domain) const noexcept {
-  if (buckets_.empty() || domain.empty()) {
+  const std::size_t cap = ctrl_.size();
+  if (cap == 0 || domain.empty() || domain.size() > 255U) {
     return {};
   }
-  const std::uint64_t h = NXDROP_TU::fnv1a_64(domain);
-  auto slot = static_cast<std::size_t>(h & mask_);
+  constexpr std::uint64_t kOnes = 0x0101010101010101ULL;
+  constexpr std::uint64_t kHighs = 0x8080808080808080ULL;
+
+  const std::uint64_t h = NXDROP_TU::hash_domain(domain);
+  const std::uint8_t tag = NXDROP_TU::h2_tag(h);
+  const std::uint64_t tag_broadcast = kOnes * static_cast<std::uint64_t>(tag);
+  std::size_t group = NXDROP_TU::fast_range(h, cap >> 3U) << 3U;
+
   while (true) {
-    const Bucket &b = buckets_[slot];
-    if (b.rule_count == 0) {
+    std::uint64_t word = 0;
+    std::memcpy(&word, ctrl_.data() + group, sizeof(word));
+
+    const std::uint64_t x = word ^ tag_broadcast;
+    std::uint64_t match_mask = (x - kOnes) & ~x & kHighs;
+    while (match_mask != 0ULL) {
+      const std::size_t raw_lane = static_cast<std::size_t>(std::countr_zero(match_mask)) >> 3U;
+      const std::size_t lane = (std::endian::native == std::endian::big) ? (7U - raw_lane) : raw_lane;
+      const Slot &s = slots_[group + lane];
+      if (s.name_len() == domain.size()) {
+        const std::string_view stored(arena_.data() + s.name_off, s.name_len());
+        if (stored == domain) {
+          return {rules_.data() + s.rule_start, s.rule_count()};
+        }
+      }
+      match_mask &= match_mask - 1ULL;
+    }
+
+    const std::uint64_t empty_mask = (word - kOnes) & ~word & kHighs;
+    if (empty_mask != 0ULL) [[likely]] {
       return {};
     }
-    if (b.hash == h && b.name_len == domain.size()) {
-      const std::string_view stored(arena_.data() + b.name_off, b.name_len);
-      if (stored == domain) {
-        return {rules_.data() + b.rule_start, b.rule_count};
-      }
+
+    group += 8U;
+    if (group == cap) [[unlikely]] {
+      group = 0;
     }
-    slot = (slot + 1) & static_cast<std::size_t>(mask_);
   }
 }
 
@@ -977,8 +1056,14 @@ void RuleCompiler::add_rules(const std::vector<ParsedRule> &rules) {
 
 void RuleCompiler::add_list(std::string_view contents, std::uint16_t list_idx) {
   NXDROP_TRACE_SCOPE_N("RuleCompiler::add_list");
-  // Pre-size rules_ conservatively from raw text size (~24 bytes per line) to minimize reallocations.
-  rules_.reserve(rules_.size() + (contents.size() / 24U));
+  // Pre-scan newline count once so rules_ is reserved to exact upper bound with zero reallocations.
+  std::size_t line_count = contents.empty() ? 0U : 1U;
+  for (const char c : contents) {
+    if (c == '\n') {
+      ++line_count;
+    }
+  }
+  rules_.reserve(rules_.size() + line_count);
   parse_rule_list_streaming(
       contents, list_idx,
       [](void *ctx, const RuleView &rule) { static_cast<RuleCompiler *>(ctx)->add_rule_view(rule); }, this);

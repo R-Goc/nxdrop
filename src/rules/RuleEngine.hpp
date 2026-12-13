@@ -60,13 +60,15 @@ static_assert(sizeof(Tier1Rule) == 16);
 
 class SimpleDomainIndex {
 public:
-  struct Bucket {
-    std::uint64_t hash{0};
+  struct Slot {
     std::uint32_t name_off{0};
-    std::uint16_t name_len{0};
     std::uint32_t rule_start{0};
-    std::uint32_t rule_count{0};
+    std::uint32_t len_and_count{0}; // low 8 bits: name_len (<=255), high 24 bits: rule_count
+
+    [[nodiscard]] constexpr std::uint32_t name_len() const noexcept { return len_and_count & 0xFFU; }
+    [[nodiscard]] constexpr std::uint32_t rule_count() const noexcept { return len_and_count >> 8U; }
   };
+  static_assert(sizeof(Slot) == 12);
 
   struct EntryInput {
     std::string_view domain;
@@ -79,12 +81,13 @@ public:
   [[nodiscard]] bool empty() const noexcept { return rules_.empty(); }
   [[nodiscard]] std::size_t rule_count() const noexcept { return rules_.size(); }
   [[nodiscard]] std::size_t arena_bytes() const noexcept { return arena_.size(); }
+  [[nodiscard]] std::size_t table_bytes() const noexcept { return ctrl_.size() + (slots_.size() * sizeof(Slot)); }
 
 private:
   std::vector<char> arena_;
   std::vector<Tier1Rule> rules_;
-  std::vector<Bucket> buckets_;
-  std::uint64_t mask_{0};
+  std::vector<std::uint8_t> ctrl_;
+  std::vector<Slot> slots_;
 };
 
 class ShortcutPrefilter {
