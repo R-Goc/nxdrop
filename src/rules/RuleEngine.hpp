@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <common/BumpArena.hpp>
 #include <common/Result.hpp>
 #include <cstddef>
 #include <cstdint>
@@ -23,6 +24,7 @@ inline constexpr std::uint32_t kNoModifierIdx = 0xFFFFFFFFU;
 inline constexpr std::size_t kShortcutWidth = 6;
 inline constexpr std::uint32_t kDefaultPcre2MatchLimit = 10000;
 inline constexpr std::uint32_t kDefaultPcre2DepthLimit = 1000;
+inline constexpr std::uint16_t kTier1FlagExactOnly = 1U << 15U;
 
 enum class MatchAction : std::uint8_t {
   Allow = 0,
@@ -47,12 +49,14 @@ struct MatchResult {
 };
 
 struct Tier1Rule {
+  std::uint64_t file_offset{0};
+  std::uint32_t modifier_idx{kNoModifierIdx};
   std::uint16_t list_idx{0};
   std::uint16_t flags{0};
-  std::uint32_t modifier_idx{kNoModifierIdx};
-  std::uint64_t file_offset{0};
-  bool exact_only{false};
+
+  [[nodiscard]] constexpr bool exact_only() const noexcept { return (flags & kTier1FlagExactOnly) != 0U; }
 };
+static_assert(sizeof(Tier1Rule) == 16);
 
 class SimpleDomainIndex {
 public:
@@ -175,6 +179,12 @@ private:
   std::uint64_t mask_{0};
 };
 
+enum class Pcre2MatchOutcome : std::uint8_t {
+  NoMatch = 0,
+  Matched,
+  LimitOrError,
+};
+
 class Pcre2Pattern {
 public:
   Pcre2Pattern() = default;
@@ -190,8 +200,13 @@ public:
 
   [[nodiscard]] bool valid() const noexcept { return code_ != nullptr; }
   [[nodiscard]] bool jit_enabled() const noexcept { return jit_compiled_; }
+  [[nodiscard]] Pcre2MatchOutcome match_outcome(std::string_view subject,
+                                                std::uint32_t match_limit = kDefaultPcre2MatchLimit,
+                                                std::uint32_t depth_limit = kDefaultPcre2DepthLimit) const noexcept;
   [[nodiscard]] bool matches(std::string_view subject, std::uint32_t match_limit = kDefaultPcre2MatchLimit,
-                             std::uint32_t depth_limit = kDefaultPcre2DepthLimit) const noexcept;
+                             std::uint32_t depth_limit = kDefaultPcre2DepthLimit) const noexcept {
+    return match_outcome(subject, match_limit, depth_limit) == Pcre2MatchOutcome::Matched;
+  }
 
 private:
   pcre2_real_code_8 *code_{nullptr};
@@ -218,6 +233,8 @@ struct RuleSnapshot {
   std::vector<RegexRule> regex_rules;
   std::vector<std::uint32_t> tier3_fallback_indices;
   std::vector<std::uint32_t> tier3_override_indices;
+  Pcre2Pattern tier3_all_prefilter;
+  Pcre2Pattern tier3_override_prefilter;
   std::vector<RuleModifiers> modifiers;
   std::uint8_t tier2_max_priority{0};
   std::uint8_t tier3_max_priority{0};
@@ -230,14 +247,27 @@ struct RuleSnapshot {
 
 class RuleCompiler {
 public:
-  void add_rule(ParsedRule rule);
-  void add_rules(std::vector<ParsedRule> rules);
+  void add_rule(const ParsedRule &rule);
+  void add_rule_view(const RuleView &rule);
+  void add_rules(const std::vector<ParsedRule> &rules);
   void add_list(std::string_view contents, std::uint16_t list_idx = 0);
 
   [[nodiscard]] std::shared_ptr<const RuleSnapshot> build(std::uint64_t generation = 1) const;
 
 private:
-  std::vector<ParsedRule> rules_;
+  struct CompactRule {
+    std::string_view pattern;
+    std::string_view canonical_key;
+    std::uint64_t file_offset{0};
+    std::uint32_t modifier_idx{kNoModifierIdx};
+    std::uint16_t list_idx{0};
+    std::uint16_t flags{kRuleFlagNone};
+    RuleKind kind{RuleKind::ExactDomain};
+  };
+
+  BumpArena arena_;
+  std::vector<CompactRule> rules_;
+  std::vector<RuleModifiers> modifiers_;
 };
 
 class RuleStore {

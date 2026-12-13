@@ -60,6 +60,16 @@ struct ParsedRule {
   RuleModifiers modifiers;
 };
 
+struct RuleView {
+  RuleKind kind{RuleKind::ExactDomain};
+  std::uint16_t list_idx{0};
+  std::uint64_t file_offset{0};
+  std::uint16_t flags{kRuleFlagNone};
+  std::string_view pattern;
+  std::string_view canonical_key;
+  const RuleModifiers *modifiers{nullptr};
+};
+
 [[nodiscard]] std::optional<std::uint16_t> parse_dns_type_name(std::string_view name) noexcept;
 [[nodiscard]] std::optional<std::uint16_t> parse_dns_rcode_name(std::string_view name) noexcept;
 [[nodiscard]] std::optional<DnsRewriteSpec> parse_dnsrewrite_value(std::string_view value);
@@ -68,5 +78,11 @@ struct ParsedRule {
                                                       std::uint64_t file_offset = 0);
 
 [[nodiscard]] std::vector<ParsedRule> parse_rule_list(std::string_view contents, std::uint16_t list_idx = 0);
+
+void parse_rule_line_streaming(std::string_view line, std::uint16_t list_idx, std::uint64_t file_offset,
+                               void (*emit)(void *ctx, const RuleView &rule), void *ctx);
+
+void parse_rule_list_streaming(std::string_view contents, std::uint16_t list_idx,
+                               void (*emit)(void *ctx, const RuleView &rule), void *ctx);
 
 } // namespace nxdrop

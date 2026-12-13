@@ -86,6 +86,18 @@ std::string normalize_domain(std::string_view sv) {
   return lower_copy(sv);
 }
 
+std::string_view normalize_domain_stack(std::string_view sv, std::array<char, kMaxDnsNameLen + 1> &buf) noexcept {
+  while (!sv.empty() && sv.back() == '.') {
+    sv.remove_suffix(1);
+  }
+  const std::size_t len = std::min(sv.size(), kMaxDnsNameLen);
+  for (std::size_t i = 0; i < len; ++i) {
+    buf[i] = to_lower_ascii(sv[i]);
+  }
+  buf[len] = '\0';
+  return {buf.data(), len};
+}
+
 std::vector<std::string_view> split_quoted(std::string_view sv, char delim) {
   std::vector<std::string_view> parts;
   std::size_t start = 0;
@@ -290,6 +302,9 @@ std::optional<std::vector<ParsedRule>> try_parse_hosts_line(std::string_view lin
   const std::string_view body = trim_ascii(hash_pos == std::string_view::npos ? line : line.substr(0, hash_pos));
   if (body.empty()) {
     return std::vector<ParsedRule>{};
+  }
+  if (body.find_first_of(" \t") == std::string_view::npos) {
+    return std::nullopt;
   }
 
   const auto tokens = split_whitespace(body);
@@ -561,6 +576,207 @@ std::vector<ParsedRule> parse_rule_list(std::string_view contents, std::uint16_t
     pos = (nl == std::string_view::npos) ? contents.size() : nl + 1;
   }
   return all;
+}
+
+namespace {
+namespace NXDROP_TU {
+
+bool try_emit_hosts_line_streaming(std::string_view trimmed, std::uint16_t list_idx, std::uint64_t file_offset,
+                                   void (*emit)(void *ctx, const RuleView &rule), void *ctx) {
+  if (trimmed.find_first_of(" \t") == std::string_view::npos) {
+    return false;
+  }
+  const std::size_t hash_pos = trimmed.find('#');
+  const std::string_view body = trim_ascii(hash_pos == std::string_view::npos ? trimmed : trimmed.substr(0, hash_pos));
+  if (body.empty()) {
+    return true;
+  }
+  const std::size_t first_ws = body.find_first_of(" \t");
+  if (first_ws == std::string_view::npos || !IpAddr::parse(body.substr(0, first_ws)).has_value()) {
+    return false;
+  }
+
+  std::array<char, kMaxDnsNameLen + 1> dom_buf{};
+  std::size_t pos = first_ws;
+  while (pos < body.size()) {
+    while (pos < body.size() && (body[pos] == ' ' || body[pos] == '\t')) {
+      ++pos;
+    }
+    if (pos >= body.size()) {
+      break;
+    }
+    const std::size_t start = pos;
+    while (pos < body.size() && body[pos] != ' ' && body[pos] != '\t') {
+      ++pos;
+    }
+    const std::string_view tok = body.substr(start, pos - start);
+    if (!is_valid_domain_name(tok)) {
+      continue;
+    }
+    const std::string_view dom = normalize_domain_stack(tok, dom_buf);
+    if (dom.empty()) {
+      continue;
+    }
+    emit(ctx, RuleView{
+                  .kind = RuleKind::ExactDomain,
+                  .list_idx = list_idx,
+                  .file_offset = file_offset,
+                  .flags = kRuleFlagNone,
+                  .pattern = dom,
+                  .canonical_key = dom,
+                  .modifiers = nullptr,
+              });
+  }
+  return true;
+}
+
+bool try_emit_plain_domain_streaming(std::string_view pattern_sv, std::uint16_t list_idx, std::uint64_t file_offset,
+                                     std::uint16_t flags, void (*emit)(void *ctx, const RuleView &rule), void *ctx) {
+  std::array<char, kMaxDnsNameLen + 1> dom_buf{};
+  if (pattern_sv.starts_with("||") && pattern_sv.ends_with('^') && pattern_sv.size() > 3) {
+    const std::string_view inner = pattern_sv.substr(2, pattern_sv.size() - 3);
+    if (is_valid_domain_name(inner)) {
+      const std::string_view dom = normalize_domain_stack(inner, dom_buf);
+      emit(ctx, RuleView{
+                    .kind = RuleKind::PureDomain,
+                    .list_idx = list_idx,
+                    .file_offset = file_offset,
+                    .flags = flags,
+                    .pattern = dom,
+                    .canonical_key = {},
+                    .modifiers = nullptr,
+                });
+      return true;
+    }
+  }
+  if (is_valid_domain_name(pattern_sv)) {
+    const std::string_view dom = normalize_domain_stack(pattern_sv, dom_buf);
+    emit(ctx, RuleView{
+                  .kind = RuleKind::ExactDomain,
+                  .list_idx = list_idx,
+                  .file_offset = file_offset,
+                  .flags = flags,
+                  .pattern = dom,
+                  .canonical_key = {},
+                  .modifiers = nullptr,
+              });
+    return true;
+  }
+  return false;
+}
+
+} // namespace NXDROP_TU
+} // namespace
+
+void parse_rule_line_streaming(std::string_view line, std::uint16_t list_idx, std::uint64_t file_offset,
+                               void (*emit)(void *ctx, const RuleView &rule), void *ctx) {
+  const std::string_view trimmed = NXDROP_TU::trim_ascii(line);
+  if (trimmed.empty() || trimmed.front() == '!' || trimmed.front() == '#' || trimmed.front() == '[') {
+    return;
+  }
+
+  if (NXDROP_TU::try_emit_hosts_line_streaming(trimmed, list_idx, file_offset, emit, ctx)) {
+    return;
+  }
+
+  std::string_view body = trimmed;
+  std::uint16_t flags = kRuleFlagNone;
+  const bool is_exception = body.starts_with("@@");
+  if (is_exception) {
+    flags = static_cast<std::uint16_t>(flags | kRuleFlagException);
+    body.remove_prefix(2);
+  }
+
+  std::string_view pattern_sv;
+  std::string_view mods_sv;
+  bool is_regex = false;
+  if (!NXDROP_TU::split_rule_and_modifiers(body, pattern_sv, mods_sv, is_regex)) {
+    return;
+  }
+
+  if (!is_regex && mods_sv.empty() &&
+      NXDROP_TU::try_emit_plain_domain_streaming(pattern_sv, list_idx, file_offset, flags, emit, ctx)) {
+    return;
+  }
+
+  RuleModifiers mods{};
+  std::vector<std::string> canonical_mods;
+  if (!mods_sv.empty() && !NXDROP_TU::parse_modifiers(mods_sv, flags, mods, canonical_mods)) {
+    return;
+  }
+  const RuleModifiers *mods_ptr = mods.empty() ? nullptr : &mods;
+
+  if (is_regex) {
+    const std::string canon =
+        NXDROP_TU::build_canonical_key(is_exception, "/" + std::string(pattern_sv) + "/", canonical_mods);
+    emit(ctx, RuleView{
+                  .kind = RuleKind::Regex,
+                  .list_idx = list_idx,
+                  .file_offset = file_offset,
+                  .flags = flags,
+                  .pattern = pattern_sv,
+                  .canonical_key = canon,
+                  .modifiers = mods_ptr,
+              });
+    return;
+  }
+
+  if (pattern_sv.starts_with("||") && pattern_sv.ends_with('^') && pattern_sv.size() > 3) {
+    const std::string_view inner = pattern_sv.substr(2, pattern_sv.size() - 3);
+    if (NXDROP_TU::is_valid_domain_name(inner)) {
+      const std::string dom = NXDROP_TU::normalize_domain(inner);
+      const std::string canon = NXDROP_TU::build_canonical_key(is_exception, "||" + dom + "^", canonical_mods);
+      emit(ctx, RuleView{
+                    .kind = RuleKind::PureDomain,
+                    .list_idx = list_idx,
+                    .file_offset = file_offset,
+                    .flags = flags,
+                    .pattern = dom,
+                    .canonical_key = canon,
+                    .modifiers = mods_ptr,
+                });
+      return;
+    }
+  }
+
+  if (NXDROP_TU::is_valid_domain_name(pattern_sv)) {
+    const std::string dom = NXDROP_TU::normalize_domain(pattern_sv);
+    const std::string canon = NXDROP_TU::build_canonical_key(is_exception, dom, canonical_mods);
+    emit(ctx, RuleView{
+                  .kind = RuleKind::ExactDomain,
+                  .list_idx = list_idx,
+                  .file_offset = file_offset,
+                  .flags = flags,
+                  .pattern = dom,
+                  .canonical_key = canon,
+                  .modifiers = mods_ptr,
+              });
+    return;
+  }
+
+  const std::string lower_pat = NXDROP_TU::lower_copy(pattern_sv);
+  const std::string canon = NXDROP_TU::build_canonical_key(is_exception, lower_pat, canonical_mods);
+  emit(ctx, RuleView{
+                .kind = RuleKind::Pattern,
+                .list_idx = list_idx,
+                .file_offset = file_offset,
+                .flags = flags,
+                .pattern = lower_pat,
+                .canonical_key = canon,
+                .modifiers = mods_ptr,
+            });
+}
+
+void parse_rule_list_streaming(std::string_view contents, std::uint16_t list_idx,
+                               void (*emit)(void *ctx, const RuleView &rule), void *ctx) {
+  std::size_t pos = 0;
+  while (pos < contents.size()) {
+    const std::uint64_t line_offset = pos;
+    const std::size_t nl = contents.find('\n', pos);
+    const std::size_t end = (nl == std::string_view::npos) ? contents.size() : nl;
+    parse_rule_line_streaming(contents.substr(pos, end - pos), list_idx, line_offset, emit, ctx);
+    pos = (nl == std::string_view::npos) ? contents.size() : nl + 1;
+  }
 }
 
 } // namespace nxdrop

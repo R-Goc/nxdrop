@@ -430,15 +430,18 @@ std::optional<Dataset> load_list_file(const std::string &path, std::size_t num_q
   Dataset ds;
   ds.raw_list = ss.str();
 
-  const auto parsed = nxdrop::parse_rule_list(ds.raw_list, 0);
-  for (const auto &r : parsed) {
-    if ((r.kind == nxdrop::RuleKind::ExactDomain || r.kind == nxdrop::RuleKind::PureDomain) &&
-        (r.flags & nxdrop::kRuleFlagException) == 0U && ds.blocked_sample_domains.size() < 50000) {
-      ds.blocked_sample_domains.push_back(r.pattern);
-    } else if (r.kind == nxdrop::RuleKind::Pattern) {
-      ds.wildcard_patterns.push_back(r.pattern);
-    }
-  }
+  nxdrop::parse_rule_list_streaming(
+      ds.raw_list, 0,
+      [](void *ctx, const nxdrop::RuleView &r) {
+        auto *out = static_cast<Dataset *>(ctx);
+        if ((r.kind == nxdrop::RuleKind::ExactDomain || r.kind == nxdrop::RuleKind::PureDomain) &&
+            (r.flags & nxdrop::kRuleFlagException) == 0U && out->blocked_sample_domains.size() < 50000) {
+          out->blocked_sample_domains.emplace_back(r.pattern);
+        } else if (r.kind == nxdrop::RuleKind::Pattern) {
+          out->wildcard_patterns.emplace_back(r.pattern);
+        }
+      },
+      &ds);
 
   SplitMix64 rng(0xA11CE5EED1234567ULL);
   ds.benign_queries.reserve(num_queries);
@@ -699,14 +702,19 @@ int run_bench(int argc, char **argv) {
   }
 
   const double rss_before = current_rss_mib();
-  nxdrop::RuleCompiler compiler;
-  const auto t_parse0 = Clock::now();
-  compiler.add_list(ds.raw_list, 0);
-  const auto parse_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_parse0).count();
+  double parse_ms = 0.0;
+  double build_ms = 0.0;
+  std::shared_ptr<const nxdrop::RuleSnapshot> snap;
+  {
+    nxdrop::RuleCompiler compiler;
+    const auto t_parse0 = Clock::now();
+    compiler.add_list(ds.raw_list, 0);
+    parse_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_parse0).count();
 
-  const auto t_build0 = Clock::now();
-  const auto snap = compiler.build(1);
-  const auto build_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_build0).count();
+    const auto t_build0 = Clock::now();
+    snap = compiler.build(1);
+    build_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_build0).count();
+  }
   const double rss_after = current_rss_mib();
 
   std::println("\n=== RuleCompiler::build() ===");

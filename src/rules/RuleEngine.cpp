@@ -667,14 +667,14 @@ Result<Pcre2Pattern> Pcre2Pattern::compile(std::string_view pattern, bool casele
   return out;
 }
 
-bool Pcre2Pattern::matches(std::string_view subject, std::uint32_t match_limit,
-                           std::uint32_t depth_limit) const noexcept {
+Pcre2MatchOutcome Pcre2Pattern::match_outcome(std::string_view subject, std::uint32_t match_limit,
+                                              std::uint32_t depth_limit) const noexcept {
   if (code_ == nullptr) {
-    return false;
+    return Pcre2MatchOutcome::NoMatch;
   }
   auto &scratch = NXDROP_TU::pcre2_scratch();
   if (scratch.mctx == nullptr || scratch.mdata == nullptr) {
-    return false;
+    return Pcre2MatchOutcome::LimitOrError;
   }
 
   if (scratch.match_limit != match_limit) [[unlikely]] {
@@ -688,11 +688,82 @@ bool Pcre2Pattern::matches(std::string_view subject, std::uint32_t match_limit,
 
   const int rc = pcre2_match_8(code_, reinterpret_cast<PCRE2_SPTR8>(subject.data()),
                                static_cast<PCRE2_SIZE>(subject.size()), 0, 0, scratch.mdata, scratch.mctx);
-  return rc >= 0;
+  if (rc >= 0) {
+    return Pcre2MatchOutcome::Matched;
+  }
+  if (rc == PCRE2_ERROR_NOMATCH) {
+    return Pcre2MatchOutcome::NoMatch;
+  }
+  return Pcre2MatchOutcome::LimitOrError;
 }
 
 namespace {
 namespace NXDROP_TU {
+
+bool regex_has_backreference(std::string_view rx) noexcept {
+  for (std::size_t i = 0; i + 1 < rx.size(); ++i) {
+    if (rx[i] == '\\') {
+      const char next = rx[i + 1];
+      if ((next >= '1' && next <= '9') || next == 'g' || next == 'k') {
+        return true;
+      }
+      ++i;
+    }
+  }
+  return false;
+}
+
+Pcre2Pattern build_tier3_prefilter(std::span<const std::string> sources) {
+  if (sources.size() < 2 || sources.size() > 64) {
+    return {};
+  }
+  std::size_t total_len = 0;
+  for (const std::string &src : sources) {
+    if (src.empty() || regex_has_backreference(src)) {
+      return {};
+    }
+    total_len += src.size() + 5U;
+  }
+
+  std::string combined;
+  combined.reserve(total_len);
+  for (std::size_t i = 0; i < sources.size(); ++i) {
+    if (i > 0) {
+      combined.push_back('|');
+    }
+    combined += "(?:";
+    combined += sources[i];
+    combined.push_back(')');
+  }
+
+  auto compiled = Pcre2Pattern::compile(combined, true);
+  if (!compiled.has_value() || !compiled->jit_enabled()) {
+    return {};
+  }
+  return std::move(*compiled);
+}
+
+std::string_view canonical_key_for_plain(RuleKind kind, std::uint16_t flags, std::string_view pattern,
+                                         std::array<char, kMaxDnsNameLen + 16> &buf) noexcept {
+  std::size_t pos = 0;
+  const auto append = [&](std::string_view sv) noexcept {
+    const std::size_t avail = buf.size() - pos;
+    const std::size_t n = std::min(avail, sv.size());
+    std::memcpy(buf.data() + pos, sv.data(), n);
+    pos += n;
+  };
+  if ((flags & kRuleFlagException) != 0U) {
+    append("@@");
+  }
+  if (kind == RuleKind::PureDomain) {
+    append("||");
+    append(pattern);
+    append("^");
+  } else {
+    append(pattern);
+  }
+  return {buf.data(), pos};
+}
 
 void match_tier1(const RuleSnapshot &snap, const MatchQuery &query, std::string_view norm_qname,
                  BestMatch &best) noexcept {
@@ -705,10 +776,12 @@ void match_tier1(const RuleSnapshot &snap, const MatchQuery &query, std::string_
   while (pos < norm_qname.size()) {
     const std::string_view suffix = norm_qname.substr(pos);
     for (const Tier1Rule &r : snap.tier1_domains.find(suffix)) {
-      if (r.exact_only && !is_exact) {
+      if (r.exact_only() && !is_exact) {
         continue;
       }
-      consider_rule(best, r.list_idx, r.file_offset, r.flags, r.modifier_idx, snap.modifiers, query, norm_qname);
+      const auto rule_flags =
+          static_cast<std::uint16_t>(r.flags & static_cast<std::uint16_t>(~static_cast<unsigned>(kTier1FlagExactOnly)));
+      consider_rule(best, r.list_idx, r.file_offset, rule_flags, r.modifier_idx, snap.modifiers, query, norm_qname);
       if (best.priority == MatchPriority::ImportantAllow) {
         return;
       }
@@ -758,9 +831,17 @@ void match_tier2(const RuleSnapshot &snap, const ShortcutIndex &index, std::uint
   }
 }
 
-void match_tier3(const RuleSnapshot &snap, std::span<const std::uint32_t> indices, std::uint8_t max_priority,
-                 const MatchQuery &query, std::string_view norm_qname, BestMatch &best) noexcept {
+void match_tier3(const RuleSnapshot &snap, std::span<const std::uint32_t> indices, const Pcre2Pattern *prefilter,
+                 std::uint8_t max_priority, const MatchQuery &query, std::string_view norm_qname,
+                 BestMatch &best) noexcept {
   NXDROP_TRACE_SCOPE_N("RuleSnapshot::match_tier3");
+  if (indices.empty()) {
+    return;
+  }
+  if (prefilter != nullptr && prefilter->valid() && prefilter->match_outcome(norm_qname) == Pcre2MatchOutcome::NoMatch)
+      [[likely]] {
+    return;
+  }
   for (const std::uint32_t rule_idx : indices) {
     const RegexRule &rr = snap.regex_rules[rule_idx];
     if (priority_for_flags(rr.flags) <= best.priority) {
@@ -771,6 +852,42 @@ void match_tier3(const RuleSnapshot &snap, std::span<const std::uint32_t> indice
       if (static_cast<std::uint8_t>(best.priority) >= max_priority) {
         return;
       }
+    }
+  }
+}
+
+struct PendingShortcutRule {
+  std::uint32_t rule_idx{0};
+  std::uint32_t cand_start{0};
+  std::uint32_t cand_count{0};
+  std::uint8_t priority{0};
+};
+
+void select_rarest_shortcuts(std::span<const PendingShortcutRule> pending,
+                             std::span<const std::uint64_t> all_candidates,
+                             const std::unordered_map<std::uint64_t, std::uint32_t> &key_freq,
+                             std::vector<ShortcutIndex::PairInput> &all_pairs,
+                             std::vector<ShortcutIndex::PairInput> &override_pairs) {
+  all_pairs.reserve(pending.size());
+  for (const PendingShortcutRule &pr : pending) {
+    std::uint64_t best_key = all_candidates[pr.cand_start];
+    std::uint32_t best_freq = key_freq.at(best_key);
+    std::uint8_t best_dots = shortcut_dot_count(best_key);
+
+    for (std::uint32_t i = 1; i < pr.cand_count; ++i) {
+      const std::uint64_t key = all_candidates[pr.cand_start + i];
+      const std::uint32_t freq = key_freq.at(key);
+      const std::uint8_t dots = shortcut_dot_count(key);
+      if (freq < best_freq || (freq == best_freq && (dots < best_dots || (dots == best_dots && key < best_key)))) {
+        best_key = key;
+        best_freq = freq;
+        best_dots = dots;
+      }
+    }
+
+    all_pairs.push_back(ShortcutIndex::PairInput{.key = best_key, .rule_idx = pr.rule_idx});
+    if (pr.priority > static_cast<std::uint8_t>(MatchPriority::NormalBlock)) {
+      override_pairs.push_back(ShortcutIndex::PairInput{.key = best_key, .rule_idx = pr.rule_idx});
     }
   }
 }
@@ -810,25 +927,61 @@ MatchResult RuleSnapshot::match(const MatchQuery &query) const noexcept {
     NXDROP_TU::match_tier2(*this, idx, tier2_max_priority, query, norm_qname, best);
   }
   if (static_cast<std::uint8_t>(best.priority) < tier3_max_priority) {
-    const auto &indices =
-        (best.priority >= NXDROP_TU::MatchPriority::NormalBlock) ? tier3_override_indices : tier3_fallback_indices;
-    NXDROP_TU::match_tier3(*this, indices, tier3_max_priority, query, norm_qname, best);
+    const bool overrides_only = (best.priority >= NXDROP_TU::MatchPriority::NormalBlock);
+    const auto &indices = overrides_only ? tier3_override_indices : tier3_fallback_indices;
+    const Pcre2Pattern *prefilter = overrides_only ? &tier3_override_prefilter : &tier3_all_prefilter;
+    NXDROP_TU::match_tier3(*this, indices, prefilter, tier3_max_priority, query, norm_qname, best);
   }
 
   return (best.priority == NXDROP_TU::MatchPriority::None) ? default_result : best.result;
 }
 
-void RuleCompiler::add_rule(ParsedRule rule) { rules_.push_back(std::move(rule)); }
+void RuleCompiler::add_rule_view(const RuleView &rule) {
+  std::uint32_t mod_idx = kNoModifierIdx;
+  if (rule.modifiers != nullptr && !rule.modifiers->empty()) {
+    mod_idx = static_cast<std::uint32_t>(modifiers_.size());
+    modifiers_.push_back(*rule.modifiers);
+  }
+  const std::string_view pat = arena_.copy_string(rule.pattern);
+  const std::string_view canon =
+      rule.canonical_key.empty() ? std::string_view{} : arena_.copy_string(rule.canonical_key);
+  rules_.push_back(CompactRule{
+      .pattern = pat,
+      .canonical_key = canon,
+      .file_offset = rule.file_offset,
+      .modifier_idx = mod_idx,
+      .list_idx = rule.list_idx,
+      .flags = rule.flags,
+      .kind = rule.kind,
+  });
+}
 
-void RuleCompiler::add_rules(std::vector<ParsedRule> rules) {
+void RuleCompiler::add_rule(const ParsedRule &rule) {
+  add_rule_view(RuleView{
+      .kind = rule.kind,
+      .list_idx = rule.list_idx,
+      .file_offset = rule.file_offset,
+      .flags = rule.flags,
+      .pattern = rule.pattern,
+      .canonical_key = rule.canonical_key,
+      .modifiers = rule.modifiers.empty() ? nullptr : &rule.modifiers,
+  });
+}
+
+void RuleCompiler::add_rules(const std::vector<ParsedRule> &rules) {
   rules_.reserve(rules_.size() + rules.size());
-  for (auto &r : rules) {
-    rules_.push_back(std::move(r));
+  for (const auto &r : rules) {
+    add_rule(r);
   }
 }
 
 void RuleCompiler::add_list(std::string_view contents, std::uint16_t list_idx) {
-  add_rules(parse_rule_list(contents, list_idx));
+  NXDROP_TRACE_SCOPE_N("RuleCompiler::add_list");
+  // Pre-size rules_ conservatively from raw text size (~24 bytes per line) to minimize reallocations.
+  rules_.reserve(rules_.size() + (contents.size() / 24U));
+  parse_rule_list_streaming(
+      contents, list_idx,
+      [](void *ctx, const RuleView &rule) { static_cast<RuleCompiler *>(ctx)->add_rule_view(rule); }, this);
 }
 
 std::shared_ptr<const RuleSnapshot> RuleCompiler::build(std::uint64_t generation) const {
@@ -836,52 +989,54 @@ std::shared_ptr<const RuleSnapshot> RuleCompiler::build(std::uint64_t generation
   auto snap = std::make_shared<RuleSnapshot>();
   snap->generation = generation;
 
-  BumpArena scratch;
   std::unordered_set<std::string_view> badfilter_keys;
-  for (const ParsedRule &r : rules_) {
-    if ((r.flags & kRuleFlagBadfilter) != 0U) {
-      badfilter_keys.insert(scratch.copy_string(r.canonical_key));
+  for (const CompactRule &r : rules_) {
+    if ((r.flags & kRuleFlagBadfilter) != 0U && !r.canonical_key.empty()) {
+      badfilter_keys.insert(r.canonical_key);
     }
   }
 
-  struct PendingShortcutRule {
-    std::uint32_t rule_idx{0};
-    std::uint32_t cand_start{0};
-    std::uint32_t cand_count{0};
-    std::uint8_t priority{0};
-  };
-
   std::vector<SimpleDomainIndex::EntryInput> tier1_inputs;
-  std::vector<PendingShortcutRule> pending_tier2;
+  tier1_inputs.reserve(rules_.size());
+  std::vector<NXDROP_TU::PendingShortcutRule> pending_tier2;
   std::vector<std::uint64_t> all_candidates;
   std::vector<std::uint64_t> rule_candidates;
   std::unordered_map<std::uint64_t, std::uint32_t> key_freq;
+  std::vector<std::string> tier3_all_sources;
+  std::vector<std::string> tier3_override_sources;
   std::uint32_t active_rules = 0;
 
-  for (const ParsedRule &r : rules_) {
+  std::array<char, kMaxDnsNameLen + 16> canon_buf{};
+  for (const CompactRule &r : rules_) {
     if ((r.flags & kRuleFlagBadfilter) != 0U) {
       continue;
     }
-    if (badfilter_keys.contains(r.canonical_key)) {
-      continue;
+    if (!badfilter_keys.empty()) {
+      const std::string_view ckey = r.canonical_key.empty()
+                                        ? NXDROP_TU::canonical_key_for_plain(r.kind, r.flags, r.pattern, canon_buf)
+                                        : r.canonical_key;
+      if (badfilter_keys.contains(ckey)) {
+        continue;
+      }
     }
 
     std::uint32_t mod_idx = kNoModifierIdx;
-    if (!r.modifiers.empty()) {
+    if (r.modifier_idx != kNoModifierIdx) {
       mod_idx = static_cast<std::uint32_t>(snap->modifiers.size());
-      snap->modifiers.push_back(r.modifiers);
+      snap->modifiers.push_back(modifiers_[r.modifier_idx]);
     }
 
     if (r.kind == RuleKind::ExactDomain || r.kind == RuleKind::PureDomain) {
+      const auto t1_flags = static_cast<std::uint16_t>(
+          r.flags | (r.kind == RuleKind::ExactDomain ? kTier1FlagExactOnly : std::uint16_t{0}));
       tier1_inputs.push_back(SimpleDomainIndex::EntryInput{
-          .domain = scratch.copy_string(r.pattern),
+          .domain = r.pattern,
           .rule =
               Tier1Rule{
-                  .list_idx = r.list_idx,
-                  .flags = r.flags,
-                  .modifier_idx = mod_idx,
                   .file_offset = r.file_offset,
-                  .exact_only = (r.kind == RuleKind::ExactDomain),
+                  .modifier_idx = mod_idx,
+                  .list_idx = r.list_idx,
+                  .flags = t1_flags,
               },
       });
       ++active_rules;
@@ -893,7 +1048,7 @@ std::shared_ptr<const RuleSnapshot> RuleCompiler::build(std::uint64_t generation
       regex_src = NXDROP_TU::pattern_to_regex(r.pattern);
       NXDROP_TU::extract_pattern_shortcut_candidates(r.pattern, rule_candidates);
     } else {
-      regex_src = r.pattern;
+      regex_src = std::string(r.pattern);
       NXDROP_TU::extract_regex_shortcut_candidates(r.pattern, rule_candidates);
     }
 
@@ -919,7 +1074,7 @@ std::shared_ptr<const RuleSnapshot> RuleCompiler::build(std::uint64_t generation
         all_candidates.push_back(key);
         ++key_freq[key];
       }
-      pending_tier2.push_back(PendingShortcutRule{
+      pending_tier2.push_back(NXDROP_TU::PendingShortcutRule{
           .rule_idx = rule_idx,
           .cand_start = cand_start,
           .cand_count = static_cast<std::uint32_t>(rule_candidates.size()),
@@ -928,8 +1083,10 @@ std::shared_ptr<const RuleSnapshot> RuleCompiler::build(std::uint64_t generation
       snap->tier2_max_priority = std::max(snap->tier2_max_priority, prio);
     } else {
       snap->tier3_fallback_indices.push_back(rule_idx);
+      tier3_all_sources.push_back(regex_src);
       if (prio > static_cast<std::uint8_t>(NXDROP_TU::MatchPriority::NormalBlock)) {
         snap->tier3_override_indices.push_back(rule_idx);
+        tier3_override_sources.push_back(std::move(regex_src));
       }
       snap->tier3_max_priority = std::max(snap->tier3_max_priority, prio);
     }
@@ -937,33 +1094,13 @@ std::shared_ptr<const RuleSnapshot> RuleCompiler::build(std::uint64_t generation
 
   std::vector<ShortcutIndex::PairInput> tier2_pairs;
   std::vector<ShortcutIndex::PairInput> tier2_override_pairs;
-  tier2_pairs.reserve(pending_tier2.size());
-
-  for (const PendingShortcutRule &pr : pending_tier2) {
-    std::uint64_t best_key = all_candidates[pr.cand_start];
-    std::uint32_t best_freq = key_freq[best_key];
-    std::uint8_t best_dots = NXDROP_TU::shortcut_dot_count(best_key);
-
-    for (std::uint32_t i = 1; i < pr.cand_count; ++i) {
-      const std::uint64_t key = all_candidates[pr.cand_start + i];
-      const std::uint32_t freq = key_freq[key];
-      const std::uint8_t dots = NXDROP_TU::shortcut_dot_count(key);
-      if (freq < best_freq || (freq == best_freq && (dots < best_dots || (dots == best_dots && key < best_key)))) {
-        best_key = key;
-        best_freq = freq;
-        best_dots = dots;
-      }
-    }
-
-    tier2_pairs.push_back(ShortcutIndex::PairInput{.key = best_key, .rule_idx = pr.rule_idx});
-    if (pr.priority > static_cast<std::uint8_t>(NXDROP_TU::MatchPriority::NormalBlock)) {
-      tier2_override_pairs.push_back(ShortcutIndex::PairInput{.key = best_key, .rule_idx = pr.rule_idx});
-    }
-  }
+  NXDROP_TU::select_rarest_shortcuts(pending_tier2, all_candidates, key_freq, tier2_pairs, tier2_override_pairs);
 
   snap->tier1_domains.build(std::move(tier1_inputs));
   snap->tier2_shortcuts.build(std::move(tier2_pairs));
   snap->tier2_override_shortcuts.build(std::move(tier2_override_pairs));
+  snap->tier3_all_prefilter = NXDROP_TU::build_tier3_prefilter(tier3_all_sources);
+  snap->tier3_override_prefilter = NXDROP_TU::build_tier3_prefilter(tier3_override_sources);
   snap->rule_count = active_rules;
   return snap;
 }
