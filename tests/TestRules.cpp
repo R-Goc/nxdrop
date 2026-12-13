@@ -5,6 +5,8 @@
 #include <cstdint>
 #include <cstring>
 #include <dns/DnsMessage.hpp>
+#include <filesystem>
+#include <fstream>
 #include <io/SocketUtil.hpp>
 #include <rules/BinaryFuseFilter.hpp>
 #include <rules/ClientMatcher.hpp>
@@ -12,6 +14,7 @@
 #include <rules/RuleParser.hpp>
 #include <string>
 #include <string_view>
+#include <unistd.h>
 #include <vector>
 
 using namespace nxdrop;
@@ -403,24 +406,69 @@ TEST_CASE("BinaryFuse8 has zero false negatives across 10k keys and FPR under 1%
 TEST_CASE("ShortcutPrefilter uses BinaryFuse8 for normal sets and falls back to Bloom for tiny sets",
           "[rules][prefilter]") {
   ShortcutPrefilter tiny;
-  const std::array<std::uint32_t, 4> tiny_keys = {101U, 202U, 303U, 404U};
+  const std::array<std::uint64_t, 4> tiny_keys = {101ULL, 202ULL, 303ULL, 404ULL};
   tiny.build(tiny_keys);
   REQUIRE_FALSE(tiny.empty());
   REQUIRE_FALSE(tiny.uses_binary_fuse());
-  for (const std::uint32_t k : tiny_keys) {
+  for (const std::uint64_t k : tiny_keys) {
     REQUIRE(tiny.might_contain(k));
   }
 
   ShortcutPrefilter large;
-  std::vector<std::uint32_t> large_keys;
+  std::vector<std::uint64_t> large_keys;
   large_keys.reserve(512);
-  for (std::uint32_t i = 0; i < 512; ++i) {
-    large_keys.push_back(0x10000000U + (i * 2654435761U));
+  for (std::uint64_t i = 0; i < 512; ++i) {
+    large_keys.push_back(0x000010000000ULL + (i * 2654435761ULL));
   }
   large.build(large_keys);
   REQUIRE_FALSE(large.empty());
   REQUIRE(large.uses_binary_fuse());
-  for (const std::uint32_t k : large_keys) {
+  for (const std::uint64_t k : large_keys) {
     REQUIRE(large.might_contain(k));
   }
+}
+
+TEST_CASE("ClientRegistry::reload_dhcp_leases_if_changed reloads only when file mtime or size changes",
+          "[rules][clients][dhcp]") {
+  const std::filesystem::path tmp_path =
+      std::filesystem::temp_directory_path() / ("nxdrop_dhcp_test_" + std::to_string(::getpid()) + ".leases");
+  std::filesystem::remove(tmp_path);
+
+  {
+    std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
+    ofs << "1735689600 aa:bb:cc:dd:ee:01 192.168.1.50 first-laptop 01:aa\n";
+  }
+
+  ClientRegistry reg;
+  const auto first = reg.reload_dhcp_leases_if_changed(tmp_path.string());
+  REQUIRE(first.has_value());
+  REQUIRE(*first);
+
+  const auto ip1 = IpAddr::parse("192.168.1.50");
+  REQUIRE(ip1.has_value());
+  REQUIRE(reg.resolve(*ip1).name == "first-laptop");
+
+  // Unchanged file -> returns false without reloading.
+  const auto unchanged = reg.reload_dhcp_leases_if_changed(tmp_path.string());
+  REQUIRE(unchanged.has_value());
+  REQUIRE_FALSE(*unchanged);
+
+  // Modify file content (and size) -> returns true and resolves new hostname.
+  {
+    std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
+    ofs << "1735689600 aa:bb:cc:dd:ee:01 192.168.1.50 renamed-laptop 01:aa\n"
+           "1735689600 aa:bb:cc:dd:ee:02 192.168.1.51 kitchen-tablet 01:bb\n";
+  }
+
+  const auto reloaded = reg.reload_dhcp_leases_if_changed(tmp_path.string());
+  REQUIRE(reloaded.has_value());
+  REQUIRE(*reloaded);
+  REQUIRE(reg.resolve(*ip1).name == "renamed-laptop");
+
+  const auto ip2 = IpAddr::parse("192.168.1.51");
+  REQUIRE(ip2.has_value());
+  REQUIRE(reg.resolve(*ip2).name == "kitchen-tablet");
+  REQUIRE(reg.lease_count() == 2);
+
+  std::filesystem::remove(tmp_path);
 }

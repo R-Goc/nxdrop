@@ -24,14 +24,6 @@ inline constexpr std::uint16_t kRuleFlagBadfilter = 1U << 2U;
 inline constexpr std::uint16_t kRuleFlagHasRewrite = 1U << 3U;
 inline constexpr std::uint16_t kRuleFlagHasModifiers = 1U << 4U;
 
-struct DnsRewriteSpec {
-  std::uint16_t rcode{kDnsRcodeNoError};
-  std::uint16_t rrtype{0};
-  std::string value;
-
-  bool operator==(const DnsRewriteSpec &) const = default;
-};
-
 struct DnsTypeEntry {
   std::uint16_t qtype{0};
   bool negated{false};

@@ -2,9 +2,14 @@
 
 #include <algorithm>
 #include <arpa/inet.h>
+#include <cerrno>
 #include <charconv>
 #include <cstring>
+#include <fstream>
+#include <mutex>
 #include <netinet/in.h>
+#include <sstream>
+#include <sys/stat.h>
 
 namespace nxdrop {
 
@@ -78,6 +83,58 @@ bool entry_matches_client(const ClientMatcherEntry &entry, const ClientContext &
     return !client.name.empty() && iequals_ascii(client.name, entry.name);
   }
   return false;
+}
+
+std::size_t parse_dhcp_leases_into(std::string_view contents,
+                                   std::unordered_map<IpAddr, std::string, IpAddrHash> &out) {
+  std::size_t loaded = 0;
+  std::size_t pos = 0;
+
+  while (pos < contents.size()) {
+    const std::size_t nl = contents.find('\n', pos);
+    const std::size_t end = (nl == std::string_view::npos) ? contents.size() : nl;
+    const std::string_view line = trim_ascii(contents.substr(pos, end - pos));
+    pos = (nl == std::string_view::npos) ? contents.size() : nl + 1;
+
+    if (line.empty() || line.front() == '#') {
+      continue;
+    }
+
+    // Format: <expiry> <mac> <ip> <hostname> <client_id>
+    std::array<std::string_view, 5> fields{};
+    std::size_t field_count = 0;
+    std::size_t cur = 0;
+    while (cur < line.size() && field_count < fields.size()) {
+      while (cur < line.size() && (line[cur] == ' ' || line[cur] == '\t')) {
+        ++cur;
+      }
+      if (cur >= line.size()) {
+        break;
+      }
+      const std::size_t start = cur;
+      while (cur < line.size() && line[cur] != ' ' && line[cur] != '\t') {
+        ++cur;
+      }
+      fields[field_count++] = line.substr(start, cur - start);
+    }
+
+    if (field_count < 4) {
+      continue;
+    }
+
+    const std::string_view ip_str = fields[2];
+    const std::string_view hostname = fields[3];
+    if (hostname.empty() || hostname == "*") {
+      continue;
+    }
+
+    if (auto ip = IpAddr::parse(ip_str); ip.has_value()) {
+      out[*ip] = lower_copy(hostname);
+      ++loaded;
+    }
+  }
+
+  return loaded;
 }
 
 } // namespace NXDROP_TU
@@ -276,58 +333,60 @@ void ClientRegistry::add_client(ClientDefinition def) {
   for (std::string &tag : def.tags) {
     tag = NXDROP_TU::lower_copy(tag);
   }
+  const std::unique_lock lock(mu_);
   clients_.push_back(std::move(def));
 }
 
 std::size_t ClientRegistry::load_dhcp_leases(std::string_view contents) {
-  std::size_t loaded = 0;
-  std::size_t pos = 0;
+  const std::unique_lock lock(mu_);
+  return NXDROP_TU::parse_dhcp_leases_into(contents, dhcp_leases_);
+}
 
-  while (pos < contents.size()) {
-    const std::size_t nl = contents.find('\n', pos);
-    const std::size_t end = (nl == std::string_view::npos) ? contents.size() : nl;
-    const std::string_view line = NXDROP_TU::trim_ascii(contents.substr(pos, end - pos));
-    pos = (nl == std::string_view::npos) ? contents.size() : nl + 1;
+Result<bool> ClientRegistry::reload_dhcp_leases_if_changed(const std::string &path) {
+  struct stat st{};
+  if (::stat(path.c_str(), &st) != 0) {
+    return std::unexpected(
+        Error{.code = ErrorCode::IoError, .sys_errno = errno, .message = "stat failed on dhcp leases file"});
+  }
 
-    if (line.empty() || line.front() == '#') {
-      continue;
-    }
+  const auto mtime_sec = static_cast<std::int64_t>(st.st_mtim.tv_sec);
+  const auto mtime_nsec = static_cast<std::int64_t>(st.st_mtim.tv_nsec);
+  const auto size = static_cast<std::int64_t>(st.st_size);
 
-    // Format: <expiry> <mac> <ip> <hostname> <client_id>
-    std::array<std::string_view, 5> fields{};
-    std::size_t field_count = 0;
-    std::size_t cur = 0;
-    while (cur < line.size() && field_count < fields.size()) {
-      while (cur < line.size() && (line[cur] == ' ' || line[cur] == '\t')) {
-        ++cur;
-      }
-      if (cur >= line.size()) {
-        break;
-      }
-      const std::size_t start = cur;
-      while (cur < line.size() && line[cur] != ' ' && line[cur] != '\t') {
-        ++cur;
-      }
-      fields[field_count++] = line.substr(start, cur - start);
-    }
-
-    if (field_count < 4) {
-      continue;
-    }
-
-    const std::string_view ip_str = fields[2];
-    const std::string_view hostname = fields[3];
-    if (hostname.empty() || hostname == "*") {
-      continue;
-    }
-
-    if (auto ip = IpAddr::parse(ip_str); ip.has_value()) {
-      dhcp_leases_[*ip] = NXDROP_TU::lower_copy(hostname);
-      ++loaded;
+  {
+    const std::shared_lock lock(mu_);
+    if (has_dhcp_stat_ && last_dhcp_mtime_sec_ == mtime_sec && last_dhcp_mtime_nsec_ == mtime_nsec &&
+        last_dhcp_size_ == size) {
+      return false;
     }
   }
 
-  return loaded;
+  std::ifstream ifs(path, std::ios::binary);
+  if (!ifs.is_open()) {
+    return std::unexpected(
+        Error{.code = ErrorCode::IoError, .sys_errno = errno, .message = "failed to open dhcp leases file"});
+  }
+  std::ostringstream ss;
+  ss << ifs.rdbuf();
+  if (ifs.bad()) {
+    return std::unexpected(
+        Error{.code = ErrorCode::IoError, .sys_errno = errno, .message = "failed to read dhcp leases file"});
+  }
+
+  std::unordered_map<IpAddr, std::string, IpAddrHash> next_leases;
+  (void)NXDROP_TU::parse_dhcp_leases_into(ss.str(), next_leases);
+
+  const std::unique_lock lock(mu_);
+  if (has_dhcp_stat_ && last_dhcp_mtime_sec_ == mtime_sec && last_dhcp_mtime_nsec_ == mtime_nsec &&
+      last_dhcp_size_ == size) {
+    return false;
+  }
+  dhcp_leases_ = std::move(next_leases);
+  has_dhcp_stat_ = true;
+  last_dhcp_mtime_sec_ = mtime_sec;
+  last_dhcp_mtime_nsec_ = mtime_nsec;
+  last_dhcp_size_ = size;
+  return true;
 }
 
 ClientContext ClientRegistry::resolve(const IpAddr &ip) const {
@@ -336,6 +395,7 @@ ClientContext ClientRegistry::resolve(const IpAddr &ip) const {
     return ctx;
   }
 
+  const std::shared_lock lock(mu_);
   for (const ClientDefinition &def : clients_) {
     const bool ip_match = std::ranges::any_of(def.ips, [&ip](const IpAddr &a) noexcept { return a == ip; });
     const bool cidr_match =
@@ -362,5 +422,15 @@ ClientContext ClientRegistry::resolve(const IpAddr &ip) const {
 }
 
 ClientContext ClientRegistry::resolve(const SocketAddr &peer) const { return resolve(IpAddr::from_socket_addr(peer)); }
+
+std::size_t ClientRegistry::client_count() const {
+  const std::shared_lock lock(mu_);
+  return clients_.size();
+}
+
+std::size_t ClientRegistry::lease_count() const {
+  const std::shared_lock lock(mu_);
+  return dhcp_leases_.size();
+}
 
 } // namespace nxdrop

@@ -20,7 +20,7 @@ struct pcre2_real_code_8;
 namespace nxdrop {
 
 inline constexpr std::uint32_t kNoModifierIdx = 0xFFFFFFFFU;
-inline constexpr std::size_t kShortcutWidth = 4;
+inline constexpr std::size_t kShortcutWidth = 6;
 inline constexpr std::uint32_t kDefaultPcre2MatchLimit = 10000;
 inline constexpr std::uint32_t kDefaultPcre2DepthLimit = 1000;
 
@@ -87,8 +87,8 @@ class ShortcutPrefilter {
 public:
   static constexpr std::size_t kBinaryFuseMinKeys = 16;
 
-  void build(std::span<const std::uint32_t> keys);
-  [[nodiscard]] bool might_contain(std::uint32_t key) const noexcept;
+  void build(std::span<const std::uint64_t> keys);
+  [[nodiscard]] bool might_contain(std::uint64_t key) const noexcept;
   [[nodiscard]] bool empty() const noexcept { return mode_ == Mode::Empty; }
   [[nodiscard]] bool uses_binary_fuse() const noexcept { return mode_ == Mode::BinaryFuse; }
   [[nodiscard]] std::size_t memory_bytes() const noexcept {
@@ -109,8 +109,8 @@ private:
     Bloom,
   };
 
-  void build_bloom(std::span<const std::uint32_t> keys);
-  [[nodiscard]] bool bloom_might_contain(std::uint32_t key) const noexcept;
+  void build_bloom(std::span<const std::uint64_t> keys);
+  [[nodiscard]] bool bloom_might_contain(std::uint64_t key) const noexcept;
 
   Mode mode_{Mode::Empty};
   BinaryFuse8 fuse_;
@@ -121,14 +121,14 @@ private:
 class ShortcutIndex {
 public:
   struct Bucket {
-    std::uint32_t key{0};
+    std::uint64_t key{0};
     std::uint32_t inline_rule_idx{0};
     std::uint32_t overflow_start{0};
     std::uint32_t count{0};
   };
 
   struct PairInput {
-    std::uint32_t key{0};
+    std::uint64_t key{0};
     std::uint32_t rule_idx{0};
   };
 
@@ -138,7 +138,7 @@ public:
   [[nodiscard]] std::size_t bucket_count() const noexcept { return buckets_.size(); }
   [[nodiscard]] const ShortcutPrefilter &prefilter() const noexcept { return prefilter_; }
 
-  template <typename Fn> void for_each_candidate(std::uint32_t key, Fn &&fn) const {
+  template <typename Fn> void for_each_candidate(std::uint64_t key, Fn &&fn) const {
     if (buckets_.empty() || !prefilter_.might_contain(key)) {
       return;
     }
@@ -157,12 +157,12 @@ public:
   }
 
 private:
-  [[nodiscard]] std::size_t probe(std::uint32_t key) const noexcept;
+  [[nodiscard]] std::size_t probe(std::uint64_t key) const noexcept;
 
   ShortcutPrefilter prefilter_;
   std::vector<Bucket> buckets_;
   std::vector<std::uint32_t> overflow_;
-  std::uint32_t mask_{0};
+  std::uint64_t mask_{0};
 };
 
 class Pcre2Pattern {

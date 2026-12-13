@@ -58,6 +58,7 @@ custom_rules = [
 [[rules.lists]]
 name = "hagezi-pro"
 path = "/etc/nxdrop/lists/hagezi-pro.txt"
+# url = "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/pro.txt"
 
 [[clients]]
 name = "kids-tablet"

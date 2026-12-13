@@ -430,13 +430,7 @@ Result<std::size_t> DnsServer::process_query(std::span<const std::byte> query_wi
                                                             .file_offset = match.file_offset});
       return build_blocked_response(query_wire, question, config_.block_mode, response_buf);
     }
-    if (match.action == MatchAction::Rewrite && match.rewrite.has_value() && match.rewrite->rrtype == 0) {
-      BlockMode mode = config_.block_mode;
-      if (match.rewrite->rcode == kDnsRcodeNxDomain) {
-        mode = BlockMode::NxDomain;
-      } else if (match.rewrite->rcode == kDnsRcodeRefused) {
-        mode = BlockMode::Refused;
-      }
+    if (match.action == MatchAction::Rewrite && match.rewrite.has_value()) {
       NXDROP_TU::record_query_obs(config_, started_at, question, client_ctx,
                                   NXDROP_TU::QueryObsRecord{.action = MatchAction::Rewrite,
                                                             .cache_status = CacheLookupStatus::Miss,
@@ -444,7 +438,7 @@ Result<std::size_t> DnsServer::process_query(std::span<const std::byte> query_wi
                                                             .has_rule_loc = true,
                                                             .list_idx = match.list_idx,
                                                             .file_offset = match.file_offset});
-      return build_blocked_response(query_wire, question, mode, response_buf);
+      return build_rewrite_response(query_wire, question, *match.rewrite, response_buf);
     }
   }
 
@@ -495,13 +489,7 @@ void DnsServer::handle_query(std::span<const std::byte> query_wire, const Socket
       }
       return;
     }
-    if (match.action == MatchAction::Rewrite && match.rewrite.has_value() && match.rewrite->rrtype == 0) {
-      BlockMode mode = config_.block_mode;
-      if (match.rewrite->rcode == kDnsRcodeNxDomain) {
-        mode = BlockMode::NxDomain;
-      } else if (match.rewrite->rcode == kDnsRcodeRefused) {
-        mode = BlockMode::Refused;
-      }
+    if (match.action == MatchAction::Rewrite && match.rewrite.has_value()) {
       NXDROP_TU::record_query_obs(config_, started_at, question, client_ctx,
                                   NXDROP_TU::QueryObsRecord{.action = MatchAction::Rewrite,
                                                             .cache_status = CacheLookupStatus::Miss,
@@ -509,7 +497,7 @@ void DnsServer::handle_query(std::span<const std::byte> query_wire, const Socket
                                                             .has_rule_loc = true,
                                                             .list_idx = match.list_idx,
                                                             .file_offset = match.file_offset});
-      if (const auto res = build_blocked_response(query_wire, question, mode, reply_buf); res.has_value()) {
+      if (const auto res = build_rewrite_response(query_wire, question, *match.rewrite, reply_buf); res.has_value()) {
         send_reply(std::span<const std::byte>(reply_buf.data(), *res), peer);
       }
       return;

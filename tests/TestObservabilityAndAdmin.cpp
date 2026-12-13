@@ -12,6 +12,7 @@
 #include <obs/Metrics.hpp>
 #include <obs/QueryLog.hpp>
 #include <resolver/ForwardingResolver.hpp>
+#include <rules/ListFetcher.hpp>
 #include <rules/RuleAnnotator.hpp>
 #include <rules/RuleEngine.hpp>
 #include <sstream>
@@ -266,6 +267,7 @@ custom_rules = ["||ads.test^"]
 [[rules.lists]]
 name = "base"
 path = "/etc/nxdrop/base.txt"
+url = "https://lists.example.com/base.txt"
 
 [[clients]]
 name = "laptop"
@@ -295,6 +297,7 @@ auth_token = "secret123"
   CHECK(cfg.rules.dhcp_leases_path == "/tmp/dhcp.leases");
   REQUIRE(cfg.rules.lists.size() == 1);
   CHECK(cfg.rules.lists[0].name == "base");
+  CHECK(cfg.rules.lists[0].url == "https://lists.example.com/base.txt");
   REQUIRE(cfg.rules.custom_rules.size() == 1);
   REQUIRE(cfg.clients.size() == 1);
   CHECK(cfg.clients[0].name == "laptop");
@@ -459,4 +462,84 @@ TEST_CASE("AdminServer end-to-end HTTP API, annotation, live policy switch, rule
   CHECK(rule_store.load()->generation == gen_before + 1);
 
   admin.stop();
+}
+
+TEST_CASE("ListFetcher fetches over HTTP, caches ETag for 304 Not Modified, and atomically replaces on update",
+          "[rules][fetcher]") {
+  std::mutex state_mu;
+  std::string current_etag = "\"v1\"";
+  std::string current_body = "||ads-v1.example^\n";
+
+  httplib::Server svr;
+  svr.Get("/list.txt", [&](const httplib::Request &req, httplib::Response &res) {
+    const std::scoped_lock lock(state_mu);
+    if (req.has_header("If-None-Match") && req.get_header_value("If-None-Match") == current_etag) {
+      res.status = 304;
+      res.set_header("ETag", current_etag);
+      return;
+    }
+    res.status = 200;
+    res.set_header("ETag", current_etag);
+    res.set_content(current_body, "text/plain");
+  });
+
+  const int port = svr.bind_to_any_port("127.0.0.1");
+  REQUIRE(port > 0);
+  std::thread svr_thread([&] { svr.listen_after_bind(); });
+  struct ServerStopGuard {
+    httplib::Server *s;
+    std::thread *t;
+    ~ServerStopGuard() {
+      s->stop();
+      if (t->joinable()) {
+        t->join();
+      }
+    }
+  };
+  const ServerStopGuard stop_guard{.s = &svr, .t = &svr_thread};
+
+  const NXDROP_TU::TempFileGuard dest_file("fetched_list.txt");
+  const std::filesystem::path meta_path(dest_file.path.string() + ".meta");
+  std::filesystem::remove(dest_file.path);
+  std::filesystem::remove(meta_path);
+
+  const nxdrop::ListFetchRequest req{
+      .url = "http://127.0.0.1:" + std::to_string(port) + "/list.txt",
+      .dest_path = dest_file.path.string(),
+      .timeout_ms = 5000,
+  };
+
+  // 1. First fetch -> 200, writes list + meta atomically.
+  const auto r1 = nxdrop::fetch_filter_list(req);
+  REQUIRE(r1.has_value());
+  CHECK(r1->status_code == 200);
+  CHECK(r1->updated);
+  CHECK_FALSE(r1->not_modified);
+  CHECK(r1->etag == "\"v1\"");
+  CHECK(NXDROP_TU::read_file_contents(dest_file.path) == "||ads-v1.example^\n");
+  CHECK(std::filesystem::exists(meta_path));
+
+  // 2. Second fetch -> sends If-None-Match -> 304 Not Modified.
+  const auto r2 = nxdrop::fetch_filter_list(req);
+  REQUIRE(r2.has_value());
+  CHECK(r2->status_code == 304);
+  CHECK_FALSE(r2->updated);
+  CHECK(r2->not_modified);
+  CHECK(NXDROP_TU::read_file_contents(dest_file.path) == "||ads-v1.example^\n");
+
+  // 3. Server updates ETag + body -> 200 replaces file atomically.
+  {
+    const std::scoped_lock lock(state_mu);
+    current_etag = "\"v2\"";
+    current_body = "||ads-v2.example^\n||tracker-v2.example^\n";
+  }
+  const auto r3 = nxdrop::fetch_filter_list(req);
+  REQUIRE(r3.has_value());
+  CHECK(r3->status_code == 200);
+  CHECK(r3->updated);
+  CHECK_FALSE(r3->not_modified);
+  CHECK(r3->etag == "\"v2\"");
+  CHECK(NXDROP_TU::read_file_contents(dest_file.path) == "||ads-v2.example^\n||tracker-v2.example^\n");
+
+  std::filesystem::remove(meta_path);
 }

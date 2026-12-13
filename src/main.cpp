@@ -16,6 +16,7 @@
 #include <print>
 #include <resolver/ForwardingResolver.hpp>
 #include <rules/ClientMatcher.hpp>
+#include <rules/ListFetcher.hpp>
 #include <rules/RuleAnnotator.hpp>
 #include <rules/RuleEngine.hpp>
 #include <span>
@@ -64,6 +65,12 @@ void install_signal_handlers() noexcept {
   return ss.str();
 }
 
+void maybe_reload_dhcp_leases(nxdrop::ClientRegistry &registry, const std::string &path) {
+  if (!path.empty()) {
+    [[maybe_unused]] const auto res = registry.reload_dhcp_leases_if_changed(path);
+  }
+}
+
 [[nodiscard]] nxdrop::Status populate_clients(const nxdrop::NxdropConfig &cfg, nxdrop::ClientRegistry &registry) {
   for (const nxdrop::StaticClientConfig &sc : cfg.clients) {
     nxdrop::ClientDefinition def;
@@ -85,11 +92,7 @@ void install_signal_handlers() noexcept {
     }
     registry.add_client(std::move(def));
   }
-  if (!cfg.rules.dhcp_leases_path.empty()) {
-    if (auto leases = read_text_file(cfg.rules.dhcp_leases_path); leases.has_value()) {
-      (void)registry.load_dhcp_leases(*leases);
-    }
-  }
+  maybe_reload_dhcp_leases(registry, cfg.rules.dhcp_leases_path);
   return {};
 }
 
@@ -168,6 +171,13 @@ private:
 
     std::uint16_t list_idx = 0;
     for (const nxdrop::FilterListConfig &fl : lists_) {
+      if (!fl.url.empty()) {
+        auto fetch_res = nxdrop::fetch_filter_list(nxdrop::ListFetchRequest{.url = fl.url, .dest_path = fl.path});
+        if (!fetch_res) {
+          std::println(stderr, "nxdrop: warning: failed to fetch filter list '{}' from '{}': {}", fl.path, fl.url,
+                       fetch_res.error().message);
+        }
+      }
       auto contents = read_text_file(fl.path);
       if (!contents) {
         std::println(stderr, "nxdrop: warning: failed to read filter list '{}': {}", fl.path, contents.error().message);
@@ -328,15 +338,22 @@ int run_daemon(const nxdrop::NxdropConfig &cfg) {
   std::println("nxdrop running (workers={}, udp={}, io_backend={}, rules={})", worker_count, cfg.server.listen_udp,
                workers.front()->io_backend_name(), rule_store.load()->rule_count);
 
+  auto last_dhcp_check = std::chrono::steady_clock::now();
   while (g_stop_requested == 0) {
     if (g_reload_requested != 0) {
       g_reload_requested = 0;
+      maybe_reload_dhcp_leases(client_registry, cfg.rules.dhcp_leases_path);
       if (const auto st = rule_manager.reload(); !st) {
         std::println(stderr, "nxdrop: SIGHUP reload failed: {}", st.error().message);
       } else {
         const auto snap = rule_store.load();
         std::println("nxdrop: reloaded rules (generation={}, rules={})", snap->generation, snap->rule_count);
       }
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (now - last_dhcp_check >= std::chrono::seconds(1)) {
+      last_dhcp_check = now;
+      maybe_reload_dhcp_leases(client_registry, cfg.rules.dhcp_leases_path);
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
   }

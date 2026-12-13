@@ -1,6 +1,7 @@
 #include <dns/DnsMessage.hpp>
 
 #include <algorithm>
+#include <arpa/inet.h>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -190,6 +191,108 @@ struct ParsedRrHeader {
   return {};
 }
 
+[[nodiscard]] Result<std::size_t> encode_dns_name_wire(std::string_view name, std::span<std::byte> out) noexcept {
+  if (name.empty()) {
+    return std::unexpected(
+        Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "empty DNS name for CNAME rewrite"});
+  }
+  while (name.size() > 1 && name.back() == '.') {
+    name.remove_suffix(1);
+  }
+  if (name == ".") {
+    if (out.empty()) {
+      return std::unexpected(Error{
+          .code = ErrorCode::ResourceExhausted, .sys_errno = 0, .message = "output buffer too small for root label"});
+    }
+    out[0] = std::byte{0};
+    return 1U;
+  }
+
+  std::size_t written = 0;
+  std::size_t pos = 0;
+  while (pos < name.size()) {
+    const std::size_t dot = name.find('.', pos);
+    const std::size_t end = (dot == std::string_view::npos) ? name.size() : dot;
+    const std::size_t label_len = end - pos;
+    if (label_len == 0 || label_len > kMaxLabelLen) {
+      return std::unexpected(
+          Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "invalid DNS label length in rewrite"});
+    }
+    if (written + 1U + label_len + 1U > kMaxDnsNameLen || written + 1U + label_len + 1U > out.size()) {
+      return std::unexpected(
+          Error{.code = ErrorCode::ResourceExhausted, .sys_errno = 0, .message = "DNS name exceeds wire limit"});
+    }
+    out[written++] = static_cast<std::byte>(label_len);
+    for (std::size_t i = 0; i < label_len; ++i) {
+      out[written++] = static_cast<std::byte>(ascii_tolower(static_cast<std::uint8_t>(name[pos + i])));
+    }
+    if (dot == std::string_view::npos) {
+      break;
+    }
+    pos = dot + 1U;
+  }
+  out[written++] = std::byte{0};
+  return written;
+}
+
+[[nodiscard]] Result<std::size_t> encode_txt_rdata(std::string_view text, std::span<std::byte> out) noexcept {
+  if (text.empty()) {
+    if (out.empty()) {
+      return std::unexpected(
+          Error{.code = ErrorCode::ResourceExhausted, .sys_errno = 0, .message = "output buffer too small for TXT"});
+    }
+    out[0] = std::byte{0};
+    return 1U;
+  }
+  std::size_t written = 0;
+  std::size_t pos = 0;
+  while (pos < text.size()) {
+    const std::size_t chunk = std::min<std::size_t>(255U, text.size() - pos);
+    if (written + 1U + chunk > out.size()) {
+      return std::unexpected(
+          Error{.code = ErrorCode::ResourceExhausted, .sys_errno = 0, .message = "output buffer too small for TXT"});
+    }
+    out[written++] = static_cast<std::byte>(chunk);
+    std::memcpy(out.data() + written, text.data() + pos, chunk);
+    written += chunk;
+    pos += chunk;
+  }
+  return written;
+}
+
+[[nodiscard]] Result<std::size_t> encode_rewrite_rdata(const DnsRewriteSpec &spec, std::span<std::byte> out) noexcept {
+  if (spec.rrtype == kDnsTypeA) {
+    if (out.size() < 4U) {
+      return std::unexpected(
+          Error{.code = ErrorCode::ResourceExhausted, .sys_errno = 0, .message = "output buffer too small for A"});
+    }
+    if (::inet_pton(AF_INET, spec.value.c_str(), out.data()) != 1) {
+      return std::unexpected(
+          Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "invalid IPv4 address in dnsrewrite"});
+    }
+    return 4U;
+  }
+  if (spec.rrtype == kDnsTypeAaaa) {
+    if (out.size() < 16U) {
+      return std::unexpected(
+          Error{.code = ErrorCode::ResourceExhausted, .sys_errno = 0, .message = "output buffer too small for AAAA"});
+    }
+    if (::inet_pton(AF_INET6, spec.value.c_str(), out.data()) != 1) {
+      return std::unexpected(
+          Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "invalid IPv6 address in dnsrewrite"});
+    }
+    return 16U;
+  }
+  if (spec.rrtype == kDnsTypeCname) {
+    return encode_dns_name_wire(spec.value, out);
+  }
+  if (spec.rrtype == kDnsTypeTxt) {
+    return encode_txt_rdata(spec.value, out);
+  }
+  return std::unexpected(
+      Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "unsupported rrtype in dnsrewrite"});
+}
+
 } // namespace NXDROP_TU
 } // namespace
 
@@ -327,6 +430,62 @@ Result<std::size_t> build_blocked_response(std::span<const std::byte> query_wire
     NXDROP_TU::write_u32_be(out, base_len + 6, kDefaultBlockedTtl);
     NXDROP_TU::write_u16_be(out, base_len + 10, rdlen);
     std::memset(out.data() + base_len + 12, 0, rdlen);
+  }
+
+  return total_len;
+}
+
+Result<std::size_t> build_rewrite_response(std::span<const std::byte> query_wire, const DnsQuestion &q,
+                                           const DnsRewriteSpec &spec, std::span<std::byte> out) noexcept {
+  if (q.question_end_offset < kDnsHeaderSize || q.question_end_offset > query_wire.size()) {
+    return std::unexpected(
+        Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "invalid question_end_offset"});
+  }
+
+  const std::size_t base_len = q.question_end_offset;
+  std::array<std::byte, 1024> rdata_buf{};
+  std::size_t rdlen = 0;
+  std::uint16_t ancount = 0;
+
+  const bool emit_answer = spec.rcode == kDnsRcodeNoError && spec.rrtype != 0 && q.qclass == kDnsClassIn &&
+                           (spec.rrtype == q.qtype || spec.rrtype == kDnsTypeCname);
+  if (emit_answer) {
+    const auto rdata_res = NXDROP_TU::encode_rewrite_rdata(spec, rdata_buf);
+    if (!rdata_res) {
+      return std::unexpected(rdata_res.error());
+    }
+    rdlen = *rdata_res;
+    ancount = 1;
+  }
+
+  const std::size_t answer_len = (ancount == 1) ? (12U + rdlen) : 0U;
+  const std::size_t total_len = base_len + answer_len;
+  if (out.size() < total_len) {
+    return std::unexpected(
+        Error{.code = ErrorCode::ResourceExhausted, .sys_errno = 0, .message = "output buffer too small for reply"});
+  }
+
+  std::memcpy(out.data(), query_wire.data(), base_len);
+
+  const std::uint32_t qflags = q.flags;
+  const std::uint32_t opcode_rd = qflags & (static_cast<std::uint32_t>(kDnsFlagOpcodeMask) | kDnsFlagRd);
+  const std::uint32_t rcode_bits = static_cast<std::uint32_t>(spec.rcode) & kDnsRcodeMask;
+  const auto resp_flags = static_cast<std::uint16_t>(static_cast<std::uint32_t>(kDnsFlagQr) | opcode_rd |
+                                                     static_cast<std::uint32_t>(kDnsFlagRa) | rcode_bits);
+  NXDROP_TU::write_u16_be(out, 0, q.id);
+  NXDROP_TU::write_u16_be(out, 2, resp_flags);
+  NXDROP_TU::write_u16_be(out, 4, 1);
+  NXDROP_TU::write_u16_be(out, 6, ancount);
+  NXDROP_TU::write_u16_be(out, 8, 0);
+  NXDROP_TU::write_u16_be(out, 10, 0);
+
+  if (ancount == 1) {
+    NXDROP_TU::write_u16_be(out, base_len, 0xC00CU);
+    NXDROP_TU::write_u16_be(out, base_len + 2, spec.rrtype);
+    NXDROP_TU::write_u16_be(out, base_len + 4, kDnsClassIn);
+    NXDROP_TU::write_u32_be(out, base_len + 6, kDefaultBlockedTtl);
+    NXDROP_TU::write_u16_be(out, base_len + 10, static_cast<std::uint16_t>(rdlen));
+    std::memcpy(out.data() + base_len + 12, rdata_buf.data(), rdlen);
   }
 
   return total_len;

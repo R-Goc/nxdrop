@@ -529,3 +529,230 @@ TEST_CASE("End-to-end localhost UDP forwarding, caching, DNSSEC AD passthrough, 
   upstream_thread.join();
   ::close(upstream_fd);
 }
+
+TEST_CASE("build_rewrite_response synthesizes A, AAAA, CNAME, TXT, NXDOMAIN, and NODATA with AD=0", "[dns][rewrite]") {
+  std::array<std::byte, 512> out{};
+
+  SECTION("A rewrite") {
+    const auto qwire = NXDROP_TU::make_query(0x1001, "api.example.com", kDnsTypeA);
+    DnsQuestion q{};
+    REQUIRE(parse_dns_query(qwire, q).has_value());
+
+    const DnsRewriteSpec spec{.rcode = kDnsRcodeNoError, .rrtype = kDnsTypeA, .value = "10.20.30.40"};
+    const auto built = build_rewrite_response(qwire, q, spec, out);
+    REQUIRE(built.has_value());
+    const auto resp = std::span<const std::byte>(out.data(), *built);
+
+    DnsHeader hdr{};
+    REQUIRE(parse_dns_header(resp, hdr).has_value());
+    REQUIRE(hdr.id == 0x1001);
+    REQUIRE((hdr.flags & kDnsFlagQr) != 0);
+    REQUIRE((hdr.flags & kDnsFlagRa) != 0);
+    REQUIRE((hdr.flags & kDnsFlagAd) == 0);
+    REQUIRE((hdr.flags & kDnsRcodeMask) == kDnsRcodeNoError);
+    REQUIRE(hdr.ancount == 1);
+    REQUIRE(*built == q.question_end_offset + 16U);
+    REQUIRE(resp[*built - 4] == std::byte{10});
+    REQUIRE(resp[*built - 3] == std::byte{20});
+    REQUIRE(resp[*built - 2] == std::byte{30});
+    REQUIRE(resp[*built - 1] == std::byte{40});
+  }
+
+  SECTION("AAAA rewrite") {
+    const auto qwire = NXDROP_TU::make_query(0x1002, "v6.example.com", kDnsTypeAaaa);
+    DnsQuestion q{};
+    REQUIRE(parse_dns_query(qwire, q).has_value());
+
+    const DnsRewriteSpec spec{.rcode = kDnsRcodeNoError, .rrtype = kDnsTypeAaaa, .value = "2001:db8::1"};
+    const auto built = build_rewrite_response(qwire, q, spec, out);
+    REQUIRE(built.has_value());
+    const auto resp = std::span<const std::byte>(out.data(), *built);
+
+    DnsHeader hdr{};
+    REQUIRE(parse_dns_header(resp, hdr).has_value());
+    REQUIRE((hdr.flags & kDnsFlagAd) == 0);
+    REQUIRE(hdr.ancount == 1);
+    REQUIRE(*built == q.question_end_offset + 28U);
+    REQUIRE(resp[*built - 16] == std::byte{0x20});
+    REQUIRE(resp[*built - 15] == std::byte{0x01});
+    REQUIRE(resp[*built - 14] == std::byte{0x0d});
+    REQUIRE(resp[*built - 13] == std::byte{0xb8});
+    REQUIRE(resp[*built - 1] == std::byte{0x01});
+  }
+
+  SECTION("CNAME rewrite answers A query with CNAME RR") {
+    const auto qwire = NXDROP_TU::make_query(0x1003, "alias.example.com", kDnsTypeA);
+    DnsQuestion q{};
+    REQUIRE(parse_dns_query(qwire, q).has_value());
+
+    const DnsRewriteSpec spec{.rcode = kDnsRcodeNoError, .rrtype = kDnsTypeCname, .value = "safe.target.test"};
+    const auto built = build_rewrite_response(qwire, q, spec, out);
+    REQUIRE(built.has_value());
+    const auto resp = std::span<const std::byte>(out.data(), *built);
+
+    DnsHeader hdr{};
+    REQUIRE(parse_dns_header(resp, hdr).has_value());
+    REQUIRE((hdr.flags & kDnsFlagAd) == 0);
+    REQUIRE(hdr.ancount == 1);
+
+    std::vector<std::string> targets;
+    REQUIRE(extract_cname_targets(resp, targets).has_value());
+    REQUIRE(targets.size() == 1);
+    REQUIRE(targets[0] == "safe.target.test");
+  }
+
+  SECTION("TXT rewrite") {
+    const auto qwire = NXDROP_TU::make_query(0x1004, "txt.example.com", kDnsTypeTxt);
+    DnsQuestion q{};
+    REQUIRE(parse_dns_query(qwire, q).has_value());
+
+    const DnsRewriteSpec spec{.rcode = kDnsRcodeNoError, .rrtype = kDnsTypeTxt, .value = "hello-nxdrop"};
+    const auto built = build_rewrite_response(qwire, q, spec, out);
+    REQUIRE(built.has_value());
+    const auto resp = std::span<const std::byte>(out.data(), *built);
+
+    DnsHeader hdr{};
+    REQUIRE(parse_dns_header(resp, hdr).has_value());
+    REQUIRE((hdr.flags & kDnsFlagAd) == 0);
+    REQUIRE(hdr.ancount == 1);
+    const std::size_t rdata_off = q.question_end_offset + 12U;
+    REQUIRE(std::to_integer<std::uint8_t>(resp[rdata_off]) == 12U);
+    const std::string txt(reinterpret_cast<const char *>(resp.data() + rdata_off + 1), 12U);
+    REQUIRE(txt == "hello-nxdrop");
+  }
+
+  SECTION("NXDOMAIN rewrite emits 0 answers") {
+    const auto qwire = NXDROP_TU::make_query(0x1005, "nx.example.com", kDnsTypeA);
+    DnsQuestion q{};
+    REQUIRE(parse_dns_query(qwire, q).has_value());
+
+    const DnsRewriteSpec spec{.rcode = kDnsRcodeNxDomain, .rrtype = 0, .value = {}};
+    const auto built = build_rewrite_response(qwire, q, spec, out);
+    REQUIRE(built.has_value());
+    DnsHeader hdr{};
+    REQUIRE(parse_dns_header(std::span<const std::byte>(out.data(), *built), hdr).has_value());
+    REQUIRE((hdr.flags & kDnsFlagAd) == 0);
+    REQUIRE((hdr.flags & kDnsRcodeMask) == kDnsRcodeNxDomain);
+    REQUIRE(hdr.ancount == 0);
+  }
+
+  SECTION("Mismatched qtype returns NODATA") {
+    const auto qwire = NXDROP_TU::make_query(0x1006, "api.example.com", kDnsTypeAaaa);
+    DnsQuestion q{};
+    REQUIRE(parse_dns_query(qwire, q).has_value());
+
+    const DnsRewriteSpec spec{.rcode = kDnsRcodeNoError, .rrtype = kDnsTypeA, .value = "10.20.30.40"};
+    const auto built = build_rewrite_response(qwire, q, spec, out);
+    REQUIRE(built.has_value());
+    DnsHeader hdr{};
+    REQUIRE(parse_dns_header(std::span<const std::byte>(out.data(), *built), hdr).has_value());
+    REQUIRE((hdr.flags & kDnsFlagAd) == 0);
+    REQUIRE((hdr.flags & kDnsRcodeMask) == kDnsRcodeNoError);
+    REQUIRE(hdr.ancount == 0);
+  }
+}
+
+TEST_CASE("End-to-end UDP DnsServer serves $dnsrewrite rules for A, AAAA, CNAME, TXT, and NXDOMAIN",
+          "[dns][rewrite][e2e]") {
+  const auto lo_zero = SocketAddr::from_ipv4("127.0.0.1", 0);
+  REQUIRE(lo_zero.has_value());
+  const auto dummy_upstream = SocketAddr::from_ipv4("127.0.0.1", 1);
+  REQUIRE(dummy_upstream.has_value());
+
+  RuleStore rule_store;
+  RuleCompiler compiler;
+  compiler.add_list("||rw-a.test^$dnsrewrite=NOERROR;A;192.0.2.77\n"
+                    "||rw-aaaa.test^$dnsrewrite=NOERROR;AAAA;2001:db8::99\n"
+                    "||rw-cname.test^$dnsrewrite=NOERROR;CNAME;canon.safe.test\n"
+                    "||rw-txt.test^$dnsrewrite=NOERROR;TXT;v=nxdrop1\n"
+                    "||rw-nx.test^$dnsrewrite=NXDOMAIN\n",
+                    0);
+  rule_store.publish(compiler.build(1));
+
+  auto resolver_res = create_forwarding_resolver(ForwardingResolverConfig{
+      .upstreams = {*dummy_upstream},
+      .upstream_timeout_ms = 200,
+      .cache_config = DnsCacheConfig{},
+  });
+  REQUIRE(resolver_res.has_value());
+
+  auto server_res = DnsServer::create(
+      DnsServerConfig{
+          .bind_addr = *lo_zero,
+          .reuse_port = false,
+          .block_mode = BlockMode::NullIp,
+          .io_config =
+              IoBackendConfig{.max_files = 32, .queue_depth = 64, .disk_io_threads = 1, .prefer_io_uring = false},
+      },
+      *resolver_res, &rule_store);
+  REQUIRE(server_res.has_value());
+  auto server = std::move(*server_res);
+  const SocketAddr server_addr = server->bound_addr();
+
+  std::thread server_thread([&] { server->run(); });
+
+  // A
+  {
+    const auto resp = NXDROP_TU::udp_exchange(server_addr, NXDROP_TU::make_query(0x2001, "rw-a.test", kDnsTypeA));
+    DnsHeader hdr{};
+    REQUIRE(parse_dns_header(resp, hdr).has_value());
+    REQUIRE((hdr.flags & kDnsFlagAd) == 0);
+    REQUIRE(hdr.ancount == 1);
+    REQUIRE(resp.size() >= 4);
+    REQUIRE(resp[resp.size() - 4] == std::byte{192});
+    REQUIRE(resp[resp.size() - 3] == std::byte{0});
+    REQUIRE(resp[resp.size() - 2] == std::byte{2});
+    REQUIRE(resp[resp.size() - 1] == std::byte{77});
+  }
+
+  // AAAA
+  {
+    const auto resp = NXDROP_TU::udp_exchange(server_addr, NXDROP_TU::make_query(0x2002, "rw-aaaa.test", kDnsTypeAaaa));
+    DnsHeader hdr{};
+    REQUIRE(parse_dns_header(resp, hdr).has_value());
+    REQUIRE((hdr.flags & kDnsFlagAd) == 0);
+    REQUIRE(hdr.ancount == 1);
+    REQUIRE(resp.size() >= 16);
+    REQUIRE(resp[resp.size() - 16] == std::byte{0x20});
+    REQUIRE(resp[resp.size() - 15] == std::byte{0x01});
+    REQUIRE(resp[resp.size() - 1] == std::byte{0x99});
+  }
+
+  // CNAME
+  {
+    const auto resp = NXDROP_TU::udp_exchange(server_addr, NXDROP_TU::make_query(0x2003, "rw-cname.test", kDnsTypeA));
+    DnsHeader hdr{};
+    REQUIRE(parse_dns_header(resp, hdr).has_value());
+    REQUIRE((hdr.flags & kDnsFlagAd) == 0);
+    REQUIRE(hdr.ancount == 1);
+    std::vector<std::string> targets;
+    REQUIRE(extract_cname_targets(resp, targets).has_value());
+    REQUIRE(targets == std::vector<std::string>{"canon.safe.test"});
+  }
+
+  // TXT
+  {
+    const auto resp = NXDROP_TU::udp_exchange(server_addr, NXDROP_TU::make_query(0x2004, "rw-txt.test", kDnsTypeTxt));
+    DnsHeader hdr{};
+    REQUIRE(parse_dns_header(resp, hdr).has_value());
+    REQUIRE((hdr.flags & kDnsFlagAd) == 0);
+    REQUIRE(hdr.ancount == 1);
+    REQUIRE(resp.size() >= 10);
+    REQUIRE(std::to_integer<std::uint8_t>(resp[resp.size() - 10]) == 9U);
+    const std::string txt(reinterpret_cast<const char *>(resp.data() + resp.size() - 9), 9U);
+    REQUIRE(txt == "v=nxdrop1");
+  }
+
+  // NXDOMAIN
+  {
+    const auto resp = NXDROP_TU::udp_exchange(server_addr, NXDROP_TU::make_query(0x2005, "rw-nx.test", kDnsTypeA));
+    DnsHeader hdr{};
+    REQUIRE(parse_dns_header(resp, hdr).has_value());
+    REQUIRE((hdr.flags & kDnsFlagAd) == 0);
+    REQUIRE((hdr.flags & kDnsRcodeMask) == kDnsRcodeNxDomain);
+    REQUIRE(hdr.ancount == 0);
+  }
+
+  server->stop();
+  server_thread.join();
+}

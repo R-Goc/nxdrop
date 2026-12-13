@@ -207,6 +207,7 @@ namespace NXDROP_TU {
       FilterListConfig fl;
       fl.name = (*ltbl)["name"].value_or(std::string{});
       fl.path = *path;
+      fl.url = (*ltbl)["url"].value_or(std::string{});
       out.lists.push_back(std::move(fl));
     }
   }

@@ -29,20 +29,22 @@ std::uint64_t fnv1a_64(std::string_view sv) noexcept {
   return h == 0 ? 1ULL : h;
 }
 
-std::uint32_t mix32(std::uint32_t x) noexcept {
-  x ^= x >> 16U;
-  x *= 0x7FEB352DU;
-  x ^= x >> 15U;
-  x *= 0x846CA68BU;
-  x ^= x >> 16U;
-  return x;
+std::uint64_t mix64(std::uint64_t k) noexcept {
+  k ^= k >> 33U;
+  k *= 0xFF51AFD7ED558CCDULL;
+  k ^= k >> 33U;
+  k *= 0xC4CEB9FE1A85EC53ULL;
+  k ^= k >> 33U;
+  return k;
 }
 
-std::uint32_t pack_shortcut4(const char *p) noexcept {
-  return (static_cast<std::uint32_t>(static_cast<std::uint8_t>(p[0])) << 24U) |
-         (static_cast<std::uint32_t>(static_cast<std::uint8_t>(p[1])) << 16U) |
-         (static_cast<std::uint32_t>(static_cast<std::uint8_t>(p[2])) << 8U) |
-         static_cast<std::uint32_t>(static_cast<std::uint8_t>(p[3]));
+std::uint64_t pack_shortcut6(const char *p) noexcept {
+  return (static_cast<std::uint64_t>(static_cast<std::uint8_t>(p[0])) << 40U) |
+         (static_cast<std::uint64_t>(static_cast<std::uint8_t>(p[1])) << 32U) |
+         (static_cast<std::uint64_t>(static_cast<std::uint8_t>(p[2])) << 24U) |
+         (static_cast<std::uint64_t>(static_cast<std::uint8_t>(p[3])) << 16U) |
+         (static_cast<std::uint64_t>(static_cast<std::uint8_t>(p[4])) << 8U) |
+         static_cast<std::uint64_t>(static_cast<std::uint8_t>(p[5]));
 }
 
 std::size_t next_pow2(std::size_t n) noexcept {
@@ -230,7 +232,7 @@ bool is_shortcut_char(char c) noexcept {
   return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_';
 }
 
-std::optional<std::uint32_t> extract_pattern_shortcut(std::string_view pattern) noexcept {
+std::optional<std::uint64_t> extract_pattern_shortcut(std::string_view pattern) noexcept {
   std::size_t best_start = 0;
   std::size_t best_len = 0;
   std::size_t cur_start = 0;
@@ -263,7 +265,7 @@ std::optional<std::uint32_t> extract_pattern_shortcut(std::string_view pattern) 
   for (std::size_t i = 0; i < kShortcutWidth; ++i) {
     key_chars[i] = to_lower_ascii(pattern[best_start + i]);
   }
-  return pack_shortcut4(key_chars.data());
+  return pack_shortcut6(key_chars.data());
 }
 
 bool is_quantifier_optional(std::string_view regex, std::size_t idx) noexcept {
@@ -278,7 +280,7 @@ bool is_regex_meta_break(char c) noexcept {
   return c == '^' || c == '$' || c == '.' || c == '+' || c == '*' || c == '?' || c == '{' || c == '}';
 }
 
-std::optional<std::uint32_t> extract_regex_shortcut(std::string_view regex) {
+std::optional<std::uint64_t> extract_regex_shortcut(std::string_view regex) {
   int paren_depth = 0;
   bool in_class = false;
   std::string cur;
@@ -336,7 +338,7 @@ std::optional<std::uint32_t> extract_regex_shortcut(std::string_view regex) {
   if (best.size() < kShortcutWidth) {
     return std::nullopt;
   }
-  return pack_shortcut4(best.data());
+  return pack_shortcut6(best.data());
 }
 
 struct ThreadPcre2Scratch {
@@ -448,7 +450,7 @@ std::span<const Tier1Rule> SimpleDomainIndex::find(std::string_view domain) cons
   }
 }
 
-void ShortcutPrefilter::build(std::span<const std::uint32_t> keys) {
+void ShortcutPrefilter::build(std::span<const std::uint64_t> keys) {
   mode_ = Mode::Empty;
   fuse_.clear();
   bloom_bits_.clear();
@@ -465,32 +467,32 @@ void ShortcutPrefilter::build(std::span<const std::uint32_t> keys) {
   build_bloom(keys);
 }
 
-void ShortcutPrefilter::build_bloom(std::span<const std::uint32_t> keys) {
+void ShortcutPrefilter::build_bloom(std::span<const std::uint64_t> keys) {
   const std::size_t num_bits = std::max<std::size_t>(256, NXDROP_TU::next_pow2(keys.size() * 16));
   bloom_bits_.assign(num_bits / 64U, 0ULL);
   bit_mask_ = static_cast<std::uint64_t>(num_bits - 1);
 
-  for (const std::uint32_t key : keys) {
-    const std::uint32_t h1 = NXDROP_TU::mix32(key);
-    const std::uint32_t h2 = NXDROP_TU::mix32(key ^ 0x9E3779B9U);
-    const std::uint64_t b1 = static_cast<std::uint64_t>(h1) & bit_mask_;
-    const std::uint64_t b2 = static_cast<std::uint64_t>(h2) & bit_mask_;
+  for (const std::uint64_t key : keys) {
+    const std::uint64_t h1 = NXDROP_TU::mix64(key);
+    const std::uint64_t h2 = NXDROP_TU::mix64(key ^ 0x9E3779B97F4A7C15ULL);
+    const std::uint64_t b1 = h1 & bit_mask_;
+    const std::uint64_t b2 = h2 & bit_mask_;
     bloom_bits_[b1 >> 6U] |= (1ULL << (b1 & 63U));
     bloom_bits_[b2 >> 6U] |= (1ULL << (b2 & 63U));
   }
   mode_ = Mode::Bloom;
 }
 
-bool ShortcutPrefilter::bloom_might_contain(std::uint32_t key) const noexcept {
-  const std::uint32_t h1 = NXDROP_TU::mix32(key);
-  const std::uint32_t h2 = NXDROP_TU::mix32(key ^ 0x9E3779B9U);
-  const std::uint64_t b1 = static_cast<std::uint64_t>(h1) & bit_mask_;
-  const std::uint64_t b2 = static_cast<std::uint64_t>(h2) & bit_mask_;
+bool ShortcutPrefilter::bloom_might_contain(std::uint64_t key) const noexcept {
+  const std::uint64_t h1 = NXDROP_TU::mix64(key);
+  const std::uint64_t h2 = NXDROP_TU::mix64(key ^ 0x9E3779B97F4A7C15ULL);
+  const std::uint64_t b1 = h1 & bit_mask_;
+  const std::uint64_t b2 = h2 & bit_mask_;
   return ((bloom_bits_[b1 >> 6U] >> (b1 & 63U)) & 1ULL) != 0ULL &&
          ((bloom_bits_[b2 >> 6U] >> (b2 & 63U)) & 1ULL) != 0ULL;
 }
 
-bool ShortcutPrefilter::might_contain(std::uint32_t key) const noexcept {
+bool ShortcutPrefilter::might_contain(std::uint64_t key) const noexcept {
   if (mode_ == Mode::BinaryFuse) [[likely]] {
     return fuse_.contains(key);
   }
@@ -514,7 +516,7 @@ void ShortcutIndex::build(std::vector<PairInput> pairs) {
     return (a.key != b.key) ? (a.key < b.key) : (a.rule_idx < b.rule_idx);
   });
 
-  std::vector<std::uint32_t> unique_keys;
+  std::vector<std::uint64_t> unique_keys;
   for (std::size_t i = 0; i < pairs.size(); ++i) {
     if (i == 0 || pairs[i].key != pairs[i - 1].key) {
       unique_keys.push_back(pairs[i].key);
@@ -525,18 +527,18 @@ void ShortcutIndex::build(std::vector<PairInput> pairs) {
 
   const std::size_t cap = NXDROP_TU::next_pow2(unique_keys.size() * 2);
   buckets_.assign(cap, Bucket{});
-  mask_ = static_cast<std::uint32_t>(cap - 1);
+  mask_ = static_cast<std::uint64_t>(cap - 1);
 
   std::size_t i = 0;
   while (i < pairs.size()) {
-    const std::uint32_t key = pairs[i].key;
+    const std::uint64_t key = pairs[i].key;
     const std::size_t group_start = i;
     while (i < pairs.size() && pairs[i].key == key) {
       ++i;
     }
     const auto count = static_cast<std::uint32_t>(i - group_start);
 
-    auto slot = static_cast<std::size_t>(NXDROP_TU::mix32(key) & mask_);
+    auto slot = static_cast<std::size_t>(NXDROP_TU::mix64(key) & mask_);
     while (buckets_[slot].count != 0) {
       slot = (slot + 1) & static_cast<std::size_t>(mask_);
     }
@@ -563,8 +565,8 @@ void ShortcutIndex::build(std::vector<PairInput> pairs) {
   }
 }
 
-std::size_t ShortcutIndex::probe(std::uint32_t key) const noexcept {
-  auto slot = static_cast<std::size_t>(NXDROP_TU::mix32(key) & mask_);
+std::size_t ShortcutIndex::probe(std::uint64_t key) const noexcept {
+  auto slot = static_cast<std::size_t>(NXDROP_TU::mix64(key) & mask_);
   while (true) {
     const Bucket &b = buckets_[slot];
     if (b.count == 0) {
@@ -674,7 +676,7 @@ void match_tier2(const RuleSnapshot &snap, const MatchQuery &query, std::string_
   std::size_t seen_count = 0;
 
   for (std::size_t i = 0; i + kShortcutWidth <= norm_qname.size(); ++i) {
-    const std::uint32_t key = pack_shortcut4(norm_qname.data() + i);
+    const std::uint64_t key = pack_shortcut6(norm_qname.data() + i);
     snap.tier2_shortcuts.for_each_candidate(key, [&](std::uint32_t rule_idx) {
       if (best.priority == MatchPriority::ImportantAllow) {
         return;
@@ -811,7 +813,7 @@ std::shared_ptr<const RuleSnapshot> RuleCompiler::build(std::uint64_t generation
     }
 
     std::string regex_src;
-    std::optional<std::uint32_t> shortcut;
+    std::optional<std::uint64_t> shortcut;
     if (r.kind == RuleKind::Pattern) {
       regex_src = NXDROP_TU::pattern_to_regex(r.pattern);
       shortcut = NXDROP_TU::extract_pattern_shortcut(r.pattern);

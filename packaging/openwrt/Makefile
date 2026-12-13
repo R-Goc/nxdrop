@@ -36,9 +36,11 @@ define Package/nxdrop/conffiles
 /etc/nxdrop/config.toml
 endef
 
+# Set -DNXDROP_GLOBAL_ALLOCATOR=mimalloc to link mimalloc-static for non-sanitizer builds.
 CMAKE_OPTIONS += \
 	-DCMAKE_BUILD_TYPE=Release \
-	-DNXDROP_BUILD_TESTS=OFF
+	-DNXDROP_BUILD_TESTS=OFF \
+	-DNXDROP_GLOBAL_ALLOCATOR=system
 
 define Package/nxdrop/install
 	$(INSTALL_DIR) $(1)/usr/sbin

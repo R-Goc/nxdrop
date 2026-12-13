@@ -10,10 +10,16 @@ include(cmake/Ccache.cmake)
 
 option(NXDROP_ENABLE_SANITIZERS "Enable runtime sanitizers" OFF)
 option(NXDROP_BUILD_TESTS "Build unit tests" ON)
+set(NXDROP_GLOBAL_ALLOCATOR "system" CACHE STRING "Global allocator: system or mimalloc")
+set_property(CACHE NXDROP_GLOBAL_ALLOCATOR PROPERTY STRINGS system mimalloc)
 
 if(NXDROP_ENABLE_SANITIZERS)
     string(APPEND CMAKE_C_FLAGS " -fsanitize=address,undefined -fno-omit-frame-pointer")
     string(APPEND CMAKE_CXX_FLAGS " -fsanitize=address,undefined -fno-omit-frame-pointer")
+    if(NOT NXDROP_GLOBAL_ALLOCATOR STREQUAL "system")
+        message(STATUS "NXDROP_ENABLE_SANITIZERS=ON: forcing NXDROP_GLOBAL_ALLOCATOR=system")
+        set(NXDROP_GLOBAL_ALLOCATOR "system" CACHE STRING "Global allocator: system or mimalloc" FORCE)
+    endif()
 endif()
 
 if(UNIX AND NOT APPLE)
@@ -67,6 +73,23 @@ if(NOT httplib_FOUND)
         SYSTEM
     )
     FetchContent_MakeAvailable(httplib)
+endif()
+
+if(NXDROP_GLOBAL_ALLOCATOR STREQUAL "mimalloc" AND NOT NXDROP_ENABLE_SANITIZERS)
+    find_package(mimalloc QUIET)
+    if(NOT mimalloc_FOUND)
+        set(MI_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+        set(MI_BUILD_SHARED OFF CACHE BOOL "" FORCE)
+        set(MI_OVERRIDE ON CACHE BOOL "" FORCE)
+        FetchContent_Declare(
+            mimalloc
+            GIT_REPOSITORY https://github.com/microsoft/mimalloc.git
+            GIT_TAG v2.2.3
+            GIT_SHALLOW TRUE
+            SYSTEM
+        )
+        FetchContent_MakeAvailable(mimalloc)
+    endif()
 endif()
 
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)

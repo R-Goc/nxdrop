@@ -52,6 +52,14 @@ enum class BlockMode : std::uint8_t {
   Refused,
 };
 
+struct DnsRewriteSpec {
+  std::uint16_t rcode{kDnsRcodeNoError};
+  std::uint16_t rrtype{0};
+  std::string value;
+
+  bool operator==(const DnsRewriteSpec &) const = default;
+};
+
 struct DnsHeader {
   std::uint16_t id{0};
   std::uint16_t flags{0};
@@ -82,6 +90,9 @@ struct DnsQuestion {
 
 [[nodiscard]] Result<std::size_t> build_blocked_response(std::span<const std::byte> query_wire, const DnsQuestion &q,
                                                          BlockMode mode, std::span<std::byte> out) noexcept;
+
+[[nodiscard]] Result<std::size_t> build_rewrite_response(std::span<const std::byte> query_wire, const DnsQuestion &q,
+                                                         const DnsRewriteSpec &spec, std::span<std::byte> out) noexcept;
 
 [[nodiscard]] Result<std::uint32_t> extract_min_ttl(std::span<const std::byte> response_wire) noexcept;
 

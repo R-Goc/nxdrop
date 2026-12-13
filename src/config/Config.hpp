@@ -39,6 +39,7 @@ struct UpstreamsConfig {
 struct FilterListConfig {
   std::string name;
   std::string path;
+  std::string url;
 };
 
 struct RulesConfig {

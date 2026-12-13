@@ -14,6 +14,7 @@ add_library(nxdrop_core STATIC
     resolver/ForwardingResolver.cpp
     rules/BinaryFuseFilter.cpp
     rules/ClientMatcher.cpp
+    rules/ListFetcher.cpp
     rules/RuleAnnotator.cpp
     rules/RuleEngine.cpp
     rules/RuleParser.cpp
@@ -50,6 +51,9 @@ add_executable(nxdrop
     main.cpp
 )
 target_link_libraries(nxdrop PRIVATE nxdrop_core)
+if(NXDROP_GLOBAL_ALLOCATOR STREQUAL "mimalloc" AND NOT NXDROP_ENABLE_SANITIZERS)
+    target_link_libraries(nxdrop PRIVATE mimalloc-static)
+endif()
 target_precompile_headers(nxdrop REUSE_FROM nxdrop_core)
 
 set_target_properties(nxdrop_core PROPERTIES
