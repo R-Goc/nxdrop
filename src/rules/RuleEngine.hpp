@@ -3,7 +3,10 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <string>
+#include <string_view>
 #include <utility>
+#include <vector>
 
 namespace nxdrop {
 
@@ -26,6 +29,23 @@ struct RuleSnapshot {
   std::uint64_t generation{0};
   std::uint32_t rule_count{0};
   MatchResult default_result{};
+  std::vector<std::string> blocked_domains;
+
+  [[nodiscard]] MatchResult match(std::string_view qname) const noexcept {
+    if (default_result.action != MatchAction::Allow) {
+      return default_result;
+    }
+    for (const std::string &blocked : blocked_domains) {
+      if (qname == blocked) {
+        return MatchResult{.action = MatchAction::Block, .list_idx = 0, .file_offset = 0, .flags = 0};
+      }
+      if (qname.size() > blocked.size() && qname.ends_with(blocked) &&
+          qname[qname.size() - blocked.size() - 1] == '.') {
+        return MatchResult{.action = MatchAction::Block, .list_idx = 0, .file_offset = 0, .flags = 0};
+      }
+    }
+    return default_result;
+  }
 };
 
 class RuleStore {

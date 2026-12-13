@@ -1,4 +1,5 @@
 add_executable(nxdrop_tests
+    TestDns.cpp
     TestSkeleton.cpp
 )
 

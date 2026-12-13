@@ -1,8 +1,13 @@
 add_library(nxdrop_core STATIC
+    dns/DnsCache.cpp
+    dns/DnsMessage.cpp
+    dns/DnsServer.cpp
     io/BufferPool.cpp
     io/EpollBackend.cpp
     io/IoBackend.cpp
     io/IoUringBackend.cpp
+    io/SocketUtil.cpp
+    resolver/ForwardingResolver.cpp
 )
 
 target_include_directories(nxdrop_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})

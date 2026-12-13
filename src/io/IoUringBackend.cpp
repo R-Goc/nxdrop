@@ -4,7 +4,9 @@
 
 #include <cerrno>
 #include <cstdint>
+#include <deque>
 #include <liburing.h>
+#include <sys/socket.h>
 #include <unordered_map>
 #include <vector>
 
@@ -19,6 +21,15 @@ struct UringBufRing {
   std::uint16_t bgid{0};
 };
 
+struct UringPendingOp {
+  std::uint64_t user_data{0};
+  bool is_recvmsg{false};
+  iovec iov{};
+  msghdr msg{};
+  SocketAddr peer_copy{};
+  SocketAddr *peer_out{nullptr};
+};
+
 struct IoUringContext {
   io_uring ring{};
   bool ring_initialized{false};
@@ -26,7 +37,37 @@ struct IoUringContext {
   std::vector<std::uint32_t> free_file_slots;
   std::vector<iovec> registered_buffers;
   std::unordered_map<std::uint16_t, UringBufRing> buf_rings;
+  std::deque<UringPendingOp> op_slots;
+  std::vector<std::uint64_t> free_op_slots;
 };
+
+std::uint64_t uring_alloc_op_slot(IoUringContext *ctx, UringPendingOp op) {
+  if (!ctx->free_op_slots.empty()) {
+    const std::uint64_t idx = ctx->free_op_slots.back();
+    ctx->free_op_slots.pop_back();
+    ctx->op_slots[static_cast<std::size_t>(idx)] = op;
+    return idx;
+  }
+  const std::uint64_t idx = ctx->op_slots.size();
+  ctx->op_slots.push_back(op);
+  return idx;
+}
+
+Result<io_uring_sqe *> uring_acquire_sqe(IoUringContext *ctx) {
+  io_uring_sqe *sqe = io_uring_get_sqe(&ctx->ring);
+  if (sqe != nullptr) {
+    return sqe;
+  }
+  const int rc = io_uring_submit(&ctx->ring);
+  if (rc < 0) {
+    return std::unexpected(Error{.code = ErrorCode::IoError, .sys_errno = -rc, .message = "io_uring_submit failed"});
+  }
+  sqe = io_uring_get_sqe(&ctx->ring);
+  if (sqe == nullptr) {
+    return std::unexpected(Error{.code = ErrorCode::ResourceExhausted, .sys_errno = 0, .message = "io_uring SQ full"});
+  }
+  return sqe;
+}
 
 Result<FileHandle> uring_register_file(void *raw_ctx, int fd) {
   if (fd < 0) {
@@ -139,28 +180,126 @@ Status uring_submit_read_batch(void *raw_ctx, std::span<const FileReadReq> reqs)
           .code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "BufHandle range exceeds registered iovec"});
     }
 
-    io_uring_sqe *sqe = io_uring_get_sqe(&ctx->ring);
-    if (sqe == nullptr) {
-      const int rc = io_uring_submit(&ctx->ring);
-      if (rc < 0) {
-        return std::unexpected(
-            Error{.code = ErrorCode::IoError, .sys_errno = -rc, .message = "io_uring_submit failed"});
-      }
-      sqe = io_uring_get_sqe(&ctx->ring);
-      if (sqe == nullptr) {
-        return std::unexpected(
-            Error{.code = ErrorCode::ResourceExhausted, .sys_errno = 0, .message = "io_uring SQ full"});
-      }
+    const auto sqe_res = uring_acquire_sqe(ctx);
+    if (!sqe_res) {
+      return std::unexpected(sqe_res.error());
     }
+    io_uring_sqe *sqe = *sqe_res;
     auto *dst = static_cast<std::byte *>(iov.iov_base) + req.buf.offset;
+    const std::uint64_t slot_idx = uring_alloc_op_slot(ctx, UringPendingOp{.user_data = req.user_data});
     io_uring_prep_read_fixed(sqe, static_cast<int>(req.file.slot), dst, req.buf.len, req.offset,
                              static_cast<int>(req.buf.buf_index));
     io_uring_sqe_set_flags(sqe, IOSQE_FIXED_FILE | IOSQE_ASYNC);
-    io_uring_sqe_set_data64(sqe, req.user_data);
+    io_uring_sqe_set_data64(sqe, slot_idx);
   }
 
   const int rc = io_uring_submit(&ctx->ring);
   if (rc < 0) {
+    return std::unexpected(Error{.code = ErrorCode::IoError, .sys_errno = -rc, .message = "io_uring_submit failed"});
+  }
+  return {};
+}
+
+Status uring_submit_recvfrom(void *raw_ctx, FileHandle sock, BufHandle buf, SocketAddr *peer_out,
+                             std::uint64_t user_data) {
+  auto *ctx = static_cast<IoUringContext *>(raw_ctx);
+  if (!sock.valid() || sock.slot >= ctx->file_slots.size() || ctx->file_slots[sock.slot] < 0) {
+    return std::unexpected(
+        Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "FileHandle not registered"});
+  }
+  if (buf.buf_index >= ctx->registered_buffers.size()) {
+    return std::unexpected(
+        Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "BufHandle index out of range"});
+  }
+  const iovec &reg_iov = ctx->registered_buffers[buf.buf_index];
+  if (buf.offset > reg_iov.iov_len || buf.len > reg_iov.iov_len - buf.offset) {
+    return std::unexpected(
+        Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "BufHandle range exceeds iovec"});
+  }
+
+  const auto sqe_res = uring_acquire_sqe(ctx);
+  if (!sqe_res) {
+    return std::unexpected(sqe_res.error());
+  }
+
+  const std::uint64_t slot_idx = uring_alloc_op_slot(
+      ctx, UringPendingOp{
+               .user_data = user_data,
+               .is_recvmsg = true,
+               .iov = {.iov_base = static_cast<std::byte *>(reg_iov.iov_base) + buf.offset, .iov_len = buf.len},
+               .peer_out = peer_out,
+           });
+  UringPendingOp &op = ctx->op_slots[static_cast<std::size_t>(slot_idx)];
+  op.msg = msghdr{};
+  op.msg.msg_iov = &op.iov;
+  op.msg.msg_iovlen = 1;
+  if (peer_out != nullptr) {
+    peer_out->len = sizeof(peer_out->storage);
+    op.msg.msg_name = peer_out->raw();
+    op.msg.msg_namelen = sizeof(peer_out->storage);
+  }
+
+  io_uring_sqe *sqe = *sqe_res;
+  io_uring_prep_recvmsg(sqe, static_cast<int>(sock.slot), &op.msg, 0);
+  io_uring_sqe_set_flags(sqe, IOSQE_FIXED_FILE);
+  io_uring_sqe_set_data64(sqe, slot_idx);
+
+  const int rc = io_uring_submit(&ctx->ring);
+  if (rc < 0) {
+    ctx->free_op_slots.push_back(slot_idx);
+    return std::unexpected(Error{.code = ErrorCode::IoError, .sys_errno = -rc, .message = "io_uring_submit failed"});
+  }
+  return {};
+}
+
+Status uring_submit_sendto(void *raw_ctx, FileHandle sock, BufHandle buf, const SocketAddr &peer,
+                           std::uint64_t user_data) {
+  if (!peer.valid()) {
+    return std::unexpected(
+        Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "invalid peer SocketAddr"});
+  }
+  auto *ctx = static_cast<IoUringContext *>(raw_ctx);
+  if (!sock.valid() || sock.slot >= ctx->file_slots.size() || ctx->file_slots[sock.slot] < 0) {
+    return std::unexpected(
+        Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "FileHandle not registered"});
+  }
+  if (buf.buf_index >= ctx->registered_buffers.size()) {
+    return std::unexpected(
+        Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "BufHandle index out of range"});
+  }
+  const iovec &reg_iov = ctx->registered_buffers[buf.buf_index];
+  if (buf.offset > reg_iov.iov_len || buf.len > reg_iov.iov_len - buf.offset) {
+    return std::unexpected(
+        Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "BufHandle range exceeds iovec"});
+  }
+
+  const auto sqe_res = uring_acquire_sqe(ctx);
+  if (!sqe_res) {
+    return std::unexpected(sqe_res.error());
+  }
+
+  const std::uint64_t slot_idx = uring_alloc_op_slot(
+      ctx, UringPendingOp{
+               .user_data = user_data,
+               .is_recvmsg = false,
+               .iov = {.iov_base = static_cast<std::byte *>(reg_iov.iov_base) + buf.offset, .iov_len = buf.len},
+               .peer_copy = peer,
+           });
+  UringPendingOp &op = ctx->op_slots[static_cast<std::size_t>(slot_idx)];
+  op.msg = msghdr{};
+  op.msg.msg_iov = &op.iov;
+  op.msg.msg_iovlen = 1;
+  op.msg.msg_name = op.peer_copy.raw();
+  op.msg.msg_namelen = op.peer_copy.len;
+
+  io_uring_sqe *sqe = *sqe_res;
+  io_uring_prep_sendmsg(sqe, static_cast<int>(sock.slot), &op.msg, 0);
+  io_uring_sqe_set_flags(sqe, IOSQE_FIXED_FILE);
+  io_uring_sqe_set_data64(sqe, slot_idx);
+
+  const int rc = io_uring_submit(&ctx->ring);
+  if (rc < 0) {
+    ctx->free_op_slots.push_back(slot_idx);
     return std::unexpected(Error{.code = ErrorCode::IoError, .sys_errno = -rc, .message = "io_uring_submit failed"});
   }
   return {};
@@ -198,10 +337,20 @@ Result<std::size_t> uring_poll_completions(void *raw_ctx, std::span<Completion> 
     if (count >= out.size()) {
       break;
     }
+    const std::uint64_t slot_idx = io_uring_cqe_get_data64(cqe);
+    std::uint64_t user_data = slot_idx;
+    if (slot_idx < ctx->op_slots.size()) {
+      UringPendingOp &op = ctx->op_slots[static_cast<std::size_t>(slot_idx)];
+      user_data = op.user_data;
+      if (op.is_recvmsg && op.peer_out != nullptr) {
+        op.peer_out->len = op.msg.msg_namelen;
+      }
+      ctx->free_op_slots.push_back(slot_idx);
+    }
     const std::uint16_t buf_id =
         (cqe->flags & IORING_CQE_F_BUFFER) ? static_cast<std::uint16_t>(cqe->flags >> IORING_CQE_BUFFER_SHIFT) : 0;
     out[count++] = Completion{
-        .user_data = io_uring_cqe_get_data64(cqe),
+        .user_data = user_data,
         .res = cqe->res,
         .flags = cqe->flags,
         .buf_id = buf_id,
@@ -263,6 +412,8 @@ Result<IoBackend> try_create_io_uring_backend(const IoBackendConfig &config) {
       .register_buf_ring = &uring_register_buf_ring,
       .return_buf = &uring_return_buf,
       .submit_read_batch = &uring_submit_read_batch,
+      .submit_recvfrom = &uring_submit_recvfrom,
+      .submit_sendto = &uring_submit_sendto,
       .poll_completions = &uring_poll_completions,
       .destroy = &uring_destroy,
       .ctx = ctx,

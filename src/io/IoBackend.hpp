@@ -4,6 +4,7 @@
 #include <compare>
 #include <cstddef>
 #include <cstdint>
+#include <io/SocketUtil.hpp>
 #include <limits>
 #include <span>
 #include <sys/uio.h>
@@ -58,6 +59,10 @@ struct IoBackend {
                               std::uint32_t count) = nullptr;
   Status (*return_buf)(void *ctx, std::uint16_t bgid, std::uint16_t buf_id) = nullptr;
   Status (*submit_read_batch)(void *ctx, std::span<const FileReadReq> reqs) = nullptr;
+  Status (*submit_recvfrom)(void *ctx, FileHandle sock, BufHandle buf, SocketAddr *peer_out,
+                            std::uint64_t user_data) = nullptr;
+  Status (*submit_sendto)(void *ctx, FileHandle sock, BufHandle buf, const SocketAddr &peer,
+                          std::uint64_t user_data) = nullptr;
   Result<std::size_t> (*poll_completions)(void *ctx, std::span<Completion> out, int timeout_ms) = nullptr;
   void (*destroy)(void *ctx) = nullptr;
   void *ctx = nullptr;

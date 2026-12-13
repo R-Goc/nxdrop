@@ -245,6 +245,7 @@ TEST_CASE("RuleStore publishes and loads immutable snapshots atomically", "[rule
       .generation = 1,
       .rule_count = 42000,
       .default_result = MatchResult{.action = MatchAction::Block, .list_idx = 3, .file_offset = 8192, .flags = 1},
+      .blocked_domains = {},
   });
   store.publish(next);
 

@@ -1,0 +1,94 @@
+#pragma once
+
+#include <array>
+#include <common/Result.hpp>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace nxdrop {
+
+inline constexpr std::size_t kDnsHeaderSize = 12;
+inline constexpr std::size_t kMaxDnsNameLen = 255;
+
+inline constexpr std::uint16_t kDnsTypeA = 1;
+inline constexpr std::uint16_t kDnsTypeNs = 2;
+inline constexpr std::uint16_t kDnsTypeCname = 5;
+inline constexpr std::uint16_t kDnsTypeSoa = 6;
+inline constexpr std::uint16_t kDnsTypePtr = 12;
+inline constexpr std::uint16_t kDnsTypeTxt = 16;
+inline constexpr std::uint16_t kDnsTypeAaaa = 28;
+inline constexpr std::uint16_t kDnsTypeOpt = 41;
+
+inline constexpr std::uint16_t kDnsClassIn = 1;
+
+inline constexpr std::uint16_t kDnsFlagQr = 0x8000U;
+inline constexpr std::uint16_t kDnsFlagOpcodeMask = 0x7800U;
+inline constexpr std::uint16_t kDnsFlagAa = 0x0400U;
+inline constexpr std::uint16_t kDnsFlagTc = 0x0200U;
+inline constexpr std::uint16_t kDnsFlagRd = 0x0100U;
+inline constexpr std::uint16_t kDnsFlagRa = 0x0080U;
+inline constexpr std::uint16_t kDnsFlagAd = 0x0020U;
+inline constexpr std::uint16_t kDnsFlagCd = 0x0010U;
+inline constexpr std::uint16_t kDnsRcodeMask = 0x000FU;
+
+inline constexpr std::uint16_t kDnsRcodeNoError = 0;
+inline constexpr std::uint16_t kDnsRcodeFormErr = 1;
+inline constexpr std::uint16_t kDnsRcodeServFail = 2;
+inline constexpr std::uint16_t kDnsRcodeNxDomain = 3;
+inline constexpr std::uint16_t kDnsRcodeNotImp = 4;
+inline constexpr std::uint16_t kDnsRcodeRefused = 5;
+
+inline constexpr std::uint32_t kEdnsDoBit = 0x00008000U;
+inline constexpr std::uint32_t kDefaultBlockedTtl = 60;
+
+enum class BlockMode : std::uint8_t {
+  NullIp = 0,
+  NxDomain,
+  Refused,
+};
+
+struct DnsHeader {
+  std::uint16_t id{0};
+  std::uint16_t flags{0};
+  std::uint16_t qdcount{0};
+  std::uint16_t ancount{0};
+  std::uint16_t nscount{0};
+  std::uint16_t arcount{0};
+};
+
+struct DnsQuestion {
+  std::array<char, kMaxDnsNameLen + 1> qname_buf{};
+  std::uint16_t qname_len{0};
+  std::uint16_t qtype{0};
+  std::uint16_t qclass{0};
+  std::uint16_t id{0};
+  std::uint16_t flags{0};
+  std::uint16_t question_end_offset{0};
+  std::uint16_t edns_udp_size{512};
+  bool has_edns{false};
+  bool dnssec_ok{false};
+
+  [[nodiscard]] std::string_view qname() const noexcept { return {qname_buf.data(), qname_len}; }
+};
+
+[[nodiscard]] Status parse_dns_header(std::span<const std::byte> wire, DnsHeader &out) noexcept;
+
+[[nodiscard]] Status parse_dns_query(std::span<const std::byte> wire, DnsQuestion &out) noexcept;
+
+[[nodiscard]] Result<std::size_t> build_blocked_response(std::span<const std::byte> query_wire, const DnsQuestion &q,
+                                                         BlockMode mode, std::span<std::byte> out) noexcept;
+
+[[nodiscard]] Result<std::uint32_t> extract_min_ttl(std::span<const std::byte> response_wire) noexcept;
+
+[[nodiscard]] Status rewrite_response_id_and_ttl(std::span<std::byte> wire, std::uint16_t new_id,
+                                                 std::uint32_t elapsed_secs,
+                                                 std::optional<std::uint32_t> override_ttl = std::nullopt) noexcept;
+
+[[nodiscard]] Status extract_cname_targets(std::span<const std::byte> response_wire, std::vector<std::string> &out);
+
+} // namespace nxdrop
