@@ -1,6 +1,7 @@
 #include <dns/DnsServer.hpp>
 
 #include <array>
+#include <chrono>
 #include <cstring>
 #include <string>
 #include <thread>
@@ -8,6 +9,69 @@
 #include <vector>
 
 namespace nxdrop {
+namespace {
+namespace NXDROP_TU {
+
+struct QueryObsRecord {
+  MatchAction action{MatchAction::Allow};
+  CacheLookupStatus cache_status{CacheLookupStatus::Miss};
+  bool upstream_error{false};
+  bool has_rule_loc{false};
+  std::uint16_t list_idx{0};
+  std::uint64_t file_offset{0};
+};
+
+void record_query_obs(const DnsServerConfig &cfg, std::chrono::steady_clock::time_point started_at,
+                      const DnsQuestion &question, const ClientContext &client_ctx, const QueryObsRecord &rec) {
+  const auto elapsed_us = static_cast<std::uint64_t>(
+      std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - started_at).count());
+  if (cfg.metrics != nullptr) {
+    cfg.metrics->inc_queries(cfg.worker_id);
+    cfg.metrics->add_latency_us(cfg.worker_id, elapsed_us);
+    if (rec.action == MatchAction::Block) {
+      cfg.metrics->inc_blocked(cfg.worker_id);
+    } else if (rec.action == MatchAction::Rewrite) {
+      cfg.metrics->inc_rewritten(cfg.worker_id);
+    }
+    if (rec.cache_status == CacheLookupStatus::Hit) {
+      cfg.metrics->inc_cache_hits(cfg.worker_id);
+    } else if (rec.cache_status == CacheLookupStatus::StaleHit) {
+      cfg.metrics->inc_cache_hits(cfg.worker_id);
+      cfg.metrics->inc_stale_hits(cfg.worker_id);
+    }
+    if (rec.upstream_error) {
+      cfg.metrics->inc_upstream_errors(cfg.worker_id);
+    }
+  }
+  if (cfg.query_log != nullptr) {
+    const auto now_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch())
+            .count();
+    cfg.query_log->record(QueryLogEntry{
+        .timestamp_ms = now_ms,
+        .client_ip = client_ctx.ip.valid() ? client_ctx.ip.to_string() : std::string{},
+        .qname = std::string(question.qname()),
+        .qtype = question.qtype,
+        .action = rec.action,
+        .cache_status = rec.cache_status,
+        .latency_us = elapsed_us,
+        .list_idx = rec.list_idx,
+        .file_offset = rec.file_offset,
+        .rule_text = {},
+        .has_rule_loc = rec.has_rule_loc,
+    });
+  }
+}
+
+[[nodiscard]] CacheLookupStatus classify_cache_status(const DnsResponse &resp) noexcept {
+  if (!resp.from_cache) {
+    return CacheLookupStatus::Miss;
+  }
+  return resp.stale_hit ? CacheLookupStatus::StaleHit : CacheLookupStatus::Hit;
+}
+
+} // namespace NXDROP_TU
+} // namespace
 
 Result<std::unique_ptr<DnsServer>> DnsServer::create(const DnsServerConfig &config, ResolverBackend resolver,
                                                      const RuleStore *rule_store,
@@ -155,6 +219,8 @@ void DnsServer::send_reply(std::span<const std::byte> reply_wire, const SocketAd
 
 Result<std::size_t> DnsServer::process_query(std::span<const std::byte> query_wire, const SocketAddr &peer,
                                              std::span<std::byte> response_buf, bool is_tcp) {
+  const auto started_at = std::chrono::steady_clock::now();
+
   DnsQuestion question{};
   if (const auto st = parse_dns_query(query_wire, question); !st) {
     return std::unexpected(st.error());
@@ -169,10 +235,24 @@ Result<std::size_t> DnsServer::process_query(std::span<const std::byte> query_wi
                                        ? client_registry_->resolve(peer)
                                        : ClientContext{.ip = IpAddr::from_socket_addr(peer), .name = {}, .tags = {}};
 
+  const auto record_obs = [&](MatchAction action, CacheLookupStatus cache_status, bool upstream_error,
+                              bool has_rule_loc, std::uint16_t list_idx, std::uint64_t file_offset) {
+    NXDROP_TU::record_query_obs(config_, started_at, question, client_ctx,
+                                NXDROP_TU::QueryObsRecord{
+                                    .action = action,
+                                    .cache_status = cache_status,
+                                    .upstream_error = upstream_error,
+                                    .has_rule_loc = has_rule_loc,
+                                    .list_idx = list_idx,
+                                    .file_offset = file_offset,
+                                });
+  };
+
   if (snapshot != nullptr) {
     const MatchQuery mq{.qname = question.qname(), .qtype = question.qtype, .client = &client_ctx};
     const MatchResult match = snapshot->match(mq);
     if (match.action == MatchAction::Block) {
+      record_obs(MatchAction::Block, CacheLookupStatus::Miss, false, true, match.list_idx, match.file_offset);
       return build_blocked_response(query_wire, question, config_.block_mode, response_buf);
     }
     if (match.action == MatchAction::Rewrite && match.rewrite.has_value() && match.rewrite->rrtype == 0) {
@@ -182,6 +262,7 @@ Result<std::size_t> DnsServer::process_query(std::span<const std::byte> query_wi
       } else if (match.rewrite->rcode == kDnsRcodeRefused) {
         mode = BlockMode::Refused;
       }
+      record_obs(MatchAction::Rewrite, CacheLookupStatus::Miss, false, true, match.list_idx, match.file_offset);
       return build_blocked_response(query_wire, question, mode, response_buf);
     }
   }
@@ -190,15 +271,20 @@ Result<std::size_t> DnsServer::process_query(std::span<const std::byte> query_wi
       resolver_.resolve(resolver_.ctx, DnsQueryView{.wire = query_wire, .client_port = peer.port(), .is_tcp = is_tcp})
           .sync_wait();
   if (!resp_res) {
+    record_obs(MatchAction::Allow, CacheLookupStatus::Miss, true, false, 0, 0);
     return std::unexpected(resp_res.error());
   }
+
+  const CacheLookupStatus cache_status = NXDROP_TU::classify_cache_status(*resp_res);
 
   if (snapshot != nullptr) {
     std::vector<std::string> cnames;
     if (extract_cname_targets(resp_res->wire, cnames)) {
       for (const std::string &cname : cnames) {
         const MatchQuery cname_q{.qname = cname, .qtype = question.qtype, .client = &client_ctx};
-        if (snapshot->match(cname_q).action == MatchAction::Block) {
+        const MatchResult cname_match = snapshot->match(cname_q);
+        if (cname_match.action == MatchAction::Block) {
+          record_obs(MatchAction::Block, cache_status, false, true, cname_match.list_idx, cname_match.file_offset);
           return build_blocked_response(query_wire, question, config_.block_mode, response_buf);
         }
       }
@@ -206,10 +292,12 @@ Result<std::size_t> DnsServer::process_query(std::span<const std::byte> query_wi
   }
 
   if (resp_res->wire.size() > response_buf.size()) {
+    record_obs(MatchAction::Allow, cache_status, true, false, 0, 0);
     return std::unexpected(
         Error{.code = ErrorCode::ResourceExhausted, .sys_errno = 0, .message = "response exceeds buffer size"});
   }
   std::memcpy(response_buf.data(), resp_res->wire.data(), resp_res->wire.size());
+  record_obs(MatchAction::Allow, cache_status, false, false, 0, 0);
   return resp_res->wire.size();
 }
 

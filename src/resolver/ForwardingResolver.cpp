@@ -316,6 +316,7 @@ Task<Result<DnsResponse>> ForwardingResolver::resolve(DnsQueryView query) {
         .wire = std::move(wire),
         .ttl = lookup_res->remaining_ttl,
         .from_cache = true,
+        .stale_hit = (lookup_res->status == CacheLookupStatus::StaleHit),
     };
   }
 

@@ -8,6 +8,8 @@
 #include <io/IoBackend.hpp>
 #include <io/SocketUtil.hpp>
 #include <memory>
+#include <obs/Metrics.hpp>
+#include <obs/QueryLog.hpp>
 #include <resolver/ResolverBackend.hpp>
 #include <rules/RuleEngine.hpp>
 #include <span>
@@ -25,6 +27,9 @@ struct DnsServerConfig {
   std::uint32_t buffer_count{64};
   std::uint32_t buffer_size{4096};
   std::vector<EncryptedListenerConfig> encrypted_listeners{}; // NOLINT(readability-redundant-member-init)
+  Metrics *metrics{nullptr};
+  QueryLog *query_log{nullptr};
+  std::size_t worker_id{0};
 };
 
 class DnsServer {

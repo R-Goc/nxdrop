@@ -1,4 +1,6 @@
 add_library(nxdrop_core STATIC
+    admin/AdminServer.cpp
+    config/Config.cpp
     dns/DnsCache.cpp
     dns/DnsMessage.cpp
     dns/DnsServer.cpp
@@ -7,8 +9,11 @@ add_library(nxdrop_core STATIC
     io/IoBackend.cpp
     io/IoUringBackend.cpp
     io/SocketUtil.cpp
+    obs/Metrics.cpp
+    obs/QueryLog.cpp
     resolver/ForwardingResolver.cpp
     rules/ClientMatcher.cpp
+    rules/RuleAnnotator.cpp
     rules/RuleEngine.cpp
     rules/RuleParser.cpp
     transport/DnsTransport.cpp
@@ -28,6 +33,8 @@ target_link_libraries(nxdrop_core PUBLIC
     Nghttp3::Nghttp3
     Ngtcp2::Ngtcp2
     Ngtcp2::CryptoOssl
+    tomlplusplus::tomlplusplus
+    httplib::httplib
 )
 target_compile_definitions(nxdrop_core PRIVATE PCRE2_CODE_UNIT_WIDTH=8)
 target_compile_definitions(nxdrop_core PUBLIC $<$<NOT:$<CONFIG:Release>>:NXDROP_ENABLE_SLAB_STATS=1>)

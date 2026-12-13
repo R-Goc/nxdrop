@@ -1,0 +1,94 @@
+#pragma once
+
+#include <common/Result.hpp>
+#include <cstdint>
+#include <dns/DnsCache.hpp>
+#include <dns/DnsMessage.hpp>
+#include <io/SocketUtil.hpp>
+#include <optional>
+#include <resolver/ForwardingResolver.hpp>
+#include <string>
+#include <string_view>
+#include <transport/UpstreamEndpoint.hpp>
+#include <utility>
+#include <vector>
+
+namespace nxdrop {
+
+struct ServerConfig {
+  std::string listen_udp{"0.0.0.0:53"};
+  std::uint32_t workers{0};
+  bool reuse_port{true};
+  BlockMode block_mode{BlockMode::NullIp};
+  std::string tls_cert;
+  std::string tls_key;
+  std::string listen_tcp;
+  std::string listen_dot;
+  std::string listen_doh;
+  std::string listen_doq;
+  std::string listen_doh3;
+};
+
+struct UpstreamsConfig {
+  UpstreamPolicy policy{UpstreamPolicy::Fastest};
+  int timeout_ms{2000};
+  std::vector<UpstreamEndpoint> servers;
+  std::vector<ConditionalRule> conditional;
+};
+
+struct FilterListConfig {
+  std::string name;
+  std::string path;
+};
+
+struct RulesConfig {
+  std::vector<FilterListConfig> lists;
+  std::vector<std::string> custom_rules;
+  std::string dhcp_leases_path;
+};
+
+struct StaticClientConfig {
+  std::string name;
+  std::vector<std::string> ips;
+  std::vector<std::string> cidrs;
+  std::vector<std::string> tags;
+};
+
+struct AdminConfig {
+  bool enabled{true};
+  std::string listen{"127.0.0.1:8080"};
+  std::string auth_token;
+};
+
+struct NxdropConfig {
+  ServerConfig server{};
+  UpstreamsConfig upstreams{};
+  DnsCacheConfig cache{};
+  RulesConfig rules{};
+  std::vector<StaticClientConfig> clients;
+  AdminConfig admin{};
+};
+
+[[nodiscard]] std::optional<UpstreamPolicy> parse_upstream_policy(std::string_view text) noexcept;
+[[nodiscard]] constexpr std::string_view upstream_policy_name(UpstreamPolicy policy) noexcept {
+  switch (policy) {
+  case UpstreamPolicy::Fastest:
+    return "fastest";
+  case UpstreamPolicy::Parallel:
+    return "parallel";
+  case UpstreamPolicy::RoundRobin:
+    return "round_robin";
+  }
+  return "fastest";
+}
+
+[[nodiscard]] std::optional<BlockMode> parse_block_mode(std::string_view text) noexcept;
+
+[[nodiscard]] Result<std::pair<std::string, std::uint16_t>> split_host_port(std::string_view spec,
+                                                                            std::uint16_t default_port = 0);
+[[nodiscard]] Result<SocketAddr> parse_host_port(std::string_view spec, std::uint16_t default_port = 0);
+
+[[nodiscard]] Result<NxdropConfig> load_config_from_string(std::string_view toml_text);
+[[nodiscard]] Result<NxdropConfig> load_config_from_file(const std::string &path);
+
+} // namespace nxdrop

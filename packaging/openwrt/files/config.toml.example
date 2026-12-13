@@ -1,0 +1,71 @@
+# nxdrop router configuration (/etc/nxdrop/config.toml)
+#
+# Optional nftables conntrack bypass for direct DNS traffic to this router:
+# Avoids conntrack table exhaustion under high QPS. Keep conntrack enabled on
+# any DNAT / transparent DNS-hijack rules.
+#
+#   table inet nxdrop_notrack {
+#       chain prerouting {
+#           type filter hook prerouting priority raw; policy accept;
+#           fib daddr type local udp dport 53 notrack
+#       }
+#       chain output {
+#           type filter hook output priority raw; policy accept;
+#           udp sport 53 notrack
+#       }
+#   }
+
+[server]
+listen_udp = "0.0.0.0:53"
+listen_tcp = "0.0.0.0:53"
+workers = 0                # 0 = auto-detect CPU cores
+reuse_port = true
+block_mode = "null_ip"     # null_ip | nxdomain | refused
+# tls_cert = "/etc/nxdrop/cert.pem"
+# tls_key = "/etc/nxdrop/key.pem"
+# listen_dot = "0.0.0.0:853"
+# listen_doh = "0.0.0.0:443"
+# listen_doq = "0.0.0.0:853"
+# listen_doh3 = "0.0.0.0:443"
+
+[upstreams]
+policy = "fastest"         # fastest | parallel | round_robin
+timeout_ms = 2000
+servers = [
+    "tls://1.1.1.1:853",
+    "https://dns.quad9.net/dns-query",
+    "quic://dns.adguard-dns.com:853",
+]
+
+[[upstreams.conditional]]
+domain = "lan"
+servers = ["udp://127.0.0.1:5353"]
+
+[cache]
+shard_count = 16
+max_entries_per_shard = 1024
+stale_grace_secs = 30
+stale_reply_ttl_secs = 5
+max_ttl_secs = 86400
+
+[rules]
+dhcp_leases_path = "/tmp/dhcp.leases"
+custom_rules = [
+    "||ads.example.com^",
+    "@@||safe.example.com^",
+]
+
+[[rules.lists]]
+name = "hagezi-pro"
+path = "/etc/nxdrop/lists/hagezi-pro.txt"
+
+[[clients]]
+name = "kids-tablet"
+ips = ["192.168.1.50"]
+cidrs = ["192.168.10.0/24"]
+tags = ["kids", "safe"]
+
+[admin]
+enabled = true
+listen = "127.0.0.1:8080"
+auth_token = ""

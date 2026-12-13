@@ -1,0 +1,462 @@
+#include <admin/AdminServer.hpp>
+#include <array>
+#include <catch2/catch_test_macros.hpp>
+#include <config/Config.hpp>
+#include <cstddef>
+#include <cstdint>
+#include <dns/DnsMessage.hpp>
+#include <dns/DnsServer.hpp>
+#include <filesystem>
+#include <fstream>
+#include <httplib.h>
+#include <obs/Metrics.hpp>
+#include <obs/QueryLog.hpp>
+#include <resolver/ForwardingResolver.hpp>
+#include <rules/RuleAnnotator.hpp>
+#include <rules/RuleEngine.hpp>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <unistd.h>
+#include <vector>
+
+namespace {
+namespace NXDROP_TU {
+
+struct TempFileGuard {
+  std::filesystem::path path;
+
+  explicit TempFileGuard(std::string_view suffix) {
+    const auto dir = std::filesystem::temp_directory_path();
+    path = dir / ("nxdrop_test_" + std::to_string(::getpid()) + "_" + std::string(suffix));
+  }
+
+  ~TempFileGuard() {
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+  }
+
+  TempFileGuard(const TempFileGuard &) = delete;
+  TempFileGuard &operator=(const TempFileGuard &) = delete;
+  TempFileGuard(TempFileGuard &&) = delete;
+  TempFileGuard &operator=(TempFileGuard &&) = delete;
+};
+
+void write_file_contents(const std::filesystem::path &path, std::string_view data) {
+  std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+  REQUIRE(ofs.is_open());
+  ofs.write(data.data(), static_cast<std::streamsize>(data.size()));
+  REQUIRE(ofs.good());
+}
+
+[[nodiscard]] std::string read_file_contents(const std::filesystem::path &path) {
+  std::ifstream ifs(path, std::ios::binary);
+  REQUIRE(ifs.is_open());
+  std::ostringstream ss;
+  ss << ifs.rdbuf();
+  return ss.str();
+}
+
+[[nodiscard]] std::vector<std::byte> build_dns_query(std::uint16_t id, std::string_view qname, std::uint16_t qtype) {
+  std::vector<std::byte> wire;
+  wire.reserve(64);
+  const auto push16 = [&](std::uint16_t v) {
+    wire.push_back(static_cast<std::byte>((static_cast<std::uint32_t>(v) >> 8U) & 0xFFU));
+    wire.push_back(static_cast<std::byte>(static_cast<std::uint32_t>(v) & 0xFFU));
+  };
+  push16(id);
+  push16(nxdrop::kDnsFlagRd);
+  push16(1);
+  push16(0);
+  push16(0);
+  push16(0);
+
+  std::size_t pos = 0;
+  while (pos < qname.size()) {
+    const std::size_t dot = qname.find('.', pos);
+    const std::size_t end = (dot == std::string_view::npos) ? qname.size() : dot;
+    const std::size_t len = end - pos;
+    wire.push_back(static_cast<std::byte>(len));
+    for (std::size_t i = pos; i < end; ++i) {
+      wire.push_back(static_cast<std::byte>(qname[i]));
+    }
+    pos = (dot == std::string_view::npos) ? qname.size() : dot + 1;
+  }
+  wire.push_back(std::byte{0});
+  push16(qtype);
+  push16(nxdrop::kDnsClassIn);
+  return wire;
+}
+
+} // namespace NXDROP_TU
+} // namespace
+
+TEST_CASE("Metrics sharded counters merge and format Prometheus and JSON", "[obs][metrics]") {
+  nxdrop::Metrics metrics(4);
+  REQUIRE(metrics.shard_count() == 4);
+
+  metrics.inc_queries(0, 10);
+  metrics.inc_queries(1, 5);
+  metrics.inc_blocked(1, 3);
+  metrics.inc_rewritten(2, 1);
+  metrics.inc_cache_hits(3, 7);
+  metrics.inc_stale_hits(3, 2);
+  metrics.inc_upstream_errors(0, 1);
+  metrics.add_latency_us(0, 120);
+  metrics.add_latency_us(2, 380);
+
+  const nxdrop::MetricsSnapshot snap = metrics.snapshot();
+  CHECK(snap.queries_total == 15);
+  CHECK(snap.blocked_total == 3);
+  CHECK(snap.rewritten_total == 1);
+  CHECK(snap.cache_hits_total == 7);
+  CHECK(snap.stale_hits_total == 2);
+  CHECK(snap.upstream_errors_total == 1);
+  CHECK(snap.latency_us_sum == 500);
+
+  const std::string prom = metrics.format_prometheus();
+  CHECK(prom.contains("nxdrop_queries_total 15\n"));
+  CHECK(prom.contains("nxdrop_blocked_total 3\n"));
+  CHECK(prom.contains("nxdrop_rewritten_total 1\n"));
+  CHECK(prom.contains("nxdrop_cache_hits_total 7\n"));
+  CHECK(prom.contains("nxdrop_stale_hits_total 2\n"));
+  CHECK(prom.contains("nxdrop_upstream_errors_total 1\n"));
+  CHECK(prom.contains("nxdrop_latency_us_sum 500\n"));
+
+  const std::string json = metrics.format_json();
+  CHECK(json.contains("\"queries_total\":15"));
+  CHECK(json.contains("\"blocked_total\":3"));
+  CHECK(json.contains("\"latency_us_sum\":500"));
+}
+
+TEST_CASE("QueryLog ring buffer wraps around, orders newest-first, and flushes to file", "[obs][querylog]") {
+  nxdrop::QueryLog log(3);
+  REQUIRE(log.capacity() == 3);
+  REQUIRE(log.size() == 0);
+
+  for (int i = 1; i <= 5; ++i) {
+    log.record(nxdrop::QueryLogEntry{
+        .timestamp_ms = 1000 + i,
+        .client_ip = "192.168.1.10",
+        .qname = "q" + std::to_string(i) + ".example.com",
+        .qtype = nxdrop::kDnsTypeA,
+        .action = (i % 2 == 0) ? nxdrop::MatchAction::Block : nxdrop::MatchAction::Allow,
+        .cache_status = nxdrop::CacheLookupStatus::Miss,
+        .latency_us = static_cast<std::uint64_t>(i * 10),
+        .list_idx = 0,
+        .file_offset = 0,
+        .rule_text = (i % 2 == 0) ? "||example.com^" : "",
+        .has_rule_loc = (i % 2 == 0),
+    });
+  }
+
+  REQUIRE(log.size() == 3);
+  const auto recent = log.recent(10);
+  REQUIRE(recent.size() == 3);
+  CHECK(recent[0].qname == "q5.example.com");
+  CHECK(recent[1].qname == "q4.example.com");
+  CHECK(recent[2].qname == "q3.example.com");
+
+  const auto top2 = log.recent(2);
+  REQUIRE(top2.size() == 2);
+  CHECK(top2[0].qname == "q5.example.com");
+  CHECK(top2[1].qname == "q4.example.com");
+
+  const NXDROP_TU::TempFileGuard tmp("querylog.jsonl");
+  const auto st = log.flush_to_file(tmp.path.string());
+  REQUIRE(st.has_value());
+
+  const std::string written = NXDROP_TU::read_file_contents(tmp.path);
+  CHECK(written.contains("\"qname\":\"q3.example.com\""));
+  CHECK(written.contains("\"qname\":\"q4.example.com\""));
+  CHECK(written.contains("\"qname\":\"q5.example.com\""));
+  CHECK_FALSE(written.contains("\"qname\":\"q1.example.com\""));
+}
+
+TEST_CASE("RuleAnnotator resolves rule lines via IoBackend batch pread with 8-way CLOCK cache", "[rules][annotator]") {
+  const NXDROP_TU::TempFileGuard f0("list0.txt");
+  const NXDROP_TU::TempFileGuard f1("list1.txt");
+
+  const std::string list0 = "! comment\n||ads.example.com^\r\n||tracker.test^\n";
+  const std::string list1 = "0.0.0.0 malware.invalid\n||telemetry.corp^\n";
+  NXDROP_TU::write_file_contents(f0.path, list0);
+  NXDROP_TU::write_file_contents(f1.path, list1);
+
+  const std::uint64_t off_ads = list0.find("||ads.example.com^");
+  const std::uint64_t off_tracker = list0.find("||tracker.test^");
+  const std::uint64_t off_malware = list1.find("0.0.0.0 malware.invalid");
+
+  auto ann_res = nxdrop::RuleAnnotator::create(nxdrop::RuleAnnotatorConfig{.num_sets = 4});
+  REQUIRE(ann_res.has_value());
+  auto &ann = **ann_res;
+  REQUIRE(ann.capacity() == 32);
+
+  REQUIRE(ann.set_list_files({f0.path.string(), f1.path.string()}).has_value());
+
+  const std::array<nxdrop::RuleLoc, 3> locs = {
+      nxdrop::RuleLoc{.list_idx = 0, .file_offset = off_ads},
+      nxdrop::RuleLoc{.list_idx = 0, .file_offset = off_tracker},
+      nxdrop::RuleLoc{.list_idx = 1, .file_offset = off_malware},
+  };
+
+  const auto first = ann.resolve_batch(locs);
+  REQUIRE(first.size() == 3);
+  CHECK(first[0] == "||ads.example.com^");
+  CHECK(first[1] == "||tracker.test^");
+  CHECK(first[2] == "0.0.0.0 malware.invalid");
+  CHECK(ann.cache_misses() == 3);
+  CHECK(ann.cache_hits() == 0);
+
+  const auto second = ann.resolve_batch(locs);
+  REQUIRE(second == first);
+  CHECK(ann.cache_misses() == 3);
+  CHECK(ann.cache_hits() == 3);
+
+  // Verify 8-way CLOCK cache eviction with 1 set (8 ways) and 10 distinct lines.
+  const NXDROP_TU::TempFileGuard f2("list2.txt");
+  std::string many;
+  std::vector<nxdrop::RuleLoc> many_locs;
+  for (int i = 0; i < 10; ++i) {
+    many_locs.push_back(nxdrop::RuleLoc{.list_idx = 0, .file_offset = many.size()});
+    many += "||evict" + std::to_string(i) + ".example^\n";
+  }
+  NXDROP_TU::write_file_contents(f2.path, many);
+
+  auto small_res = nxdrop::RuleAnnotator::create(nxdrop::RuleAnnotatorConfig{.num_sets = 1});
+  REQUIRE(small_res.has_value());
+  auto &small = **small_res;
+  REQUIRE(small.capacity() == 8);
+  REQUIRE(small.set_list_files({f2.path.string()}).has_value());
+
+  const auto resolved_many = small.resolve_batch(many_locs);
+  REQUIRE(resolved_many.size() == 10);
+  CHECK(resolved_many[0] == "||evict0.example^");
+  CHECK(resolved_many[9] == "||evict9.example^");
+}
+
+TEST_CASE("Config parses full TOML and rejects invalid syntax or upstream URLs", "[config]") {
+  constexpr std::string_view kValidToml = R"(
+[server]
+listen_udp = "127.0.0.1:5353"
+workers = 2
+reuse_port = true
+block_mode = "nxdomain"
+listen_tcp = "127.0.0.1:5353"
+
+[upstreams]
+policy = "parallel"
+timeout_ms = 1500
+servers = ["udp://1.1.1.1:53", "tls://9.9.9.9:853"]
+
+[[upstreams.conditional]]
+domain = "lan"
+servers = ["udp://127.0.0.1:5300"]
+
+[cache]
+shard_count = 8
+max_entries_per_shard = 512
+stale_grace_secs = 45
+stale_reply_ttl_secs = 10
+max_ttl_secs = 3600
+
+[rules]
+dhcp_leases_path = "/tmp/dhcp.leases"
+custom_rules = ["||ads.test^"]
+
+[[rules.lists]]
+name = "base"
+path = "/etc/nxdrop/base.txt"
+
+[[clients]]
+name = "laptop"
+ips = ["192.168.1.20"]
+cidrs = ["10.0.0.0/8"]
+tags = ["work"]
+
+[admin]
+enabled = true
+listen = "127.0.0.1:8081"
+auth_token = "secret123"
+)";
+
+  const auto cfg_res = nxdrop::load_config_from_string(kValidToml);
+  REQUIRE(cfg_res.has_value());
+  const nxdrop::NxdropConfig &cfg = *cfg_res;
+  CHECK(cfg.server.listen_udp == "127.0.0.1:5353");
+  CHECK(cfg.server.workers == 2);
+  CHECK(cfg.server.block_mode == nxdrop::BlockMode::NxDomain);
+  CHECK(cfg.upstreams.policy == nxdrop::UpstreamPolicy::Parallel);
+  CHECK(cfg.upstreams.timeout_ms == 1500);
+  REQUIRE(cfg.upstreams.servers.size() == 2);
+  REQUIRE(cfg.upstreams.conditional.size() == 1);
+  CHECK(cfg.upstreams.conditional[0].domain_suffix == "lan");
+  CHECK(cfg.cache.shard_count == 8);
+  CHECK(cfg.cache.max_entries_per_shard == 512);
+  CHECK(cfg.rules.dhcp_leases_path == "/tmp/dhcp.leases");
+  REQUIRE(cfg.rules.lists.size() == 1);
+  CHECK(cfg.rules.lists[0].name == "base");
+  REQUIRE(cfg.rules.custom_rules.size() == 1);
+  REQUIRE(cfg.clients.size() == 1);
+  CHECK(cfg.clients[0].name == "laptop");
+  CHECK(cfg.admin.enabled);
+  CHECK(cfg.admin.listen == "127.0.0.1:8081");
+  CHECK(cfg.admin.auth_token == "secret123");
+
+  const auto bad_toml = nxdrop::load_config_from_string("[server\nlisten_udp = 123");
+  CHECK_FALSE(bad_toml.has_value());
+
+  const auto bad_url = nxdrop::load_config_from_string("[upstreams]\nservers = [\"ftp://invalid.example\"]\n");
+  CHECK_FALSE(bad_url.has_value());
+}
+
+TEST_CASE("AdminServer end-to-end HTTP API, annotation, live policy switch, rule add, and auth", "[admin][e2e]") {
+  const NXDROP_TU::TempFileGuard list_file("admin_rules.txt");
+  const std::string list_text = "! header\n||blocked-by-file.example^\n";
+  NXDROP_TU::write_file_contents(list_file.path, list_text);
+
+  auto ann_res = nxdrop::RuleAnnotator::create();
+  REQUIRE(ann_res.has_value());
+  auto &annotator = **ann_res;
+  REQUIRE(annotator.set_list_files({list_file.path.string()}).has_value());
+
+  nxdrop::RuleStore rule_store;
+  std::vector<std::string> custom_rules;
+  std::uint64_t generation = 0;
+
+  const auto reload_fn = [&] -> nxdrop::Status {
+    nxdrop::RuleCompiler compiler;
+    compiler.add_list(NXDROP_TU::read_file_contents(list_file.path), 0);
+    for (const std::string &r : custom_rules) {
+      compiler.add_list(r, 1);
+    }
+    rule_store.publish(compiler.build(++generation));
+    return {};
+  };
+  REQUIRE(reload_fn().has_value());
+
+  auto upstream_ep = nxdrop::parse_upstream_url("udp://127.0.0.1:1");
+  REQUIRE(upstream_ep.has_value());
+  auto resolver_res = nxdrop::ForwardingResolver::create(nxdrop::ForwardingResolverConfig{
+      .upstreams = {*upstream_ep},
+      .upstream_timeout_ms = 200,
+      .policy = nxdrop::UpstreamPolicy::Fastest,
+  });
+  REQUIRE(resolver_res.has_value());
+  auto &resolver = **resolver_res;
+
+  nxdrop::Metrics metrics(2);
+  nxdrop::QueryLog query_log(64);
+
+  auto bind_addr = nxdrop::SocketAddr::from_ipv4("127.0.0.1", 0);
+  REQUIRE(bind_addr.has_value());
+  nxdrop::DnsServerConfig dns_cfg{};
+  dns_cfg.bind_addr = *bind_addr;
+  dns_cfg.reuse_port = false;
+  dns_cfg.metrics = &metrics;
+  dns_cfg.query_log = &query_log;
+  dns_cfg.worker_id = 0;
+
+  auto dns_res = nxdrop::DnsServer::create(dns_cfg, resolver.backend(), &rule_store);
+  REQUIRE(dns_res.has_value());
+  auto &dns_server = **dns_res;
+
+  // Process a blocked query through DnsServer so Metrics and QueryLog are populated.
+  const auto query_wire = NXDROP_TU::build_dns_query(0x1234, "blocked-by-file.example", nxdrop::kDnsTypeA);
+  std::array<std::byte, 512> resp_buf{};
+  const auto peer = nxdrop::SocketAddr::from_ipv4("192.168.1.42", 55555);
+  REQUIRE(peer.has_value());
+  const auto processed = dns_server.process_query(query_wire, *peer, resp_buf, false);
+  REQUIRE(processed.has_value());
+
+  auto admin_res = nxdrop::AdminServer::create(nxdrop::AdminServerConfig{
+      .listen_host = "127.0.0.1",
+      .listen_port = 0,
+      .auth_token = "tok-xyz",
+      .metrics = &metrics,
+      .query_log = &query_log,
+      .annotator = &annotator,
+      .rule_store = &rule_store,
+      .resolver = &resolver,
+      .on_reload = reload_fn,
+      .on_add_rule = [&](std::string_view rule) -> nxdrop::Status {
+        custom_rules.emplace_back(rule);
+        return reload_fn();
+      },
+  });
+  REQUIRE(admin_res.has_value());
+  auto &admin = **admin_res;
+  REQUIRE(admin.start().has_value());
+  REQUIRE(admin.bound_port() > 0);
+
+  httplib::Client cli("127.0.0.1", admin.bound_port());
+  const httplib::Headers auth_hdr = {{"Authorization", "Bearer tok-xyz"}};
+
+  // Web UI at GET / does not require Bearer header so the page can load and prompt for token.
+  const auto ui_res = cli.Get("/");
+  REQUIRE(ui_res != nullptr);
+  CHECK(ui_res->status == 200);
+  CHECK(ui_res->body.contains("nxdrop"));
+
+  // Auth enforcement: 401 without token or with wrong token.
+  const auto unauth_stats = cli.Get("/api/stats");
+  REQUIRE(unauth_stats != nullptr);
+  CHECK(unauth_stats->status == 401);
+
+  const auto unauth_metrics = cli.Get("/metrics");
+  REQUIRE(unauth_metrics != nullptr);
+  CHECK(unauth_metrics->status == 401);
+
+  const auto wrong_auth = cli.Get("/api/stats", {{"Authorization", "Bearer wrong"}});
+  REQUIRE(wrong_auth != nullptr);
+  CHECK(wrong_auth->status == 401);
+
+  // GET /metrics with auth
+  const auto metrics_res = cli.Get("/metrics", auth_hdr);
+  REQUIRE(metrics_res != nullptr);
+  CHECK(metrics_res->status == 200);
+  CHECK(metrics_res->body.contains("nxdrop_queries_total 1\n"));
+  CHECK(metrics_res->body.contains("nxdrop_blocked_total 1\n"));
+
+  // GET /api/stats with auth
+  const auto stats_res = cli.Get("/api/stats", auth_hdr);
+  REQUIRE(stats_res != nullptr);
+  CHECK(stats_res->status == 200);
+  CHECK(stats_res->body.contains("\"queries_total\":1"));
+  CHECK(stats_res->body.contains("\"blocked_total\":1"));
+  CHECK(stats_res->body.contains("\"policy\":\"fastest\""));
+  CHECK(stats_res->body.contains("\"generation\":1"));
+
+  // GET /api/querylog verifies backing-file rule annotation
+  const auto qlog_res = cli.Get("/api/querylog?limit=10", auth_hdr);
+  REQUIRE(qlog_res != nullptr);
+  CHECK(qlog_res->status == 200);
+  CHECK(qlog_res->body.contains("\"qname\":\"blocked-by-file.example\""));
+  CHECK(qlog_res->body.contains("\"rule_text\":\"||blocked-by-file.example^\""));
+
+  // POST /api/upstream-mode live policy switch
+  const auto mode_res = cli.Post("/api/upstream-mode", auth_hdr, R"({"mode":"parallel"})", "application/json");
+  REQUIRE(mode_res != nullptr);
+  CHECK(mode_res->status == 200);
+  CHECK(resolver.policy() == nxdrop::UpstreamPolicy::Parallel);
+
+  const auto mode_rr = cli.Post("/api/upstream-mode", auth_hdr, "round_robin", "text/plain");
+  REQUIRE(mode_rr != nullptr);
+  CHECK(mode_rr->status == 200);
+  CHECK(resolver.policy() == nxdrop::UpstreamPolicy::RoundRobin);
+
+  // POST /api/rules appends custom rule and immediately blocks in RuleStore
+  CHECK(rule_store.load()->match("freshly-blocked.example").action == nxdrop::MatchAction::Allow);
+  const auto add_res = cli.Post("/api/rules", auth_hdr, R"({"rule":"||freshly-blocked.example^"})", "application/json");
+  REQUIRE(add_res != nullptr);
+  CHECK(add_res->status == 200);
+  CHECK(rule_store.load()->match("freshly-blocked.example").action == nxdrop::MatchAction::Block);
+
+  // POST /api/reload increments generation
+  const std::uint64_t gen_before = rule_store.load()->generation;
+  const auto reload_res = cli.Post("/api/reload", auth_hdr, "", "application/json");
+  REQUIRE(reload_res != nullptr);
+  CHECK(reload_res->status == 200);
+  CHECK(rule_store.load()->generation == gen_before + 1);
+
+  admin.stop();
+}

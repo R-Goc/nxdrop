@@ -19,6 +19,7 @@ struct DnsResponse {
   std::vector<std::byte> wire;
   std::uint32_t ttl{0};
   bool from_cache{false};
+  bool stale_hit{false};
 };
 
 struct ResolverBackend {
