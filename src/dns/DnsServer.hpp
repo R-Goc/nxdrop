@@ -10,7 +10,10 @@
 #include <memory>
 #include <resolver/ResolverBackend.hpp>
 #include <rules/RuleEngine.hpp>
+#include <span>
+#include <transport/EncryptedListener.hpp>
 #include <unordered_map>
+#include <vector>
 
 namespace nxdrop {
 
@@ -21,6 +24,7 @@ struct DnsServerConfig {
   IoBackendConfig io_config{};
   std::uint32_t buffer_count{64};
   std::uint32_t buffer_size{4096};
+  std::vector<EncryptedListenerConfig> encrypted_listeners{}; // NOLINT(readability-redundant-member-init)
 };
 
 class DnsServer {
@@ -38,10 +42,19 @@ public:
 
   [[nodiscard]] Status poll_once(int timeout_ms);
   void run();
-  void stop() noexcept { stop_requested_.store(true, std::memory_order_relaxed); }
+  void stop() noexcept;
+
+  [[nodiscard]] Result<std::size_t> process_query(std::span<const std::byte> query_wire, const SocketAddr &peer,
+                                                  std::span<std::byte> response_buf, bool is_tcp = false);
+  [[nodiscard]] static Result<std::size_t> query_handler_trampoline(void *ctx, std::span<const std::byte> query_wire,
+                                                                    const SocketAddr &peer,
+                                                                    std::span<std::byte> response_buf);
 
   [[nodiscard]] const SocketAddr &bound_addr() const noexcept { return bound_addr_; }
   [[nodiscard]] const char *io_backend_name() const noexcept { return backend_.name; }
+  [[nodiscard]] const std::vector<std::unique_ptr<EncryptedListener>> &encrypted_listeners() const noexcept {
+    return encrypted_listeners_;
+  }
 
 private:
   DnsServer() = default;
@@ -69,6 +82,7 @@ private:
 
   std::uint64_t next_send_tag_{2};
   std::unordered_map<std::uint64_t, BufHandle> in_flight_sends_;
+  std::vector<std::unique_ptr<EncryptedListener>> encrypted_listeners_;
   std::atomic<bool> stop_requested_{false};
 };
 

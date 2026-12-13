@@ -3,6 +3,7 @@
 #include <array>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -92,6 +93,14 @@ Result<std::unique_ptr<DnsServer>> DnsServer::create(const DnsServerConfig &conf
   if (const auto st = server->post_recv(); !st) {
     return std::unexpected(st.error());
   }
+
+  for (const EncryptedListenerConfig &lcfg : config.encrypted_listeners) {
+    auto lres = EncryptedListener::create(lcfg, &DnsServer::query_handler_trampoline, server.get());
+    if (!lres) {
+      return std::unexpected(lres.error());
+    }
+    server->encrypted_listeners_.push_back(std::move(*lres));
+  }
   return server;
 }
 
@@ -144,10 +153,11 @@ void DnsServer::send_reply(std::span<const std::byte> reply_wire, const SocketAd
   }
 }
 
-void DnsServer::handle_query(std::span<const std::byte> query_wire, const SocketAddr &peer) {
+Result<std::size_t> DnsServer::process_query(std::span<const std::byte> query_wire, const SocketAddr &peer,
+                                             std::span<std::byte> response_buf, bool is_tcp) {
   DnsQuestion question{};
-  if (!parse_dns_query(query_wire, question)) {
-    return;
+  if (const auto st = parse_dns_query(query_wire, question); !st) {
+    return std::unexpected(st.error());
   }
 
   std::shared_ptr<const RuleSnapshot> snapshot;
@@ -163,12 +173,7 @@ void DnsServer::handle_query(std::span<const std::byte> query_wire, const Socket
     const MatchQuery mq{.qname = question.qname(), .qtype = question.qtype, .client = &client_ctx};
     const MatchResult match = snapshot->match(mq);
     if (match.action == MatchAction::Block) {
-      std::array<std::byte, 512> blocked_buf{};
-      if (const auto built = build_blocked_response(query_wire, question, config_.block_mode, blocked_buf);
-          built.has_value()) {
-        send_reply(std::span<const std::byte>(blocked_buf.data(), *built), peer);
-      }
-      return;
+      return build_blocked_response(query_wire, question, config_.block_mode, response_buf);
     }
     if (match.action == MatchAction::Rewrite && match.rewrite.has_value() && match.rewrite->rrtype == 0) {
       BlockMode mode = config_.block_mode;
@@ -177,19 +182,15 @@ void DnsServer::handle_query(std::span<const std::byte> query_wire, const Socket
       } else if (match.rewrite->rcode == kDnsRcodeRefused) {
         mode = BlockMode::Refused;
       }
-      std::array<std::byte, 512> blocked_buf{};
-      if (const auto built = build_blocked_response(query_wire, question, mode, blocked_buf); built.has_value()) {
-        send_reply(std::span<const std::byte>(blocked_buf.data(), *built), peer);
-      }
-      return;
+      return build_blocked_response(query_wire, question, mode, response_buf);
     }
   }
 
   auto resp_res =
-      resolver_.resolve(resolver_.ctx, DnsQueryView{.wire = query_wire, .client_port = peer.port(), .is_tcp = false})
+      resolver_.resolve(resolver_.ctx, DnsQueryView{.wire = query_wire, .client_port = peer.port(), .is_tcp = is_tcp})
           .sync_wait();
   if (!resp_res) {
-    return;
+    return std::unexpected(resp_res.error());
   }
 
   if (snapshot != nullptr) {
@@ -198,18 +199,31 @@ void DnsServer::handle_query(std::span<const std::byte> query_wire, const Socket
       for (const std::string &cname : cnames) {
         const MatchQuery cname_q{.qname = cname, .qtype = question.qtype, .client = &client_ctx};
         if (snapshot->match(cname_q).action == MatchAction::Block) {
-          std::array<std::byte, 512> blocked_buf{};
-          if (const auto built = build_blocked_response(query_wire, question, config_.block_mode, blocked_buf);
-              built.has_value()) {
-            send_reply(std::span<const std::byte>(blocked_buf.data(), *built), peer);
-          }
-          return;
+          return build_blocked_response(query_wire, question, config_.block_mode, response_buf);
         }
       }
     }
   }
 
-  send_reply(resp_res->wire, peer);
+  if (resp_res->wire.size() > response_buf.size()) {
+    return std::unexpected(
+        Error{.code = ErrorCode::ResourceExhausted, .sys_errno = 0, .message = "response exceeds buffer size"});
+  }
+  std::memcpy(response_buf.data(), resp_res->wire.data(), resp_res->wire.size());
+  return resp_res->wire.size();
+}
+
+Result<std::size_t> DnsServer::query_handler_trampoline(void *ctx, std::span<const std::byte> query_wire,
+                                                        const SocketAddr &peer, std::span<std::byte> response_buf) {
+  auto *server = static_cast<DnsServer *>(ctx);
+  return server->process_query(query_wire, peer, response_buf, true);
+}
+
+void DnsServer::handle_query(std::span<const std::byte> query_wire, const SocketAddr &peer) {
+  std::array<std::byte, 4096> reply_buf{};
+  if (const auto res = process_query(query_wire, peer, reply_buf, false); res.has_value()) {
+    send_reply(std::span<const std::byte>(reply_buf.data(), *res), peer);
+  }
 }
 
 Status DnsServer::poll_once(int timeout_ms) {
@@ -241,11 +255,37 @@ Status DnsServer::poll_once(int timeout_ms) {
   return {};
 }
 
+void DnsServer::stop() noexcept {
+  stop_requested_.store(true, std::memory_order_relaxed);
+  for (auto &listener : encrypted_listeners_) {
+    if (listener) {
+      listener->stop();
+    }
+  }
+}
+
 void DnsServer::run() {
   stop_requested_.store(false, std::memory_order_relaxed);
+  std::vector<std::thread> listener_threads;
+  listener_threads.reserve(encrypted_listeners_.size());
+  for (const auto &listener : encrypted_listeners_) {
+    listener_threads.emplace_back([ptr = listener.get()] { ptr->run(); });
+  }
+
   while (!stop_requested_.load(std::memory_order_relaxed)) {
     if (!poll_once(20)) {
       break;
+    }
+  }
+
+  for (auto &listener : encrypted_listeners_) {
+    if (listener) {
+      listener->stop();
+    }
+  }
+  for (std::thread &t : listener_threads) {
+    if (t.joinable()) {
+      t.join();
     }
   }
 }

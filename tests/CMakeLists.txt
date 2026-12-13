@@ -2,6 +2,7 @@ add_executable(nxdrop_tests
     TestDns.cpp
     TestRules.cpp
     TestSkeleton.cpp
+    TestTransports.cpp
 )
 
 target_link_libraries(nxdrop_tests PRIVATE nxdrop_core Catch2::Catch2WithMain)

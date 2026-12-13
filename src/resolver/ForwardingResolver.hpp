@@ -1,17 +1,59 @@
 #pragma once
 
 #include <common/Result.hpp>
+#include <cstdint>
 #include <dns/DnsCache.hpp>
-#include <io/SocketUtil.hpp>
+#include <memory>
 #include <resolver/ResolverBackend.hpp>
+#include <string>
+#include <transport/UpstreamEndpoint.hpp>
 #include <vector>
 
 namespace nxdrop {
 
+enum class UpstreamPolicy : std::uint8_t {
+  Fastest = 0,
+  Parallel = 1,
+  RoundRobin = 2,
+};
+
+struct ConditionalRule {
+  std::string domain_suffix;
+  std::vector<UpstreamEndpoint> upstreams;
+};
+
 struct ForwardingResolverConfig {
-  std::vector<SocketAddr> upstreams;
+  std::vector<UpstreamEndpoint> upstreams;
   int upstream_timeout_ms{2000};
   DnsCacheConfig cache_config{};
+  UpstreamPolicy policy{UpstreamPolicy::Fastest};
+  std::vector<ConditionalRule> conditional_rules{}; // NOLINT(readability-redundant-member-init)
+};
+
+class ForwardingResolver {
+public:
+  struct Impl;
+
+  [[nodiscard]] static Result<std::unique_ptr<ForwardingResolver>> create(const ForwardingResolverConfig &config);
+
+  ~ForwardingResolver();
+
+  ForwardingResolver(const ForwardingResolver &) = delete;
+  ForwardingResolver &operator=(const ForwardingResolver &) = delete;
+  ForwardingResolver(ForwardingResolver &&) = delete;
+  ForwardingResolver &operator=(ForwardingResolver &&) = delete;
+
+  void set_policy(UpstreamPolicy policy) noexcept;
+  [[nodiscard]] UpstreamPolicy policy() const noexcept;
+
+  [[nodiscard]] Task<Result<DnsResponse>> resolve(DnsQueryView query);
+
+  // Returns a non-owning ResolverBackend referencing this ForwardingResolver.
+  [[nodiscard]] ResolverBackend backend() noexcept;
+
+private:
+  explicit ForwardingResolver(std::unique_ptr<Impl> impl) noexcept;
+  std::unique_ptr<Impl> impl_;
 };
 
 [[nodiscard]] Result<ResolverBackend> create_forwarding_resolver(const ForwardingResolverConfig &config);

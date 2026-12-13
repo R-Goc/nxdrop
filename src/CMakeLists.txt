@@ -11,11 +11,24 @@ add_library(nxdrop_core STATIC
     rules/ClientMatcher.cpp
     rules/RuleEngine.cpp
     rules/RuleParser.cpp
+    transport/DnsTransport.cpp
+    transport/EncryptedListener.cpp
+    transport/QuicTransport.cpp
+    transport/UpstreamEndpoint.cpp
 )
 
 target_include_directories(nxdrop_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_precompile_headers(nxdrop_core PRIVATE Pch.hpp)
-target_link_libraries(nxdrop_core PUBLIC Threads::Threads Pcre2::Pcre2)
+target_link_libraries(nxdrop_core PUBLIC
+    Threads::Threads
+    OpenSSL::SSL
+    OpenSSL::Crypto
+    Pcre2::Pcre2
+    Nghttp2::Nghttp2
+    Nghttp3::Nghttp3
+    Ngtcp2::Ngtcp2
+    Ngtcp2::CryptoOssl
+)
 target_compile_definitions(nxdrop_core PRIVATE PCRE2_CODE_UNIT_WIDTH=8)
 target_compile_definitions(nxdrop_core PUBLIC $<$<NOT:$<CONFIG:Release>>:NXDROP_ENABLE_SLAB_STATS=1>)
 

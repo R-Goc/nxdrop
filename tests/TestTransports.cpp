@@ -1,0 +1,526 @@
+#include <catch2/catch_test_macros.hpp>
+
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <dns/DnsMessage.hpp>
+#include <dns/DnsServer.hpp>
+#include <io/SocketUtil.hpp>
+#include <memory>
+#include <openssl/bio.h>
+#include <openssl/evp.h>
+#include <openssl/pem.h>
+#include <openssl/x509.h>
+#include <poll.h>
+#include <resolver/ForwardingResolver.hpp>
+#include <rules/RuleEngine.hpp>
+#include <span>
+#include <string>
+#include <string_view>
+#include <sys/socket.h>
+#include <thread>
+#include <transport/DnsTransport.hpp>
+#include <transport/EncryptedListener.hpp>
+#include <transport/UpstreamEndpoint.hpp>
+#include <unistd.h>
+#include <vector>
+
+using namespace nxdrop;
+
+namespace {
+namespace NXDROP_TU {
+
+void append_u16(std::vector<std::byte> &buf, std::uint16_t val) {
+  const std::uint32_t v = val;
+  buf.push_back(static_cast<std::byte>((v >> 8U) & 0xFFU));
+  buf.push_back(static_cast<std::byte>(v & 0xFFU));
+}
+
+void append_u32(std::vector<std::byte> &buf, std::uint32_t val) {
+  buf.push_back(static_cast<std::byte>((val >> 24U) & 0xFFU));
+  buf.push_back(static_cast<std::byte>((val >> 16U) & 0xFFU));
+  buf.push_back(static_cast<std::byte>((val >> 8U) & 0xFFU));
+  buf.push_back(static_cast<std::byte>(val & 0xFFU));
+}
+
+void append_qname(std::vector<std::byte> &buf, std::string_view name) {
+  std::size_t pos = 0;
+  while (pos < name.size()) {
+    const std::size_t dot = name.find('.', pos);
+    const std::size_t end = (dot == std::string_view::npos) ? name.size() : dot;
+    const std::size_t len = end - pos;
+    buf.push_back(static_cast<std::byte>(len));
+    for (std::size_t i = pos; i < end; ++i) {
+      buf.push_back(static_cast<std::byte>(name[i]));
+    }
+    if (dot == std::string_view::npos) {
+      break;
+    }
+    pos = dot + 1;
+  }
+  buf.push_back(std::byte{0});
+}
+
+std::vector<std::byte> make_query(std::uint16_t id, std::string_view name, std::uint16_t qtype = kDnsTypeA) {
+  std::vector<std::byte> pkt;
+  append_u16(pkt, id);
+  append_u16(pkt, kDnsFlagRd);
+  append_u16(pkt, 1);
+  append_u16(pkt, 0);
+  append_u16(pkt, 0);
+  append_u16(pkt, 0);
+  append_qname(pkt, name);
+  append_u16(pkt, qtype);
+  append_u16(pkt, kDnsClassIn);
+  return pkt;
+}
+
+std::vector<std::byte> make_a_response(std::uint16_t id, std::string_view name, std::uint32_t ttl,
+                                       std::array<std::uint8_t, 4> ip) {
+  std::vector<std::byte> pkt;
+  const auto flags = static_cast<std::uint16_t>(static_cast<std::uint32_t>(kDnsFlagQr) | kDnsFlagRd | kDnsFlagRa);
+  append_u16(pkt, id);
+  append_u16(pkt, flags);
+  append_u16(pkt, 1);
+  append_u16(pkt, 1);
+  append_u16(pkt, 0);
+  append_u16(pkt, 0);
+  append_qname(pkt, name);
+  append_u16(pkt, kDnsTypeA);
+  append_u16(pkt, kDnsClassIn);
+
+  append_u16(pkt, 0xC00CU);
+  append_u16(pkt, kDnsTypeA);
+  append_u16(pkt, kDnsClassIn);
+  append_u32(pkt, ttl);
+  append_u16(pkt, 4);
+  for (const std::uint8_t b : ip) {
+    pkt.push_back(static_cast<std::byte>(b));
+  }
+  return pkt;
+}
+
+TlsCredentials generate_ephemeral_self_signed_tls() {
+  struct EvpPkeyDel {
+    void operator()(EVP_PKEY *k) const noexcept { EVP_PKEY_free(k); }
+  };
+  struct X509Del {
+    void operator()(X509 *x) const noexcept { X509_free(x); }
+  };
+  struct BioDel {
+    void operator()(BIO *b) const noexcept { BIO_free(b); }
+  };
+
+  const std::unique_ptr<EVP_PKEY, EvpPkeyDel> pkey(EVP_EC_gen("P-256"));
+  REQUIRE(pkey != nullptr);
+
+  const std::unique_ptr<X509, X509Del> x509(X509_new());
+  REQUIRE(x509 != nullptr);
+  REQUIRE(X509_set_version(x509.get(), 2) == 1);
+  REQUIRE(ASN1_INTEGER_set(X509_get_serialNumber(x509.get()), 1) == 1);
+  REQUIRE(X509_gmtime_adj(X509_getm_notBefore(x509.get()), 0) != nullptr);
+  REQUIRE(X509_gmtime_adj(X509_getm_notAfter(x509.get()), 86400) != nullptr);
+  REQUIRE(X509_set_pubkey(x509.get(), pkey.get()) == 1);
+
+  struct X509NameDel {
+    void operator()(X509_NAME *n) const noexcept { X509_NAME_free(n); }
+  };
+
+  const std::unique_ptr<X509_NAME, X509NameDel> name(X509_NAME_new());
+  REQUIRE(name != nullptr);
+  const auto *cn = reinterpret_cast<const unsigned char *>("localhost");
+  REQUIRE(X509_NAME_add_entry_by_txt(name.get(), "CN", MBSTRING_ASC, cn, -1, -1, 0) == 1);
+  REQUIRE(X509_set_subject_name(x509.get(), name.get()) == 1);
+  REQUIRE(X509_set_issuer_name(x509.get(), name.get()) == 1);
+  REQUIRE(X509_sign(x509.get(), pkey.get(), EVP_sha256()) > 0);
+
+  const std::unique_ptr<BIO, BioDel> cert_bio(BIO_new(BIO_s_mem()));
+  const std::unique_ptr<BIO, BioDel> key_bio(BIO_new(BIO_s_mem()));
+  REQUIRE(PEM_write_bio_X509(cert_bio.get(), x509.get()) == 1);
+  REQUIRE(PEM_write_bio_PrivateKey(key_bio.get(), pkey.get(), nullptr, nullptr, 0, nullptr, nullptr) == 1);
+
+  char *cert_ptr = nullptr;
+  const long cert_len = BIO_get_mem_data(cert_bio.get(), &cert_ptr);
+  char *key_ptr = nullptr;
+  const long key_len = BIO_get_mem_data(key_bio.get(), &key_ptr);
+  REQUIRE(cert_len > 0);
+  REQUIRE(key_len > 0);
+
+  return TlsCredentials{
+      .cert_pem_file = {},
+      .key_pem_file = {},
+      .cert_pem_data = std::string(cert_ptr, static_cast<std::size_t>(cert_len)),
+      .key_pem_data = std::string(key_ptr, static_cast<std::size_t>(key_len)),
+  };
+}
+
+struct MockAnswerHandler {
+  std::array<std::uint8_t, 4> ip{198, 51, 100, 77};
+  std::atomic<int> hits{0};
+
+  static Result<std::size_t> handle(void *ctx, std::span<const std::byte> query_wire, const SocketAddr & /*peer*/,
+                                    std::span<std::byte> response_buf) {
+    auto *self = static_cast<MockAnswerHandler *>(ctx);
+    DnsQuestion q{};
+    if (const auto st = parse_dns_query(query_wire, q); !st) {
+      return std::unexpected(st.error());
+    }
+    self->hits.fetch_add(1, std::memory_order_relaxed);
+    const auto resp = make_a_response(q.id, q.qname(), 60, self->ip);
+    if (resp.size() > response_buf.size()) {
+      return std::unexpected(Error{.code = ErrorCode::ResourceExhausted, .sys_errno = 0, .message = "buf too small"});
+    }
+    std::memcpy(response_buf.data(), resp.data(), resp.size());
+    return resp.size();
+  }
+};
+
+struct MockUdpUpstream {
+  int fd{-1};
+  SocketAddr addr{};
+  std::array<std::uint8_t, 4> ip{198, 51, 100, 1};
+  std::atomic<int> delay_ms{0};
+  std::atomic<bool> drop_all{false};
+  std::atomic<int> hits{0};
+  std::atomic<bool> stop_flag{false};
+  std::thread worker;
+
+  explicit MockUdpUpstream(std::array<std::uint8_t, 4> answer_ip, int initial_delay_ms = 0, bool initial_drop = false)
+      : ip(answer_ip), delay_ms(initial_delay_ms), drop_all(initial_drop) {
+    const auto lo = SocketAddr::from_ipv4("127.0.0.1", 0);
+    REQUIRE(lo.has_value());
+    const auto fd_res = create_udp_socket(*lo, false);
+    REQUIRE(fd_res.has_value());
+    fd = *fd_res;
+    const auto bound = get_bound_addr(fd);
+    REQUIRE(bound.has_value());
+    addr = *bound;
+
+    worker = std::thread([this] {
+      std::array<std::byte, 4096> buf{};
+      while (!stop_flag.load(std::memory_order_relaxed)) {
+        pollfd pfd{};
+        pfd.fd = fd;
+        pfd.events = POLLIN;
+        if (::poll(&pfd, 1, 10) <= 0) {
+          continue;
+        }
+        SocketAddr client{};
+        client.len = sizeof(client.storage);
+        const ssize_t n = ::recvfrom(fd, buf.data(), buf.size(), 0, client.raw(), &client.len);
+        if (n <= 0) {
+          continue;
+        }
+        DnsQuestion q{};
+        if (!parse_dns_query(std::span<const std::byte>(buf.data(), static_cast<std::size_t>(n)), q)) {
+          continue;
+        }
+        hits.fetch_add(1, std::memory_order_relaxed);
+        if (drop_all.load(std::memory_order_relaxed)) {
+          continue;
+        }
+        const int d = delay_ms.load(std::memory_order_relaxed);
+        if (d > 0) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(d));
+        }
+        const auto resp = make_a_response(q.id, q.qname(), 60, ip);
+        (void)::sendto(fd, resp.data(), resp.size(), 0, client.raw(), client.len);
+      }
+    });
+  }
+
+  ~MockUdpUpstream() {
+    stop_flag.store(true, std::memory_order_relaxed);
+    if (worker.joinable()) {
+      worker.join();
+    }
+    if (fd >= 0) {
+      ::close(fd);
+    }
+  }
+  MockUdpUpstream(const MockUdpUpstream &) = delete;
+  MockUdpUpstream &operator=(const MockUdpUpstream &) = delete;
+  MockUdpUpstream(MockUdpUpstream &&) = delete;
+  MockUdpUpstream &operator=(MockUdpUpstream &&) = delete;
+};
+
+} // namespace NXDROP_TU
+} // namespace
+
+TEST_CASE("parse_upstream_url parses all transport schemes, IPv6, custom ports, and paths", "[transport][url]") {
+  const auto u1 = parse_upstream_url("udp://1.1.1.1");
+  REQUIRE(u1.has_value());
+  REQUIRE(u1->proto == TransportProto::Udp);
+  REQUIRE(u1->host == "1.1.1.1");
+  REQUIRE(u1->port == 53);
+  REQUIRE(u1->addr.valid());
+
+  const auto u2 = parse_upstream_url("tcp://8.8.8.8:5353");
+  REQUIRE(u2.has_value());
+  REQUIRE(u2->proto == TransportProto::Tcp);
+  REQUIRE(u2->host == "8.8.8.8");
+  REQUIRE(u2->port == 5353);
+
+  const auto u3 = parse_upstream_url("tls://dns.quad9.net");
+  REQUIRE(u3.has_value());
+  REQUIRE(u3->proto == TransportProto::DoT);
+  REQUIRE(u3->host == "dns.quad9.net");
+  REQUIRE(u3->port == 853);
+
+  const auto u4 = parse_upstream_url("https://[2606:4700:4700::1111]:8443/custom-dns");
+  REQUIRE(u4.has_value());
+  REQUIRE(u4->proto == TransportProto::DoH);
+  REQUIRE(u4->host == "2606:4700:4700::1111");
+  REQUIRE(u4->port == 8443);
+  REQUIRE(u4->path == "/custom-dns");
+  REQUIRE(u4->addr.valid());
+
+  const auto u5 = parse_upstream_url("quic://dns.adguard-dns.com");
+  REQUIRE(u5.has_value());
+  REQUIRE(u5->proto == TransportProto::DoQ);
+  REQUIRE(u5->port == 853);
+
+  const auto u6 = parse_upstream_url("h3://dns.google/dns-query");
+  REQUIRE(u6.has_value());
+  REQUIRE(u6->proto == TransportProto::DoH3);
+  REQUIRE(u6->host == "dns.google");
+  REQUIRE(u6->port == 443);
+  REQUIRE(u6->path == "/dns-query");
+
+  REQUIRE_FALSE(parse_upstream_url("").has_value());
+  REQUIRE_FALSE(parse_upstream_url("ftp://1.1.1.1").has_value());
+  REQUIRE_FALSE(parse_upstream_url("tls://1.1.1.1:99999").has_value());
+  REQUIRE_FALSE(parse_upstream_url("https://[::1").has_value());
+}
+
+TEST_CASE("Localhost round-trip integration tests for TCP, DoT, DoH (H2), DoQ, and DoH3", "[transport][e2e]") {
+  const TlsCredentials creds = NXDROP_TU::generate_ephemeral_self_signed_tls();
+  const auto lo_zero = SocketAddr::from_ipv4("127.0.0.1", 0);
+  REQUIRE(lo_zero.has_value());
+
+  const std::array<TransportProto, 5> protos = {
+      TransportProto::Tcp, TransportProto::DoT, TransportProto::DoH, TransportProto::DoQ, TransportProto::DoH3,
+  };
+
+  for (const TransportProto proto : protos) {
+    DYNAMIC_SECTION("Transport " << transport_proto_name(proto)) {
+      NXDROP_TU::MockAnswerHandler mock;
+      const EncryptedListenerConfig lcfg{
+          .proto = proto,
+          .bind_addr = *lo_zero,
+          .reuse_port = true,
+          .tls = (proto == TransportProto::Tcp) ? TlsCredentials{} : creds,
+          .doh_path = "/dns-query",
+          .io_timeout_ms = 2000,
+      };
+      auto listener_res = EncryptedListener::create(lcfg, &NXDROP_TU::MockAnswerHandler::handle, &mock);
+      REQUIRE(listener_res.has_value());
+      auto listener = std::move(*listener_res);
+
+      std::thread srv_thread([&] { listener->run(); });
+      struct StopJoin {
+        EncryptedListener *l;
+        std::thread *t;
+        ~StopJoin() {
+          l->stop();
+          if (t->joinable()) {
+            t->join();
+          }
+        }
+      };
+      const StopJoin guard{.l = listener.get(), .t = &srv_thread};
+
+      const UpstreamEndpoint ep =
+          UpstreamEndpoint::from_socket_addr(listener->bound_addr(), proto, "localhost", "/dns-query", true);
+      const auto txid = static_cast<std::uint16_t>(0x3000U + static_cast<std::uint16_t>(proto));
+      const auto query = NXDROP_TU::make_query(txid, "encrypted.example.com");
+
+      const auto resp_res = exchange_dns(ep, query, txid, 3000);
+      REQUIRE(resp_res.has_value());
+
+      DnsHeader hdr{};
+      REQUIRE(parse_dns_header(*resp_res, hdr).has_value());
+      REQUIRE(hdr.id == txid);
+      REQUIRE((hdr.flags & kDnsFlagQr) != 0);
+      REQUIRE(hdr.ancount == 1);
+      REQUIRE(resp_res->size() >= 4);
+      REQUIRE(std::to_integer<std::uint8_t>((*resp_res)[resp_res->size() - 4]) == 198);
+      REQUIRE(std::to_integer<std::uint8_t>((*resp_res)[resp_res->size() - 1]) == 77);
+      REQUIRE(mock.hits.load() == 1);
+    }
+  }
+}
+
+TEST_CASE("DnsServer hosts inbound encrypted listeners with RuleStore blocking", "[transport][server]") {
+  const TlsCredentials creds = NXDROP_TU::generate_ephemeral_self_signed_tls();
+  const auto lo_zero = SocketAddr::from_ipv4("127.0.0.1", 0);
+  REQUIRE(lo_zero.has_value());
+
+  NXDROP_TU::MockUdpUpstream upstream({203, 0, 113, 55});
+  auto resolver_res = create_forwarding_resolver(ForwardingResolverConfig{
+      .upstreams = {upstream.addr},
+      .upstream_timeout_ms = 1000,
+      .cache_config = DnsCacheConfig{},
+  });
+  REQUIRE(resolver_res.has_value());
+
+  RuleStore rule_store;
+  RuleCompiler compiler;
+  compiler.add_list("||blocked.example.com^\n", 0);
+  rule_store.publish(compiler.build(1));
+
+  const DnsServerConfig srv_cfg{
+      .bind_addr = *lo_zero,
+      .reuse_port = true,
+      .block_mode = BlockMode::NullIp,
+      .io_config = IoBackendConfig{.max_files = 32, .queue_depth = 64, .disk_io_threads = 1, .prefer_io_uring = false},
+      .encrypted_listeners =
+          {
+              EncryptedListenerConfig{.proto = TransportProto::DoT, .bind_addr = *lo_zero, .tls = creds},
+              EncryptedListenerConfig{.proto = TransportProto::DoH3, .bind_addr = *lo_zero, .tls = creds},
+          },
+  };
+
+  auto server_res = DnsServer::create(srv_cfg, *resolver_res, &rule_store);
+  REQUIRE(server_res.has_value());
+  auto server = std::move(*server_res);
+  REQUIRE(server->encrypted_listeners().size() == 2);
+
+  std::thread srv_thread([&] { server->run(); });
+
+  const UpstreamEndpoint dot_ep = UpstreamEndpoint::from_socket_addr(
+      server->encrypted_listeners()[0]->bound_addr(), TransportProto::DoT, "localhost", "/dns-query", true);
+  const UpstreamEndpoint doh3_ep = UpstreamEndpoint::from_socket_addr(
+      server->encrypted_listeners()[1]->bound_addr(), TransportProto::DoH3, "localhost", "/dns-query", true);
+
+  // Allowed query over DoT forwards to upstream.
+  const auto q_ok = NXDROP_TU::make_query(0x5001, "ok.example.com");
+  const auto r_ok = exchange_dns(dot_ep, q_ok, 0x5001, 3000);
+  REQUIRE(r_ok.has_value());
+  REQUIRE(std::to_integer<std::uint8_t>((*r_ok)[r_ok->size() - 1]) == 55);
+
+  // Blocked query over DoH3 returns 0.0.0.0 without hitting upstream.
+  const auto q_blk = NXDROP_TU::make_query(0x5002, "blocked.example.com");
+  const auto r_blk = exchange_dns(doh3_ep, q_blk, 0x5002, 3000);
+  REQUIRE(r_blk.has_value());
+  for (std::size_t i = r_blk->size() - 4; i < r_blk->size(); ++i) {
+    REQUIRE((*r_blk)[i] == std::byte{0});
+  }
+  REQUIRE(upstream.hits.load() == 1);
+
+  server->stop();
+  srv_thread.join();
+}
+
+TEST_CASE("ForwardingResolver EWMA Fastest prefers fast upstream and fails over", "[resolver][policy]") {
+  NXDROP_TU::MockUdpUpstream slow_up({198, 51, 100, 10}, 60);
+  NXDROP_TU::MockUdpUpstream fast_up({198, 51, 100, 20}, 0);
+
+  auto resolver_res = ForwardingResolver::create(ForwardingResolverConfig{
+      .upstreams = {slow_up.addr, fast_up.addr},
+      .upstream_timeout_ms = 250,
+      .cache_config = DnsCacheConfig{.shard_count = 1, .max_entries_per_shard = 64},
+      .policy = UpstreamPolicy::Fastest,
+  });
+  REQUIRE(resolver_res.has_value());
+  auto resolver = std::move(*resolver_res);
+  REQUIRE(resolver->policy() == UpstreamPolicy::Fastest);
+
+  // First two distinct queries probe each upstream once (slow then fast).
+  const auto q1 = NXDROP_TU::make_query(0x6001, "probe1.example.com");
+  REQUIRE(resolver->resolve(DnsQueryView{.wire = q1}).sync_wait().has_value());
+  const auto q2 = NXDROP_TU::make_query(0x6002, "probe2.example.com");
+  REQUIRE(resolver->resolve(DnsQueryView{.wire = q2}).sync_wait().has_value());
+  REQUIRE(slow_up.hits.load() == 1);
+  REQUIRE(fast_up.hits.load() == 1);
+
+  // Subsequent distinct queries must prefer fast_up.
+  for (int i = 0; i < 4; ++i) {
+    const auto q =
+        NXDROP_TU::make_query(static_cast<std::uint16_t>(0x6100 + i), "fast" + std::to_string(i) + ".example.com");
+    const auto r = resolver->resolve(DnsQueryView{.wire = q}).sync_wait();
+    REQUIRE(r.has_value());
+    REQUIRE(std::to_integer<std::uint8_t>(r->wire.back()) == 20);
+  }
+  REQUIRE(slow_up.hits.load() == 1);
+  REQUIRE(fast_up.hits.load() == 5);
+
+  // Now fail fast_up -> must fail over automatically to slow_up.
+  fast_up.drop_all.store(true, std::memory_order_relaxed);
+  const auto q_failover = NXDROP_TU::make_query(0x6200, "failover.example.com");
+  const auto r_failover = resolver->resolve(DnsQueryView{.wire = q_failover}).sync_wait();
+  REQUIRE(r_failover.has_value());
+  REQUIRE(std::to_integer<std::uint8_t>(r_failover->wire.back()) == 10);
+  REQUIRE(slow_up.hits.load() == 2);
+}
+
+TEST_CASE("ForwardingResolver Parallel racing beats stalled upstream", "[resolver][policy]") {
+  NXDROP_TU::MockUdpUpstream stalled_up({198, 51, 100, 30}, 0, true);
+  NXDROP_TU::MockUdpUpstream fast_up({198, 51, 100, 40}, 0, false);
+
+  auto resolver_res = ForwardingResolver::create(ForwardingResolverConfig{
+      .upstreams = {stalled_up.addr, fast_up.addr},
+      .upstream_timeout_ms = 500,
+      .cache_config = DnsCacheConfig{},
+      .policy = UpstreamPolicy::Parallel,
+  });
+  REQUIRE(resolver_res.has_value());
+  auto resolver = std::move(*resolver_res);
+
+  const auto t0 = std::chrono::steady_clock::now();
+  const auto q = NXDROP_TU::make_query(0x7001, "race.example.com");
+  const auto r = resolver->resolve(DnsQueryView{.wire = q}).sync_wait();
+  const auto elapsed_ms =
+      std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+
+  REQUIRE(r.has_value());
+  REQUIRE(std::to_integer<std::uint8_t>(r->wire.back()) == 40);
+  REQUIRE(elapsed_ms < 250);
+}
+
+TEST_CASE("ForwardingResolver RoundRobin, live set_policy, and conditional forwarding", "[resolver][policy]") {
+  NXDROP_TU::MockUdpUpstream up_a({198, 51, 100, 1});
+  NXDROP_TU::MockUdpUpstream up_b({198, 51, 100, 2});
+  NXDROP_TU::MockUdpUpstream lan_up({192, 168, 1, 50});
+
+  auto resolver_res = ForwardingResolver::create(ForwardingResolverConfig{
+      .upstreams = {up_a.addr, up_b.addr},
+      .upstream_timeout_ms = 1000,
+      .cache_config = DnsCacheConfig{},
+      .policy = UpstreamPolicy::RoundRobin,
+      .conditional_rules =
+          {
+              ConditionalRule{.domain_suffix = ".lan", .upstreams = {lan_up.addr}},
+          },
+  });
+  REQUIRE(resolver_res.has_value());
+  auto resolver = std::move(*resolver_res);
+
+  // Conditional forwarding for .lan routes exclusively to lan_up.
+  const auto q_lan = NXDROP_TU::make_query(0x8001, "router.lan");
+  const auto r_lan = resolver->resolve(DnsQueryView{.wire = q_lan}).sync_wait();
+  REQUIRE(r_lan.has_value());
+  REQUIRE(std::to_integer<std::uint8_t>(r_lan->wire.back()) == 50);
+  REQUIRE(lan_up.hits.load() == 1);
+  REQUIRE(up_a.hits.load() == 0);
+  REQUIRE(up_b.hits.load() == 0);
+
+  // RoundRobin distributes 6 distinct default-pool queries evenly (3 each).
+  for (int i = 0; i < 6; ++i) {
+    const auto q =
+        NXDROP_TU::make_query(static_cast<std::uint16_t>(0x8100 + i), "rr" + std::to_string(i) + ".example.com");
+    const auto r = resolver->resolve(DnsQueryView{.wire = q}).sync_wait();
+    REQUIRE(r.has_value());
+  }
+  REQUIRE(up_a.hits.load() == 3);
+  REQUIRE(up_b.hits.load() == 3);
+
+  // Live atomic policy switch.
+  resolver->set_policy(UpstreamPolicy::Parallel);
+  REQUIRE(resolver->policy() == UpstreamPolicy::Parallel);
+  resolver->set_policy(UpstreamPolicy::Fastest);
+  REQUIRE(resolver->policy() == UpstreamPolicy::Fastest);
+}
