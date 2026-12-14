@@ -86,9 +86,9 @@ std::size_t fast_range(std::uint64_t h, std::size_t cap) noexcept {
   return static_cast<std::size_t>((static_cast<unsigned __int128>(h) * static_cast<unsigned __int128>(cap)) >> 64U);
 }
 
-std::uint8_t h2_tag(std::uint64_t h) noexcept {
-  const auto tag = static_cast<std::uint8_t>(h >> 56U);
-  return tag == 0U ? std::uint8_t{1U} : tag;
+std::uint16_t h2_tag16(std::uint64_t h) noexcept {
+  const auto tag = static_cast<std::uint16_t>(h >> 48U);
+  return tag == 0U ? std::uint16_t{1U} : tag;
 }
 
 std::uint64_t pack_shortcut6(const char *p) noexcept {
@@ -448,10 +448,10 @@ ThreadPcre2Scratch &pcre2_scratch() {
 } // namespace
 
 void SimpleDomainIndex::build(std::vector<EntryInput> entries) {
-  arena_.clear();
-  rules_.clear();
-  ctrl_.clear();
+  records_.clear();
+  tags_.clear();
   slots_.clear();
+  rule_count_ = 0;
 
   if (entries.empty()) {
     return;
@@ -460,94 +460,102 @@ void SimpleDomainIndex::build(std::vector<EntryInput> entries) {
   std::ranges::sort(entries, [](const EntryInput &a, const EntryInput &b) { return a.domain < b.domain; });
 
   std::size_t unique_domains = 0;
-  std::size_t total_chars = 0;
+  std::size_t estimated_record_bytes = 0;
   for (std::size_t i = 0; i < entries.size(); ++i) {
     if (i == 0 || entries[i].domain != entries[i - 1].domain) {
       ++unique_domains;
-      total_chars += entries[i].domain.size();
+      estimated_record_bytes += 2U + std::min<std::size_t>(entries[i].domain.size(), 255U);
     }
+    estimated_record_bytes += 8U + (entries[i].rule.modifier_idx != kNoModifierIdx ? 4U : 0U);
   }
 
-  // Tight ~75% load factor flat SoA table with 8-byte SWAR control groups (no power-of-2 rounding waste).
-  const std::size_t min_slots = ((unique_domains * 4U) / 3U) + 8U;
-  const std::size_t num_groups = std::max<std::size_t>(2, (min_slots + 7U) / 8U);
-  const std::size_t table_cap = num_groups * 8U;
-  ctrl_.assign(table_cap, 0U);
-  slots_.assign(table_cap, Slot{});
-  arena_.reserve(total_chars);
-  rules_.reserve(entries.size());
+  // Tight ~75% load factor flat SoA table: 2B tags (1/65535 FP) + 4B record_off slots = 6 B/slot.
+  const std::size_t table_cap = std::max<std::size_t>(16, ((unique_domains * 4U) / 3U) + 1U);
+  tags_.assign(table_cap, 0U);
+  slots_.assign(table_cap, kNoRecordOffset);
+  records_.reserve(estimated_record_bytes + 64U);
+
+  const auto append_bytes = [&](const void *src, std::size_t n) {
+    const auto *b = static_cast<const char *>(src);
+    records_.insert(records_.end(), b, b + n);
+  };
 
   std::size_t i = 0;
   while (i < entries.size()) {
     const std::string_view dom = entries[i].domain;
-    const auto name_off = static_cast<std::uint32_t>(arena_.size());
-    const auto name_len = static_cast<std::uint32_t>(std::min<std::size_t>(dom.size(), 255U));
-    arena_.insert(arena_.end(), dom.begin(), dom.begin() + static_cast<std::ptrdiff_t>(name_len));
-
-    const auto rule_start = static_cast<std::uint32_t>(rules_.size());
+    const std::size_t group_start = i;
     while (i < entries.size() && entries[i].domain == dom) {
-      rules_.push_back(entries[i].rule);
       ++i;
     }
-    const auto rule_count = std::min<std::uint32_t>(static_cast<std::uint32_t>(rules_.size()) - rule_start, 0xFFFFFFU);
+    const auto name_len = static_cast<std::uint8_t>(std::min<std::size_t>(dom.size(), 255U));
+    const auto count = static_cast<std::uint32_t>(i - group_start);
+    if (records_.size() >= kNoRecordOffset) {
+      break;
+    }
+    const auto rec_off = static_cast<std::uint32_t>(records_.size());
+
+    records_.push_back(static_cast<char>(name_len));
+    records_.push_back(static_cast<char>(count >= 255U ? 255U : static_cast<std::uint8_t>(count)));
+    records_.insert(records_.end(), dom.begin(), dom.begin() + static_cast<std::ptrdiff_t>(name_len));
+    if (count >= 255U) {
+      append_bytes(&count, sizeof(count));
+    }
+
+    for (std::size_t j = group_start; j < i; ++j) {
+      const Tier1Rule &r = entries[j].rule;
+      const auto file_off = static_cast<std::uint32_t>(r.file_offset);
+      const bool has_mod = (r.modifier_idx != kNoModifierIdx);
+      const auto packed_flags =
+          static_cast<std::uint16_t>(r.flags | (has_mod ? kTier1FlagHasModIdx : std::uint16_t{0}));
+      append_bytes(&file_off, sizeof(file_off));
+      append_bytes(&r.list_idx, sizeof(r.list_idx));
+      append_bytes(&packed_flags, sizeof(packed_flags));
+      if (has_mod) {
+        append_bytes(&r.modifier_idx, sizeof(r.modifier_idx));
+      }
+      ++rule_count_;
+    }
 
     const std::uint64_t h = NXDROP_TU::hash_domain(dom.substr(0, name_len));
-    const std::uint8_t tag = NXDROP_TU::h2_tag(h);
-    std::size_t slot = NXDROP_TU::fast_range(h, num_groups) * 8U;
-    while (ctrl_[slot] != 0U) {
+    const std::uint16_t tag = NXDROP_TU::h2_tag16(h);
+    std::size_t slot = NXDROP_TU::fast_range(h, table_cap);
+    while (tags_[slot] != 0U) {
       if (++slot == table_cap) [[unlikely]] {
         slot = 0;
       }
     }
-    ctrl_[slot] = tag;
-    slots_[slot] = Slot{
-        .name_off = name_off,
-        .rule_start = rule_start,
-        .len_and_count = name_len | (rule_count << 8U),
-    };
+    tags_[slot] = tag;
+    slots_[slot] = rec_off;
   }
 }
 
-std::span<const Tier1Rule> SimpleDomainIndex::find(std::string_view domain) const noexcept {
-  const std::size_t cap = ctrl_.size();
+std::uint32_t SimpleDomainIndex::find_record(std::string_view domain) const noexcept {
+  const std::size_t cap = tags_.size();
   if (cap == 0 || domain.empty() || domain.size() > 255U) {
-    return {};
+    return kNoRecordOffset;
   }
-  constexpr std::uint64_t kOnes = 0x0101010101010101ULL;
-  constexpr std::uint64_t kHighs = 0x8080808080808080ULL;
-
   const std::uint64_t h = NXDROP_TU::hash_domain(domain);
-  const std::uint8_t tag = NXDROP_TU::h2_tag(h);
-  const std::uint64_t tag_broadcast = kOnes * static_cast<std::uint64_t>(tag);
-  std::size_t group = NXDROP_TU::fast_range(h, cap >> 3U) << 3U;
+  const std::uint16_t tag = NXDROP_TU::h2_tag16(h);
+  std::size_t slot = NXDROP_TU::fast_range(h, cap);
 
   while (true) {
-    std::uint64_t word = 0;
-    std::memcpy(&word, ctrl_.data() + group, sizeof(word));
-
-    const std::uint64_t x = word ^ tag_broadcast;
-    std::uint64_t match_mask = (x - kOnes) & ~x & kHighs;
-    while (match_mask != 0ULL) {
-      const std::size_t raw_lane = static_cast<std::size_t>(std::countr_zero(match_mask)) >> 3U;
-      const std::size_t lane = (std::endian::native == std::endian::big) ? (7U - raw_lane) : raw_lane;
-      const Slot &s = slots_[group + lane];
-      if (s.name_len() == domain.size()) {
-        const std::string_view stored(arena_.data() + s.name_off, s.name_len());
+    const std::uint16_t t = tags_[slot];
+    if (t == 0U) [[likely]] {
+      return kNoRecordOffset;
+    }
+    if (t == tag) [[unlikely]] {
+      const std::uint32_t rec_off = slots_[slot];
+      const char *rec = records_.data() + rec_off;
+      const auto name_len = static_cast<std::uint8_t>(rec[0]);
+      if (name_len == domain.size()) {
+        const std::string_view stored(rec + 2, name_len);
         if (stored == domain) {
-          return {rules_.data() + s.rule_start, s.rule_count()};
+          return rec_off;
         }
       }
-      match_mask &= match_mask - 1ULL;
     }
-
-    const std::uint64_t empty_mask = (word - kOnes) & ~word & kHighs;
-    if (empty_mask != 0ULL) [[likely]] {
-      return {};
-    }
-
-    group += 8U;
-    if (group == cap) [[unlikely]] {
-      group = 0;
+    if (++slot == cap) [[unlikely]] {
+      slot = 0;
     }
   }
 }
@@ -854,16 +862,17 @@ void match_tier1(const RuleSnapshot &snap, const MatchQuery &query, std::string_
   bool is_exact = true;
   while (pos < norm_qname.size()) {
     const std::string_view suffix = norm_qname.substr(pos);
-    for (const Tier1Rule &r : snap.tier1_domains.find(suffix)) {
+    snap.tier1_domains.for_each_rule(suffix, [&](const Tier1Rule &r) noexcept {
       if (r.exact_only() && !is_exact) {
-        continue;
+        return true;
       }
-      const auto rule_flags =
-          static_cast<std::uint16_t>(r.flags & static_cast<std::uint16_t>(~static_cast<unsigned>(kTier1FlagExactOnly)));
+      const auto rule_flags = static_cast<std::uint16_t>(
+          r.flags & static_cast<std::uint16_t>(~static_cast<unsigned>(kTier1InternalFlagsMask)));
       consider_rule(best, r.list_idx, r.file_offset, rule_flags, r.modifier_idx, snap.modifiers, query, norm_qname);
-      if (best.priority == MatchPriority::ImportantAllow) {
-        return;
-      }
+      return best.priority != MatchPriority::ImportantAllow;
+    });
+    if (best.priority == MatchPriority::ImportantAllow) {
+      return;
     }
     const std::size_t dot = norm_qname.find('.', pos);
     if (dot == std::string_view::npos) {

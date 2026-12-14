@@ -5,6 +5,7 @@
 #include <common/Result.hpp>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <optional>
 #include <rules/BinaryFuseFilter.hpp>
@@ -24,7 +25,9 @@ inline constexpr std::uint32_t kNoModifierIdx = 0xFFFFFFFFU;
 inline constexpr std::size_t kShortcutWidth = 6;
 inline constexpr std::uint32_t kDefaultPcre2MatchLimit = 10000;
 inline constexpr std::uint32_t kDefaultPcre2DepthLimit = 1000;
+inline constexpr std::uint16_t kTier1FlagHasModIdx = 1U << 14U;
 inline constexpr std::uint16_t kTier1FlagExactOnly = 1U << 15U;
+inline constexpr std::uint16_t kTier1InternalFlagsMask = kTier1FlagHasModIdx | kTier1FlagExactOnly;
 
 enum class MatchAction : std::uint8_t {
   Allow = 0,
@@ -60,15 +63,7 @@ static_assert(sizeof(Tier1Rule) == 16);
 
 class SimpleDomainIndex {
 public:
-  struct Slot {
-    std::uint32_t name_off{0};
-    std::uint32_t rule_start{0};
-    std::uint32_t len_and_count{0}; // low 8 bits: name_len (<=255), high 24 bits: rule_count
-
-    [[nodiscard]] constexpr std::uint32_t name_len() const noexcept { return len_and_count & 0xFFU; }
-    [[nodiscard]] constexpr std::uint32_t rule_count() const noexcept { return len_and_count >> 8U; }
-  };
-  static_assert(sizeof(Slot) == 12);
+  static constexpr std::uint32_t kNoRecordOffset = 0xFFFFFFFFU;
 
   struct EntryInput {
     std::string_view domain;
@@ -77,17 +72,59 @@ public:
 
   void build(std::vector<EntryInput> entries);
 
-  [[nodiscard]] std::span<const Tier1Rule> find(std::string_view domain) const noexcept;
-  [[nodiscard]] bool empty() const noexcept { return rules_.empty(); }
-  [[nodiscard]] std::size_t rule_count() const noexcept { return rules_.size(); }
-  [[nodiscard]] std::size_t arena_bytes() const noexcept { return arena_.size(); }
-  [[nodiscard]] std::size_t table_bytes() const noexcept { return ctrl_.size() + (slots_.size() * sizeof(Slot)); }
+  [[nodiscard]] std::uint32_t find_record(std::string_view domain) const noexcept;
+
+  template <typename Fn> void for_each_rule(std::string_view domain, Fn &&fn) const noexcept {
+    const std::uint32_t rec_off = find_record(domain);
+    if (rec_off == kNoRecordOffset) {
+      return;
+    }
+    const char *p = records_.data() + rec_off;
+    const auto name_len = static_cast<std::uint8_t>(p[0]);
+    const auto raw_count = static_cast<std::uint8_t>(p[1]);
+    p += 2U + name_len;
+    std::uint32_t count = raw_count;
+    if (raw_count == 255U) [[unlikely]] {
+      std::memcpy(&count, p, sizeof(count));
+      p += sizeof(count);
+    }
+    for (std::uint32_t i = 0; i < count; ++i) {
+      std::uint32_t file_off = 0;
+      std::uint16_t list_idx = 0;
+      std::uint16_t flags = 0;
+      std::memcpy(&file_off, p, sizeof(file_off));
+      std::memcpy(&list_idx, p + 4, sizeof(list_idx));
+      std::memcpy(&flags, p + 6, sizeof(flags));
+      p += 8;
+      std::uint32_t mod_idx = kNoModifierIdx;
+      if ((flags & kTier1FlagHasModIdx) != 0U) [[unlikely]] {
+        std::memcpy(&mod_idx, p, sizeof(mod_idx));
+        p += sizeof(mod_idx);
+      }
+      const Tier1Rule r{
+          .file_offset = file_off,
+          .modifier_idx = mod_idx,
+          .list_idx = list_idx,
+          .flags = flags,
+      };
+      if (!fn(r)) {
+        return;
+      }
+    }
+  }
+
+  [[nodiscard]] bool empty() const noexcept { return rule_count_ == 0; }
+  [[nodiscard]] std::size_t rule_count() const noexcept { return rule_count_; }
+  [[nodiscard]] std::size_t arena_bytes() const noexcept { return records_.size(); }
+  [[nodiscard]] std::size_t table_bytes() const noexcept {
+    return (tags_.size() * sizeof(std::uint16_t)) + (slots_.size() * sizeof(std::uint32_t));
+  }
 
 private:
-  std::vector<char> arena_;
-  std::vector<Tier1Rule> rules_;
-  std::vector<std::uint8_t> ctrl_;
-  std::vector<Slot> slots_;
+  std::vector<char> records_;
+  std::vector<std::uint16_t> tags_;
+  std::vector<std::uint32_t> slots_;
+  std::size_t rule_count_{0};
 };
 
 class ShortcutPrefilter {
