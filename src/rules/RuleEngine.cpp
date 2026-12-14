@@ -82,8 +82,8 @@ std::uint64_t hash_domain(std::string_view sv) noexcept {
   return wymix(kSeed1 ^ len, wymix(a ^ kSeed1, b ^ seed ^ kSeed2));
 }
 
-std::size_t fast_range(std::uint64_t h, std::size_t cap) noexcept {
-  return static_cast<std::size_t>((static_cast<unsigned __int128>(h) * static_cast<unsigned __int128>(cap)) >> 64U);
+std::size_t fast_range32(std::uint32_t h_lo, std::size_t cap) noexcept {
+  return static_cast<std::size_t>((static_cast<std::uint64_t>(h_lo) * static_cast<std::uint64_t>(cap)) >> 32U);
 }
 
 std::uint16_t h2_tag16(std::uint64_t h) noexcept {
@@ -469,8 +469,8 @@ void SimpleDomainIndex::build(std::vector<EntryInput> entries) {
     estimated_record_bytes += 8U + (entries[i].rule.modifier_idx != kNoModifierIdx ? 4U : 0U);
   }
 
-  // Tight ~75% load factor flat SoA table: 2B tags (1/65535 FP) + 4B record_off slots = 6 B/slot.
-  const std::size_t table_cap = std::max<std::size_t>(16, ((unique_domains * 4U) / 3U) + 1U);
+  // 50% load factor flat SoA table: 2B tags (1/65535 FP) + 4B record_off slots = 6 B/slot.
+  const std::size_t table_cap = std::max<std::size_t>(16, (unique_domains * 2U) + 1U);
   tags_.assign(table_cap, 0U);
   slots_.assign(table_cap, kNoRecordOffset);
   records_.reserve(estimated_record_bytes + 64U);
@@ -518,7 +518,7 @@ void SimpleDomainIndex::build(std::vector<EntryInput> entries) {
 
     const std::uint64_t h = NXDROP_TU::hash_domain(dom.substr(0, name_len));
     const std::uint16_t tag = NXDROP_TU::h2_tag16(h);
-    std::size_t slot = NXDROP_TU::fast_range(h, table_cap);
+    std::size_t slot = NXDROP_TU::fast_range32(static_cast<std::uint32_t>(h), table_cap);
     while (tags_[slot] != 0U) {
       if (++slot == table_cap) [[unlikely]] {
         slot = 0;
@@ -536,7 +536,7 @@ std::uint32_t SimpleDomainIndex::find_record(std::string_view domain) const noex
   }
   const std::uint64_t h = NXDROP_TU::hash_domain(domain);
   const std::uint16_t tag = NXDROP_TU::h2_tag16(h);
-  std::size_t slot = NXDROP_TU::fast_range(h, cap);
+  std::size_t slot = NXDROP_TU::fast_range32(static_cast<std::uint32_t>(h), cap);
 
   while (true) {
     const std::uint16_t t = tags_[slot];
