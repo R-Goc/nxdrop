@@ -36,5 +36,17 @@ endif()
 
 target_compile_options(nxdrop_bench PRIVATE -Wall -Wextra)
 
+add_executable(nxdrop_bench_net
+    BenchNet.cpp
+)
+target_link_libraries(nxdrop_bench_net PRIVATE nxdrop_core)
+target_precompile_headers(nxdrop_bench_net PRIVATE ${CMAKE_SOURCE_DIR}/src/Pch.hpp)
+
+if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+    target_compile_options(nxdrop_bench_net PRIVATE "SHELL:-Xclang -fno-pch-timestamp")
+endif()
+
+target_compile_options(nxdrop_bench_net PRIVATE -Wall -Wextra)
+
 include(Catch)
 catch_discover_tests(nxdrop_tests)

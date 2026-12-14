@@ -37,6 +37,9 @@ struct FileReadReq {
   std::uint64_t user_data{0};
 };
 
+inline constexpr std::uint32_t kCompletionFlagBuffer = 1U << 0U;
+inline constexpr std::uint32_t kCompletionFlagMore = 1U << 1U;
+
 struct Completion {
   std::uint64_t user_data{0};
   std::int32_t res{0};
@@ -48,6 +51,7 @@ struct IoBackendConfig {
   std::uint32_t max_files{1024};
   std::uint32_t queue_depth{256};
   std::uint32_t disk_io_threads{2};
+  std::uint32_t batch_size{64};
   bool prefer_io_uring{true};
 };
 
@@ -58,6 +62,8 @@ struct IoBackend {
   Status (*register_buf_ring)(void *ctx, std::uint16_t bgid, std::span<std::byte> storage, std::uint32_t buf_size,
                               std::uint32_t count) = nullptr;
   Status (*return_buf)(void *ctx, std::uint16_t bgid, std::uint16_t buf_id) = nullptr;
+  bool (*decode_multishot_recv)(void *ctx, std::uint16_t bgid, std::uint16_t buf_id, std::int32_t res,
+                                SocketAddr *peer_out, std::span<const std::byte> *payload_out) = nullptr;
   Status (*submit_read_batch)(void *ctx, std::span<const FileReadReq> reqs) = nullptr;
   Status (*submit_recvfrom)(void *ctx, FileHandle sock, BufHandle buf, SocketAddr *peer_out,
                             std::uint64_t user_data) = nullptr;

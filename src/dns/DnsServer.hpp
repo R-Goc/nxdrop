@@ -19,7 +19,6 @@
 #include <span>
 #include <thread>
 #include <transport/EncryptedListener.hpp>
-#include <unordered_map>
 #include <vector>
 
 namespace nxdrop {
@@ -31,6 +30,7 @@ struct DnsServerConfig {
   IoBackendConfig io_config{};
   std::uint32_t buffer_count{64};
   std::uint32_t buffer_size{4096};
+  std::uint32_t batch_size{64};
   std::vector<EncryptedListenerConfig> encrypted_listeners{}; // NOLINT(readability-redundant-member-init)
   Metrics *metrics{nullptr};
   QueryLog *query_log{nullptr};
@@ -85,6 +85,7 @@ private:
   DnsServer() = default;
 
   [[nodiscard]] Status post_recv();
+  [[nodiscard]] Status handle_recv_completion(const Completion &c);
   [[nodiscard]] Status post_wakeup_recv();
   void notify_wakeup() const noexcept;
   void drain_completed_replies();
@@ -99,6 +100,8 @@ private:
 
   static constexpr std::uint64_t kRecvOpTag = 1;
   static constexpr std::uint64_t kWakeupOpTag = 2;
+  static constexpr std::uint64_t kSendTagBase = 16;
+  static constexpr std::uint16_t kRecvBufGroupId = 1;
 
   DnsServerConfig config_{};
   ResolverBackend resolver_{};
@@ -120,9 +123,12 @@ private:
   BufHandle recv_buf_{};
   SocketAddr recv_peer_{};
   bool recv_armed_{false};
+  bool use_multishot_recv_{false};
+  std::vector<std::byte> recv_ring_storage_;
+  std::vector<Completion> comp_buf_;
 
-  std::uint64_t next_send_tag_{3};
-  std::unordered_map<std::uint64_t, BufHandle> in_flight_sends_;
+  std::vector<BufHandle> in_flight_sends_;
+  std::vector<std::uint8_t> send_slot_active_;
   std::vector<std::unique_ptr<EncryptedListener>> encrypted_listeners_;
 
   std::mutex job_mu_;

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cerrno>
 #include <chrono>
 #include <cstring>
@@ -105,7 +106,12 @@ Result<std::unique_ptr<DnsServer>> DnsServer::create(const DnsServerConfig &conf
     return std::unexpected(bound_res.error());
   }
 
-  auto backend_res = select_io_backend(config.io_config);
+  const std::uint32_t effective_batch = std::max<std::uint32_t>(16U, config.batch_size);
+  IoBackendConfig io_cfg = config.io_config;
+  io_cfg.queue_depth = std::max<std::uint32_t>(io_cfg.queue_depth, effective_batch * 4U);
+  io_cfg.batch_size = effective_batch;
+
+  auto backend_res = select_io_backend(io_cfg);
   if (!backend_res) {
     ::close(sock_fd);
     cleanup_resolver();
@@ -113,7 +119,8 @@ Result<std::unique_ptr<DnsServer>> DnsServer::create(const DnsServerConfig &conf
   }
   const IoBackend backend = *backend_res;
 
-  auto pool_res = BufferPool::create(config.buffer_count, config.buffer_size);
+  const std::uint32_t effective_buf_count = std::max<std::uint32_t>(config.buffer_count, (effective_batch * 2U) + 16U);
+  auto pool_res = BufferPool::create(effective_buf_count, config.buffer_size);
   if (!pool_res) {
     backend.destroy(backend.ctx);
     ::close(sock_fd);
@@ -191,6 +198,24 @@ Result<std::unique_ptr<DnsServer>> DnsServer::create(const DnsServerConfig &conf
   server->wakeup_buf_ = *wakeup_buf_res;
   server->wakeup_buf_.len = 64;
   server->recv_buf_ = *recv_buf_res;
+  server->in_flight_sends_.resize(effective_buf_count);
+  server->send_slot_active_.assign(effective_buf_count, 0);
+  server->comp_buf_.resize(static_cast<std::size_t>(effective_batch) * 2U);
+
+  if (backend.decode_multishot_recv != nullptr && backend.register_buf_ring != nullptr &&
+      backend.submit_recv_multishot != nullptr && backend.return_buf != nullptr) {
+    const std::uint32_t ring_count = std::bit_ceil(std::max<std::uint32_t>(256U, effective_batch * 4U));
+    constexpr std::uint32_t kRingBufSize = 4096U;
+    server->recv_ring_storage_.resize(static_cast<std::size_t>(ring_count) * kRingBufSize);
+    if (const auto reg_ring = backend.register_buf_ring(backend.ctx, kRecvBufGroupId, server->recv_ring_storage_,
+                                                        kRingBufSize, ring_count);
+        reg_ring.has_value()) {
+      server->use_multishot_recv_ = true;
+    } else {
+      server->recv_ring_storage_.clear();
+      server->recv_ring_storage_.shrink_to_fit();
+    }
+  }
 
   if (const auto st = server->post_recv(); !st) {
     return std::unexpected(st.error());
@@ -254,6 +279,13 @@ DnsServer::~DnsServer() {
 
 Status DnsServer::post_recv() {
   if (recv_armed_) {
+    return {};
+  }
+  if (use_multishot_recv_) {
+    if (const auto st = backend_.submit_recv_multishot(backend_.ctx, sock_handle_, kRecvBufGroupId, kRecvOpTag); !st) {
+      return st;
+    }
+    recv_armed_ = true;
     return {};
   }
   if (const auto st = backend_.submit_recvfrom(backend_.ctx, sock_handle_, recv_buf_, &recv_peer_, kRecvOpTag); !st) {
@@ -341,10 +373,12 @@ void DnsServer::send_reply(std::span<const std::byte> reply_wire, const SocketAd
   const auto dst = pool_.resolve(send_buf);
   std::memcpy(dst.data(), reply_wire.data(), reply_wire.size());
 
-  const std::uint64_t tag = next_send_tag_++;
-  in_flight_sends_.emplace(tag, send_buf);
+  const std::uint32_t slot = send_buf.buf_index;
+  const std::uint64_t tag = kSendTagBase + slot;
+  in_flight_sends_[slot] = send_buf;
+  send_slot_active_[slot] = 1;
   if (const auto st = backend_.submit_sendto(backend_.ctx, sock_handle_, send_buf, peer, tag); !st) {
-    in_flight_sends_.erase(tag);
+    send_slot_active_[slot] = 0;
     [[maybe_unused]] const auto rel = pool_.release(send_buf);
   }
 }
@@ -533,26 +567,45 @@ void DnsServer::handle_query(std::span<const std::byte> query_wire, const Socket
   job_cv_.notify_one();
 }
 
+Status DnsServer::handle_recv_completion(const Completion &c) {
+  if (use_multishot_recv_) {
+    if (c.res > 0 && (c.flags & kCompletionFlagBuffer) != 0U) {
+      SocketAddr peer{};
+      std::span<const std::byte> wire{};
+      if (backend_.decode_multishot_recv(backend_.ctx, kRecvBufGroupId, c.buf_id, c.res, &peer, &wire)) {
+        handle_query(wire, peer);
+      }
+      [[maybe_unused]] const auto ret = backend_.return_buf(backend_.ctx, kRecvBufGroupId, c.buf_id);
+    }
+    if ((c.flags & kCompletionFlagMore) == 0U) {
+      recv_armed_ = false;
+      return post_recv();
+    }
+    return {};
+  }
+
+  recv_armed_ = false;
+  if (c.res > 0) {
+    const auto packet_len = static_cast<std::size_t>(c.res);
+    const auto wire = pool_.resolve(recv_buf_).first(packet_len);
+    const SocketAddr peer = recv_peer_;
+    handle_query(wire, peer);
+  }
+  return post_recv();
+}
+
 Status DnsServer::poll_once(int timeout_ms) {
   drain_completed_replies();
 
-  std::array<Completion, 16> comps{};
-  const auto polled = backend_.poll_completions(backend_.ctx, comps, timeout_ms);
+  const auto polled = backend_.poll_completions(backend_.ctx, comp_buf_, timeout_ms);
   if (!polled) {
     return std::unexpected(polled.error());
   }
 
   for (std::size_t i = 0; i < *polled; ++i) {
-    const Completion &c = comps[i];
+    const Completion &c = comp_buf_[i];
     if (c.user_data == kRecvOpTag) {
-      recv_armed_ = false;
-      if (c.res > 0) {
-        const auto packet_len = static_cast<std::size_t>(c.res);
-        const auto wire = pool_.resolve(recv_buf_).first(packet_len);
-        const SocketAddr peer = recv_peer_;
-        handle_query(wire, peer);
-      }
-      if (const auto st = post_recv(); !st) {
+      if (const auto st = handle_recv_completion(c); !st) {
         return st;
       }
     } else if (c.user_data == kWakeupOpTag) {
@@ -561,9 +614,12 @@ Status DnsServer::poll_once(int timeout_ms) {
       if (const auto st = post_wakeup_recv(); !st) {
         return st;
       }
-    } else if (const auto it = in_flight_sends_.find(c.user_data); it != in_flight_sends_.end()) {
-      [[maybe_unused]] const auto rel = pool_.release(it->second);
-      in_flight_sends_.erase(it);
+    } else if (c.user_data >= kSendTagBase) {
+      const auto slot = static_cast<std::size_t>(c.user_data - kSendTagBase);
+      if (slot < send_slot_active_.size() && send_slot_active_[slot] != 0) {
+        send_slot_active_[slot] = 0;
+        [[maybe_unused]] const auto rel = pool_.release(in_flight_sends_[slot]);
+      }
     }
   }
 
