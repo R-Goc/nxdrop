@@ -640,6 +640,11 @@ Result<IoBackend> try_create_io_uring_backend(const IoBackendConfig &config) {
         Error{.code = ErrorCode::NotSupported, .sys_errno = -rc, .message = "io_uring_queue_init failed"});
   }
   ctx->ring_initialized = true;
+#ifdef IORING_FEAT_NO_IOWAIT
+  if ((ctx->ring.features & IORING_FEAT_NO_IOWAIT) != 0U) {
+    (void)io_uring_set_iowait(&ctx->ring, false);
+  }
+#endif
 
   const std::size_t max_op_slots = std::max<std::size_t>(1024U, static_cast<std::size_t>(config.queue_depth) * 2U);
   ctx->op_slots.resize(max_op_slots);
