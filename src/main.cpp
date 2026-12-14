@@ -163,6 +163,39 @@ public:
     return reload_locked();
   }
 
+  [[nodiscard]] nxdrop::Status remove_custom_rule(std::string_view rule) {
+    const std::scoped_lock lock(mu_);
+    const auto it = std::ranges::find(custom_rules_, rule);
+    if (it == custom_rules_.end()) {
+      return std::unexpected(
+          nxdrop::Error{.code = nxdrop::ErrorCode::NotFound, .sys_errno = 0, .message = "custom rule not found"});
+    }
+    custom_rules_.erase(it);
+    return reload_locked();
+  }
+
+  [[nodiscard]] nxdrop::Status set_rules(std::vector<nxdrop::FilterListConfig> lists,
+                                         std::vector<std::string> custom_rules) {
+    const std::scoped_lock lock(mu_);
+    lists_ = std::move(lists);
+    custom_rules_ = std::move(custom_rules);
+    return reload_locked();
+  }
+
+  [[nodiscard]] nxdrop::RulesOverview overview() const {
+    const std::scoped_lock lock(mu_);
+    nxdrop::RulesOverview out;
+    out.lists = lists_;
+    out.custom_rules = custom_rules_;
+    if (store_ != nullptr) {
+      if (const auto snap = store_->load(); snap != nullptr) {
+        out.generation = snap->generation;
+        out.rule_count = snap->rule_count;
+      }
+    }
+    return out;
+  }
+
 private:
   [[nodiscard]] nxdrop::Status reload_locked() {
     nxdrop::RuleCompiler compiler;
@@ -207,7 +240,7 @@ private:
     return {};
   }
 
-  std::mutex mu_;
+  mutable std::mutex mu_;
   std::vector<nxdrop::FilterListConfig> lists_;
   std::vector<std::string> custom_rules_;
   nxdrop::RuleStore *store_{nullptr};
@@ -215,9 +248,190 @@ private:
   std::uint64_t generation_{0};
 };
 
+[[nodiscard]] bool server_config_equal(const nxdrop::ServerConfig &a, const nxdrop::ServerConfig &b) noexcept {
+  return a.listen_udp == b.listen_udp && a.workers == b.workers && a.reuse_port == b.reuse_port &&
+         a.block_mode == b.block_mode && a.tls_cert == b.tls_cert && a.tls_key == b.tls_key &&
+         a.listen_tcp == b.listen_tcp && a.listen_dot == b.listen_dot && a.listen_doh == b.listen_doh &&
+         a.listen_doq == b.listen_doq && a.listen_doh3 == b.listen_doh3;
+}
+
+[[nodiscard]] bool endpoints_equal(const std::vector<nxdrop::UpstreamEndpoint> &a,
+                                   const std::vector<nxdrop::UpstreamEndpoint> &b) {
+  if (a.size() != b.size()) {
+    return false;
+  }
+  for (std::size_t i = 0; i < a.size(); ++i) {
+    if (nxdrop::format_upstream_url(a[i]) != nxdrop::format_upstream_url(b[i])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+[[nodiscard]] bool conditional_rules_equal(const std::vector<nxdrop::ConditionalRule> &a,
+                                           const std::vector<nxdrop::ConditionalRule> &b) {
+  if (a.size() != b.size()) {
+    return false;
+  }
+  for (std::size_t i = 0; i < a.size(); ++i) {
+    if (a[i].domain_suffix != b[i].domain_suffix || !endpoints_equal(a[i].upstreams, b[i].upstreams)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+[[nodiscard]] bool cache_config_equal(const nxdrop::DnsCacheConfig &a, const nxdrop::DnsCacheConfig &b) noexcept {
+  return a.shard_count == b.shard_count && a.max_entries_per_shard == b.max_entries_per_shard &&
+         a.stale_grace_secs == b.stale_grace_secs && a.stale_reply_ttl_secs == b.stale_reply_ttl_secs &&
+         a.max_ttl_secs == b.max_ttl_secs;
+}
+
+[[nodiscard]] bool filter_lists_equal(const std::vector<nxdrop::FilterListConfig> &a,
+                                      const std::vector<nxdrop::FilterListConfig> &b) noexcept {
+  if (a.size() != b.size()) {
+    return false;
+  }
+  for (std::size_t i = 0; i < a.size(); ++i) {
+    if (a[i].name != b[i].name || a[i].path != b[i].path || a[i].url != b[i].url) {
+      return false;
+    }
+  }
+  return true;
+}
+
+[[nodiscard]] bool clients_equal(const std::vector<nxdrop::StaticClientConfig> &a,
+                                 const std::vector<nxdrop::StaticClientConfig> &b) noexcept {
+  if (a.size() != b.size()) {
+    return false;
+  }
+  for (std::size_t i = 0; i < a.size(); ++i) {
+    if (a[i].name != b[i].name || a[i].ips != b[i].ips || a[i].cidrs != b[i].cidrs || a[i].tags != b[i].tags) {
+      return false;
+    }
+  }
+  return true;
+}
+
+[[nodiscard]] bool admin_config_equal(const nxdrop::AdminConfig &a, const nxdrop::AdminConfig &b) noexcept {
+  return a.enabled == b.enabled && a.listen == b.listen && a.auth_token == b.auth_token;
+}
+
+class ConfigManager {
+public:
+  ConfigManager(nxdrop::NxdropConfig initial_cfg, std::string config_path, nxdrop::ForwardingResolver *resolver,
+                RuleManager *rule_manager, nxdrop::RuleStore *rule_store)
+      : current_(std::move(initial_cfg)), config_path_(std::move(config_path)), resolver_(resolver),
+        rule_manager_(rule_manager), rule_store_(rule_store) {}
+
+  [[nodiscard]] nxdrop::ConfigSnapshot snapshot() const {
+    const std::scoped_lock lock(mu_);
+    nxdrop::NxdropConfig cfg = current_;
+    if (resolver_ != nullptr) {
+      cfg.upstreams.policy = resolver_->policy();
+    }
+    if (rule_manager_ != nullptr) {
+      const nxdrop::RulesOverview ov = rule_manager_->overview();
+      cfg.rules.lists = ov.lists;
+      cfg.rules.custom_rules = ov.custom_rules;
+    }
+    return nxdrop::ConfigSnapshot{
+        .config = std::move(cfg),
+        .config_path = config_path_,
+        .writable = !config_path_.empty(),
+    };
+  }
+
+  [[nodiscard]] nxdrop::Result<nxdrop::ConfigSaveResult> save(std::string_view toml_text) {
+    auto parsed_res = nxdrop::load_config_from_string(toml_text);
+    if (!parsed_res) {
+      return std::unexpected(parsed_res.error());
+    }
+    nxdrop::NxdropConfig next_cfg = std::move(*parsed_res);
+
+    if (next_cfg.upstreams.servers.empty()) {
+      return std::unexpected(nxdrop::Error{.code = nxdrop::ErrorCode::InvalidArgument,
+                                           .sys_errno = 0,
+                                           .message = "upstreams.servers must not be empty"});
+    }
+    {
+      nxdrop::ClientRegistry test_reg;
+      if (const auto st = populate_clients(next_cfg, test_reg); !st) {
+        return std::unexpected(st.error());
+      }
+    }
+    if (const auto enc = build_encrypted_listeners(next_cfg.server); !enc) {
+      return std::unexpected(enc.error());
+    }
+
+    const std::scoped_lock lock(mu_);
+    bool preserved_auth_token = false;
+    if (next_cfg.admin.auth_token.empty() && !current_.admin.auth_token.empty()) {
+      next_cfg.admin.auth_token = current_.admin.auth_token;
+      preserved_auth_token = true;
+    }
+
+    if (!config_path_.empty()) {
+      const std::string to_write =
+          preserved_auth_token ? nxdrop::serialize_config_to_toml(next_cfg) : std::string(toml_text);
+      if (const auto st = nxdrop::save_config_to_file(config_path_, to_write); !st) {
+        return std::unexpected(st.error());
+      }
+    }
+
+    const bool restart_required =
+        !server_config_equal(current_.server, next_cfg.server) ||
+        current_.upstreams.timeout_ms != next_cfg.upstreams.timeout_ms ||
+        !endpoints_equal(current_.upstreams.servers, next_cfg.upstreams.servers) ||
+        !conditional_rules_equal(current_.upstreams.conditional, next_cfg.upstreams.conditional) ||
+        !cache_config_equal(current_.cache, next_cfg.cache) || !clients_equal(current_.clients, next_cfg.clients) ||
+        current_.rules.dhcp_leases_path != next_cfg.rules.dhcp_leases_path ||
+        !admin_config_equal(current_.admin, next_cfg.admin);
+
+    const bool rules_changed = !filter_lists_equal(current_.rules.lists, next_cfg.rules.lists) ||
+                               current_.rules.custom_rules != next_cfg.rules.custom_rules;
+
+    if (resolver_ != nullptr) {
+      resolver_->set_policy(next_cfg.upstreams.policy);
+    }
+
+    bool reloaded_rules = false;
+    if (rules_changed && rule_manager_ != nullptr) {
+      if (const auto st = rule_manager_->set_rules(next_cfg.rules.lists, next_cfg.rules.custom_rules); !st) {
+        return std::unexpected(st.error());
+      }
+      reloaded_rules = true;
+    }
+
+    current_ = std::move(next_cfg);
+
+    nxdrop::ConfigSaveResult out{
+        .restart_required = restart_required,
+        .reloaded_rules = reloaded_rules,
+        .generation = 0,
+        .rule_count = 0,
+    };
+    if (rule_store_ != nullptr) {
+      if (const auto snap = rule_store_->load(); snap != nullptr) {
+        out.generation = snap->generation;
+        out.rule_count = snap->rule_count;
+      }
+    }
+    return out;
+  }
+
+private:
+  mutable std::mutex mu_;
+  nxdrop::NxdropConfig current_;
+  std::string config_path_;
+  nxdrop::ForwardingResolver *resolver_{nullptr};
+  RuleManager *rule_manager_{nullptr};
+  nxdrop::RuleStore *rule_store_{nullptr};
+};
+
 void print_usage() { std::println("Usage: nxdrop [--config <path>] [--validate-config] [--check-backend] [--help]"); }
 
-int run_daemon(const nxdrop::NxdropConfig &cfg) {
+int run_daemon(const nxdrop::NxdropConfig &cfg, const std::string &config_path) {
   if (cfg.upstreams.servers.empty()) {
     std::println(stderr, "nxdrop: at least one upstream server must be configured in [upstreams].servers");
     return 1;
@@ -274,6 +488,7 @@ int run_daemon(const nxdrop::NxdropConfig &cfg) {
 
   nxdrop::Metrics metrics(worker_count);
   nxdrop::QueryLog query_log;
+  ConfigManager config_manager(cfg, config_path, resolver.get(), &rule_manager, &rule_store);
 
   std::unique_ptr<nxdrop::AdminServer> admin_server;
   if (cfg.admin.enabled) {
@@ -293,6 +508,10 @@ int run_daemon(const nxdrop::NxdropConfig &cfg) {
         .resolver = resolver.get(),
         .on_reload = [&rule_manager] { return rule_manager.reload(); },
         .on_add_rule = [&rule_manager](std::string_view rule) { return rule_manager.add_custom_rule(rule); },
+        .on_get_config = [&config_manager] { return config_manager.snapshot(); },
+        .on_save_config = [&config_manager](std::string_view toml_text) { return config_manager.save(toml_text); },
+        .on_get_rules = [&rule_manager] { return rule_manager.overview(); },
+        .on_remove_rule = [&rule_manager](std::string_view rule) { return rule_manager.remove_custom_rule(rule); },
     });
     if (!admin_res) {
       std::println(stderr, "nxdrop: failed to create AdminServer: {}", admin_res.error().message);
@@ -437,7 +656,7 @@ int run(std::span<char *const> args) {
                    cfg_res->upstreams.servers.size(), cfg_res->rules.lists.size(), cfg_res->rules.custom_rules.size());
       return 0;
     }
-    return run_daemon(*cfg_res);
+    return run_daemon(*cfg_res, config_path);
   }
 
   if (validate_config) {

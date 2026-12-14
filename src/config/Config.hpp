@@ -84,6 +84,17 @@ struct NxdropConfig {
 }
 
 [[nodiscard]] std::optional<BlockMode> parse_block_mode(std::string_view text) noexcept;
+[[nodiscard]] constexpr std::string_view block_mode_name(BlockMode mode) noexcept {
+  switch (mode) {
+  case BlockMode::NullIp:
+    return "null_ip";
+  case BlockMode::NxDomain:
+    return "nxdomain";
+  case BlockMode::Refused:
+    return "refused";
+  }
+  return "null_ip";
+}
 
 [[nodiscard]] Result<std::pair<std::string, std::uint16_t>> split_host_port(std::string_view spec,
                                                                             std::uint16_t default_port = 0);
@@ -91,5 +102,8 @@ struct NxdropConfig {
 
 [[nodiscard]] Result<NxdropConfig> load_config_from_string(std::string_view toml_text);
 [[nodiscard]] Result<NxdropConfig> load_config_from_file(const std::string &path);
+[[nodiscard]] std::string serialize_config_to_toml(const NxdropConfig &cfg);
+[[nodiscard]] std::string format_config_json(const NxdropConfig &cfg, std::string_view config_path, bool writable);
+[[nodiscard]] Status save_config_to_file(const std::string &path, std::string_view toml_text);
 
 } // namespace nxdrop

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <common/Result.hpp>
+#include <config/Config.hpp>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -11,8 +12,29 @@
 #include <rules/RuleEngine.hpp>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace nxdrop {
+
+struct ConfigSnapshot {
+  NxdropConfig config{};
+  std::string config_path;
+  bool writable{false};
+};
+
+struct ConfigSaveResult {
+  bool restart_required{false};
+  bool reloaded_rules{false};
+  std::uint64_t generation{0};
+  std::uint32_t rule_count{0};
+};
+
+struct RulesOverview {
+  std::uint64_t generation{0};
+  std::uint32_t rule_count{0};
+  std::vector<FilterListConfig> lists;
+  std::vector<std::string> custom_rules;
+};
 
 struct AdminServerConfig {
   std::string listen_host{"127.0.0.1"};
@@ -25,8 +47,13 @@ struct AdminServerConfig {
   RuleStore *rule_store{nullptr};
   ForwardingResolver *resolver{nullptr};
 
-  std::function<Status()> on_reload;
-  std::function<Status(std::string_view)> on_add_rule;
+  std::function<Status()> on_reload{};                   // NOLINT(readability-redundant-member-init)
+  std::function<Status(std::string_view)> on_add_rule{}; // NOLINT(readability-redundant-member-init)
+  std::function<ConfigSnapshot()> on_get_config{};       // NOLINT(readability-redundant-member-init)
+  std::function<Result<ConfigSaveResult>(std::string_view)>
+      on_save_config{};                                     // NOLINT(readability-redundant-member-init)
+  std::function<RulesOverview()> on_get_rules{};            // NOLINT(readability-redundant-member-init)
+  std::function<Status(std::string_view)> on_remove_rule{}; // NOLINT(readability-redundant-member-init)
 };
 
 class AdminServer {

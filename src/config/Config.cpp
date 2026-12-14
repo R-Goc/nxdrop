@@ -1,12 +1,18 @@
 #include <config/Config.hpp>
 
+#include <atomic>
 #include <cctype>
 #include <cerrno>
 #include <charconv>
 #include <cstdio>
+#include <filesystem>
+#include <format>
 #include <fstream>
+#include <obs/QueryLog.hpp>
+#include <span>
 #include <sstream>
 #include <toml++/toml.hpp>
+#include <unistd.h>
 
 namespace nxdrop {
 namespace {
@@ -264,6 +270,192 @@ namespace NXDROP_TU {
   return {};
 }
 
+[[nodiscard]] std::string toml_quote_string(std::string_view input) {
+  std::string out;
+  out.reserve(input.size() + 2U);
+  out.push_back('"');
+  for (const unsigned char c : input) {
+    switch (c) {
+    case '"':
+      out += "\\\"";
+      break;
+    case '\\':
+      out += "\\\\";
+      break;
+    case '\b':
+      out += "\\b";
+      break;
+    case '\f':
+      out += "\\f";
+      break;
+    case '\n':
+      out += "\\n";
+      break;
+    case '\r':
+      out += "\\r";
+      break;
+    case '\t':
+      out += "\\t";
+      break;
+    default:
+      if (c < 0x20U || c == 0x7FU) {
+        out += std::format("\\u{:04x}", static_cast<unsigned>(c));
+      } else {
+        out.push_back(static_cast<char>(c));
+      }
+      break;
+    }
+  }
+  out.push_back('"');
+  return out;
+}
+
+[[nodiscard]] std::string format_toml_string_array(std::span<const std::string> items) {
+  std::string out;
+  out.push_back('[');
+  for (std::size_t i = 0; i < items.size(); ++i) {
+    if (i > 0) {
+      out += ", ";
+    }
+    out += toml_quote_string(items[i]);
+  }
+  out.push_back(']');
+  return out;
+}
+
+[[nodiscard]] std::string format_toml_endpoint_array(std::span<const UpstreamEndpoint> endpoints) {
+  std::string out;
+  out.push_back('[');
+  for (std::size_t i = 0; i < endpoints.size(); ++i) {
+    if (i > 0) {
+      out += ", ";
+    }
+    out += toml_quote_string(format_upstream_url(endpoints[i]));
+  }
+  out.push_back(']');
+  return out;
+}
+
+[[nodiscard]] std::string format_json_string_array(std::span<const std::string> items) {
+  std::string out;
+  out.push_back('[');
+  for (std::size_t i = 0; i < items.size(); ++i) {
+    if (i > 0) {
+      out.push_back(',');
+    }
+    out.push_back('"');
+    out += escape_json_string(items[i]);
+    out.push_back('"');
+  }
+  out.push_back(']');
+  return out;
+}
+
+[[nodiscard]] std::string format_json_endpoint_array(std::span<const UpstreamEndpoint> endpoints) {
+  std::string out;
+  out.push_back('[');
+  for (std::size_t i = 0; i < endpoints.size(); ++i) {
+    if (i > 0) {
+      out.push_back(',');
+    }
+    out.push_back('"');
+    out += escape_json_string(format_upstream_url(endpoints[i]));
+    out.push_back('"');
+  }
+  out.push_back(']');
+  return out;
+}
+
+[[nodiscard]] std::string serialize_config_to_toml_impl(const NxdropConfig &cfg, bool redact_auth_token) {
+  std::string out;
+  out.reserve(1024);
+
+  out += "[server]\n";
+  out += std::format("listen_udp = {}\n", toml_quote_string(cfg.server.listen_udp));
+  out += std::format("workers = {}\n", cfg.server.workers);
+  out += std::format("reuse_port = {}\n", cfg.server.reuse_port ? "true" : "false");
+  out += std::format("block_mode = {}\n", toml_quote_string(block_mode_name(cfg.server.block_mode)));
+  if (!cfg.server.tls_cert.empty()) {
+    out += std::format("tls_cert = {}\n", toml_quote_string(cfg.server.tls_cert));
+  }
+  if (!cfg.server.tls_key.empty()) {
+    out += std::format("tls_key = {}\n", toml_quote_string(cfg.server.tls_key));
+  }
+  if (!cfg.server.listen_tcp.empty()) {
+    out += std::format("listen_tcp = {}\n", toml_quote_string(cfg.server.listen_tcp));
+  }
+  if (!cfg.server.listen_dot.empty()) {
+    out += std::format("listen_dot = {}\n", toml_quote_string(cfg.server.listen_dot));
+  }
+  if (!cfg.server.listen_doh.empty()) {
+    out += std::format("listen_doh = {}\n", toml_quote_string(cfg.server.listen_doh));
+  }
+  if (!cfg.server.listen_doq.empty()) {
+    out += std::format("listen_doq = {}\n", toml_quote_string(cfg.server.listen_doq));
+  }
+  if (!cfg.server.listen_doh3.empty()) {
+    out += std::format("listen_doh3 = {}\n", toml_quote_string(cfg.server.listen_doh3));
+  }
+
+  out += "\n[upstreams]\n";
+  out += std::format("policy = {}\n", toml_quote_string(upstream_policy_name(cfg.upstreams.policy)));
+  out += std::format("timeout_ms = {}\n", cfg.upstreams.timeout_ms);
+  out += std::format("servers = {}\n", format_toml_endpoint_array(cfg.upstreams.servers));
+  for (const ConditionalRule &rule : cfg.upstreams.conditional) {
+    out += "\n[[upstreams.conditional]]\n";
+    out += std::format("domain = {}\n", toml_quote_string(rule.domain_suffix));
+    out += std::format("servers = {}\n", format_toml_endpoint_array(rule.upstreams));
+  }
+
+  out += "\n[cache]\n";
+  out += std::format("shard_count = {}\n", cfg.cache.shard_count);
+  out += std::format("max_entries_per_shard = {}\n", cfg.cache.max_entries_per_shard);
+  out += std::format("stale_grace_secs = {}\n", cfg.cache.stale_grace_secs);
+  out += std::format("stale_reply_ttl_secs = {}\n", cfg.cache.stale_reply_ttl_secs);
+  out += std::format("max_ttl_secs = {}\n", cfg.cache.max_ttl_secs);
+
+  out += "\n[rules]\n";
+  if (!cfg.rules.dhcp_leases_path.empty()) {
+    out += std::format("dhcp_leases_path = {}\n", toml_quote_string(cfg.rules.dhcp_leases_path));
+  }
+  out += std::format("custom_rules = {}\n", format_toml_string_array(cfg.rules.custom_rules));
+  for (const FilterListConfig &fl : cfg.rules.lists) {
+    out += "\n[[rules.lists]]\n";
+    if (!fl.name.empty()) {
+      out += std::format("name = {}\n", toml_quote_string(fl.name));
+    }
+    out += std::format("path = {}\n", toml_quote_string(fl.path));
+    if (!fl.url.empty()) {
+      out += std::format("url = {}\n", toml_quote_string(fl.url));
+    }
+  }
+
+  for (const StaticClientConfig &cl : cfg.clients) {
+    out += "\n[[clients]]\n";
+    out += std::format("name = {}\n", toml_quote_string(cl.name));
+    if (!cl.ips.empty()) {
+      out += std::format("ips = {}\n", format_toml_string_array(cl.ips));
+    }
+    if (!cl.cidrs.empty()) {
+      out += std::format("cidrs = {}\n", format_toml_string_array(cl.cidrs));
+    }
+    if (!cl.tags.empty()) {
+      out += std::format("tags = {}\n", format_toml_string_array(cl.tags));
+    }
+  }
+
+  out += "\n[admin]\n";
+  out += std::format("enabled = {}\n", cfg.admin.enabled ? "true" : "false");
+  out += std::format("listen = {}\n", toml_quote_string(cfg.admin.listen));
+  if (!redact_auth_token && !cfg.admin.auth_token.empty()) {
+    out += std::format("auth_token = {}\n", toml_quote_string(cfg.admin.auth_token));
+  }
+
+  return out;
+}
+
+std::atomic<std::uint64_t> g_save_seq{0};
+
 } // namespace NXDROP_TU
 } // namespace
 
@@ -422,6 +614,103 @@ Result<NxdropConfig> load_config_from_file(const std::string &path) {
         Error{.code = ErrorCode::IoError, .sys_errno = errno, .message = "failed to read configuration file"});
   }
   return load_config_from_string(ss.str());
+}
+
+std::string serialize_config_to_toml(const NxdropConfig &cfg) {
+  return NXDROP_TU::serialize_config_to_toml_impl(cfg, false);
+}
+
+std::string format_config_json(const NxdropConfig &cfg, std::string_view config_path, bool writable) {
+  std::string cond_json = "[";
+  for (std::size_t i = 0; i < cfg.upstreams.conditional.size(); ++i) {
+    if (i > 0) {
+      cond_json.push_back(',');
+    }
+    const ConditionalRule &rule = cfg.upstreams.conditional[i];
+    cond_json += std::format(R"({{"domain":"{}","servers":{}}})", escape_json_string(rule.domain_suffix),
+                             NXDROP_TU::format_json_endpoint_array(rule.upstreams));
+  }
+  cond_json.push_back(']');
+
+  std::string lists_json = "[";
+  for (std::size_t i = 0; i < cfg.rules.lists.size(); ++i) {
+    if (i > 0) {
+      lists_json.push_back(',');
+    }
+    const FilterListConfig &fl = cfg.rules.lists[i];
+    lists_json += std::format(R"({{"name":"{}","path":"{}","url":"{}"}})", escape_json_string(fl.name),
+                              escape_json_string(fl.path), escape_json_string(fl.url));
+  }
+  lists_json.push_back(']');
+
+  std::string clients_json = "[";
+  for (std::size_t i = 0; i < cfg.clients.size(); ++i) {
+    if (i > 0) {
+      clients_json.push_back(',');
+    }
+    const StaticClientConfig &cl = cfg.clients[i];
+    clients_json +=
+        std::format(R"({{"name":"{}","ips":{},"cidrs":{},"tags":{}}})", escape_json_string(cl.name),
+                    NXDROP_TU::format_json_string_array(cl.ips), NXDROP_TU::format_json_string_array(cl.cidrs),
+                    NXDROP_TU::format_json_string_array(cl.tags));
+  }
+  clients_json.push_back(']');
+
+  const std::string redacted_toml = NXDROP_TU::serialize_config_to_toml_impl(cfg, true);
+
+  return std::format(
+      R"({{"config_path":"{}","writable":{},"server":{{"listen_udp":"{}","workers":{},"reuse_port":{},"block_mode":"{}","tls_cert":"{}","tls_key":"{}","listen_tcp":"{}","listen_dot":"{}","listen_doh":"{}","listen_doq":"{}","listen_doh3":"{}"}},"upstreams":{{"policy":"{}","timeout_ms":{},"servers":{},"conditional":{}}},"cache":{{"shard_count":{},"max_entries_per_shard":{},"stale_grace_secs":{},"stale_reply_ttl_secs":{},"max_ttl_secs":{}}},"rules":{{"dhcp_leases_path":"{}","custom_rules":{},"lists":{}}},"clients":{},"admin":{{"enabled":{},"listen":"{}","auth_token_set":{}}},"toml":"{}"}})",
+      escape_json_string(config_path), writable ? "true" : "false", escape_json_string(cfg.server.listen_udp),
+      cfg.server.workers, cfg.server.reuse_port ? "true" : "false", block_mode_name(cfg.server.block_mode),
+      escape_json_string(cfg.server.tls_cert), escape_json_string(cfg.server.tls_key),
+      escape_json_string(cfg.server.listen_tcp), escape_json_string(cfg.server.listen_dot),
+      escape_json_string(cfg.server.listen_doh), escape_json_string(cfg.server.listen_doq),
+      escape_json_string(cfg.server.listen_doh3), upstream_policy_name(cfg.upstreams.policy), cfg.upstreams.timeout_ms,
+      NXDROP_TU::format_json_endpoint_array(cfg.upstreams.servers), cond_json, cfg.cache.shard_count,
+      cfg.cache.max_entries_per_shard, cfg.cache.stale_grace_secs, cfg.cache.stale_reply_ttl_secs,
+      cfg.cache.max_ttl_secs, escape_json_string(cfg.rules.dhcp_leases_path),
+      NXDROP_TU::format_json_string_array(cfg.rules.custom_rules), lists_json, clients_json,
+      cfg.admin.enabled ? "true" : "false", escape_json_string(cfg.admin.listen),
+      !cfg.admin.auth_token.empty() ? "true" : "false", escape_json_string(redacted_toml));
+}
+
+Status save_config_to_file(const std::string &path, std::string_view toml_text) {
+  if (path.empty()) {
+    return std::unexpected(
+        Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "config path must not be empty"});
+  }
+  const std::filesystem::path target_path(path);
+  const std::uint64_t seq = NXDROP_TU::g_save_seq.fetch_add(1, std::memory_order_relaxed);
+  const std::filesystem::path tmp_path =
+      target_path.string() + ".tmp." + std::to_string(::getpid()) + "." + std::to_string(seq);
+
+  {
+    std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
+    if (!ofs.is_open()) {
+      return std::unexpected(
+          Error{.code = ErrorCode::IoError, .sys_errno = errno, .message = "failed to open temporary config file"});
+    }
+    ofs.write(toml_text.data(), static_cast<std::streamsize>(toml_text.size()));
+    ofs.flush();
+    if (!ofs.good()) {
+      const int err = errno;
+      ofs.close();
+      std::error_code rm_ec;
+      std::filesystem::remove(tmp_path, rm_ec);
+      return std::unexpected(
+          Error{.code = ErrorCode::IoError, .sys_errno = err, .message = "failed to write temporary config file"});
+    }
+  }
+
+  std::error_code ec;
+  std::filesystem::rename(tmp_path, target_path, ec);
+  if (ec) {
+    std::error_code rm_ec;
+    std::filesystem::remove(tmp_path, rm_ec);
+    return std::unexpected(Error{
+        .code = ErrorCode::IoError, .sys_errno = ec.value(), .message = "failed to atomically replace config file"});
+  }
+  return {};
 }
 
 } // namespace nxdrop

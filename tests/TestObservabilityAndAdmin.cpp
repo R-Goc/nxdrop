@@ -666,3 +666,406 @@ TEST_CASE("ListFetcher aborts oversized plain HTTP responses and rejects chunked
   CHECK(ok_resp->status_code == 200);
   CHECK(ok_resp->body == "hi");
 }
+
+TEST_CASE("Config serializes to TOML, round-trips through load_config_from_string, and saves atomically", "[config]") {
+  constexpr std::string_view kSourceToml = R"(
+[server]
+listen_udp = "127.0.0.1:5353"
+workers = 4
+reuse_port = false
+block_mode = "refused"
+listen_tcp = "127.0.0.1:5353"
+tls_cert = "/etc/nxdrop/cert.pem"
+tls_key = "/etc/nxdrop/key.pem"
+listen_dot = "127.0.0.1:8853"
+
+[upstreams]
+policy = "round_robin"
+timeout_ms = 1200
+servers = ["udp://1.1.1.1:53", "tls://9.9.9.9:853", "https://dns.quad9.net:443/dns-query"]
+
+[[upstreams.conditional]]
+domain = "corp.local"
+servers = ["udp://10.0.0.53:53"]
+
+[cache]
+shard_count = 16
+max_entries_per_shard = 1024
+stale_grace_secs = 60
+stale_reply_ttl_secs = 15
+max_ttl_secs = 7200
+
+[rules]
+dhcp_leases_path = "/var/lib/misc/dnsmasq.leases"
+custom_rules = ["||ads.example^", "@@||ok.ads.example^"]
+
+[[rules.lists]]
+name = "oisd"
+path = "/etc/nxdrop/oisd.txt"
+url = "https://big.oisd.nl"
+
+[[clients]]
+name = "tv"
+ips = ["192.168.1.50"]
+cidrs = ["192.168.2.0/24"]
+tags = ["iot", "media"]
+
+[admin]
+enabled = true
+listen = "127.0.0.1:8085"
+auth_token = "super-secret-token"
+)";
+
+  const auto orig = nxdrop::load_config_from_string(kSourceToml);
+  REQUIRE(orig.has_value());
+
+  const std::string emitted = nxdrop::serialize_config_to_toml(*orig);
+  const auto roundtrip = nxdrop::load_config_from_string(emitted);
+  REQUIRE(roundtrip.has_value());
+
+  CHECK(roundtrip->server.listen_udp == orig->server.listen_udp);
+  CHECK(roundtrip->server.workers == orig->server.workers);
+  CHECK(roundtrip->server.reuse_port == orig->server.reuse_port);
+  CHECK(roundtrip->server.block_mode == orig->server.block_mode);
+  CHECK(roundtrip->server.listen_tcp == orig->server.listen_tcp);
+  CHECK(roundtrip->server.listen_dot == orig->server.listen_dot);
+  CHECK(roundtrip->upstreams.policy == orig->upstreams.policy);
+  CHECK(roundtrip->upstreams.timeout_ms == orig->upstreams.timeout_ms);
+  REQUIRE(roundtrip->upstreams.servers.size() == 3);
+  CHECK(nxdrop::format_upstream_url(roundtrip->upstreams.servers[0]) == "udp://1.1.1.1:53");
+  CHECK(nxdrop::format_upstream_url(roundtrip->upstreams.servers[1]) == "tls://9.9.9.9:853");
+  CHECK(nxdrop::format_upstream_url(roundtrip->upstreams.servers[2]) == "https://dns.quad9.net:443/dns-query");
+  REQUIRE(roundtrip->upstreams.conditional.size() == 1);
+  CHECK(roundtrip->upstreams.conditional[0].domain_suffix == "corp.local");
+  CHECK(roundtrip->cache.shard_count == orig->cache.shard_count);
+  CHECK(roundtrip->cache.max_entries_per_shard == orig->cache.max_entries_per_shard);
+  CHECK(roundtrip->rules.dhcp_leases_path == orig->rules.dhcp_leases_path);
+  CHECK(roundtrip->rules.custom_rules == orig->rules.custom_rules);
+  REQUIRE(roundtrip->rules.lists.size() == 1);
+  CHECK(roundtrip->rules.lists[0].name == "oisd");
+  CHECK(roundtrip->rules.lists[0].path == "/etc/nxdrop/oisd.txt");
+  CHECK(roundtrip->rules.lists[0].url == "https://big.oisd.nl");
+  REQUIRE(roundtrip->clients.size() == 1);
+  CHECK(roundtrip->clients[0].name == "tv");
+  CHECK(roundtrip->clients[0].ips == orig->clients[0].ips);
+  CHECK(roundtrip->clients[0].cidrs == orig->clients[0].cidrs);
+  CHECK(roundtrip->clients[0].tags == orig->clients[0].tags);
+  CHECK(roundtrip->admin.enabled == orig->admin.enabled);
+  CHECK(roundtrip->admin.listen == orig->admin.listen);
+  CHECK(roundtrip->admin.auth_token == "super-secret-token");
+
+  const std::string json = nxdrop::format_config_json(*orig, "/etc/nxdrop/nxdrop.toml", true);
+  CHECK(json.contains(R"("auth_token_set":true)"));
+  CHECK(json.contains(R"("writable":true)"));
+  CHECK_FALSE(json.contains("super-secret-token"));
+
+  const NXDROP_TU::TempFileGuard saved_file("saved_config.toml");
+  REQUIRE(nxdrop::save_config_to_file(saved_file.path.string(), emitted).has_value());
+  const auto loaded = nxdrop::load_config_from_file(saved_file.path.string());
+  REQUIRE(loaded.has_value());
+  CHECK(loaded->admin.auth_token == "super-secret-token");
+}
+
+TEST_CASE("ForwardingResolver::upstream_health reports endpoints and tracks health", "[resolver][admin]") {
+  const auto ep1 = nxdrop::parse_upstream_url("udp://127.0.0.1:1");
+  const auto ep2 = nxdrop::parse_upstream_url("tls://9.9.9.9:853");
+  REQUIRE(ep1.has_value());
+  REQUIRE(ep2.has_value());
+
+  auto resolver_res = nxdrop::ForwardingResolver::create(nxdrop::ForwardingResolverConfig{
+      .upstreams = {*ep1, *ep2},
+      .upstream_timeout_ms = 100,
+      .policy = nxdrop::UpstreamPolicy::Fastest,
+  });
+  REQUIRE(resolver_res.has_value());
+  const auto &resolver = **resolver_res;
+
+  const auto health = resolver.upstream_health();
+  REQUIRE(health.size() == 2);
+  CHECK(health[0].url == "udp://127.0.0.1:1");
+  CHECK(health[0].proto == "udp");
+  CHECK(health[0].samples == 0);
+  CHECK(health[0].consecutive_failures == 0);
+  CHECK(health[0].healthy);
+  CHECK(health[1].url == "tls://9.9.9.9:853");
+  CHECK(health[1].proto == "dot");
+  CHECK(health[1].healthy);
+}
+
+TEST_CASE("AdminServer extended API: stats summary, querylog filters, rules CRUD/test, and config management",
+          "[admin][e2e]") {
+  const NXDROP_TU::TempFileGuard list_file("ext_admin_rules.txt");
+  NXDROP_TU::write_file_contents(list_file.path, "||blocked-ads.example^\n");
+
+  const NXDROP_TU::TempFileGuard cfg_file("ext_admin_config.toml");
+
+  auto ann_res = nxdrop::RuleAnnotator::create();
+  REQUIRE(ann_res.has_value());
+  auto &annotator = **ann_res;
+  REQUIRE(annotator.set_list_files({list_file.path.string()}).has_value());
+
+  nxdrop::RuleStore rule_store;
+  std::vector<nxdrop::FilterListConfig> lists = {
+      nxdrop::FilterListConfig{.name = "ads", .path = list_file.path.string(), .url = ""},
+  };
+  std::vector<std::string> custom_rules = {"||custom-block.example^"};
+  std::uint64_t generation = 0;
+
+  const auto reload_fn = [&] -> nxdrop::Status {
+    nxdrop::RuleCompiler compiler;
+    compiler.add_list(NXDROP_TU::read_file_contents(list_file.path), 0);
+    for (const std::string &r : custom_rules) {
+      compiler.add_list(r, 1);
+    }
+    rule_store.publish(compiler.build(++generation));
+    return {};
+  };
+  REQUIRE(reload_fn().has_value());
+
+  const auto upstream_ep = nxdrop::parse_upstream_url("udp://127.0.0.1:1");
+  REQUIRE(upstream_ep.has_value());
+  auto resolver_res = nxdrop::ForwardingResolver::create(nxdrop::ForwardingResolverConfig{
+      .upstreams = {*upstream_ep},
+      .upstream_timeout_ms = 200,
+      .policy = nxdrop::UpstreamPolicy::Fastest,
+  });
+  REQUIRE(resolver_res.has_value());
+  auto &resolver = **resolver_res;
+
+  nxdrop::NxdropConfig current_cfg{};
+  current_cfg.upstreams.servers = {*upstream_ep};
+  current_cfg.rules.lists = lists;
+  current_cfg.rules.custom_rules = custom_rules;
+  current_cfg.admin.auth_token = "tok-secret-999";
+
+  nxdrop::Metrics metrics(1);
+  nxdrop::QueryLog query_log(64);
+  query_log.record(nxdrop::QueryLogEntry{
+      .timestamp_ms = 1000,
+      .client_ip = "192.168.1.10",
+      .qname = "blocked-ads.example",
+      .qtype = nxdrop::kDnsTypeA,
+      .action = nxdrop::MatchAction::Block,
+      .cache_status = nxdrop::CacheLookupStatus::Miss,
+      .latency_us = 15,
+      .list_idx = 0,
+      .file_offset = 0,
+      .rule_text = "",
+      .has_rule_loc = true,
+  });
+  query_log.record(nxdrop::QueryLogEntry{
+      .timestamp_ms = 2000,
+      .client_ip = "192.168.1.10",
+      .qname = "ok.example",
+      .qtype = nxdrop::kDnsTypeAaaa,
+      .action = nxdrop::MatchAction::Allow,
+      .cache_status = nxdrop::CacheLookupStatus::Hit,
+      .latency_us = 8,
+      .list_idx = 0,
+      .file_offset = 0,
+      .rule_text = "",
+      .has_rule_loc = false,
+  });
+  query_log.record(nxdrop::QueryLogEntry{
+      .timestamp_ms = 3000,
+      .client_ip = "192.168.1.20",
+      .qname = "stale.example",
+      .qtype = nxdrop::kDnsTypeA,
+      .action = nxdrop::MatchAction::Allow,
+      .cache_status = nxdrop::CacheLookupStatus::StaleHit,
+      .latency_us = 12,
+      .list_idx = 0,
+      .file_offset = 0,
+      .rule_text = "",
+      .has_rule_loc = false,
+  });
+
+  auto admin_res = nxdrop::AdminServer::create(nxdrop::AdminServerConfig{
+      .listen_host = "127.0.0.1",
+      .listen_port = 0,
+      .auth_token = "tok-secret-999",
+      .metrics = &metrics,
+      .query_log = &query_log,
+      .annotator = &annotator,
+      .rule_store = &rule_store,
+      .resolver = &resolver,
+      .on_reload = reload_fn,
+      .on_add_rule = [&](std::string_view rule) -> nxdrop::Status {
+        custom_rules.emplace_back(rule);
+        return reload_fn();
+      },
+      .on_get_config =
+          [&] {
+            return nxdrop::ConfigSnapshot{
+                .config = current_cfg,
+                .config_path = cfg_file.path.string(),
+                .writable = true,
+            };
+          },
+      .on_save_config = [&](std::string_view toml_text) -> nxdrop::Result<nxdrop::ConfigSaveResult> {
+        auto parsed = nxdrop::load_config_from_string(toml_text);
+        if (!parsed) {
+          return std::unexpected(parsed.error());
+        }
+        if (parsed->upstreams.servers.empty()) {
+          return std::unexpected(nxdrop::Error{.code = nxdrop::ErrorCode::InvalidArgument,
+                                               .sys_errno = 0,
+                                               .message = "upstreams.servers must not be empty"});
+        }
+        bool preserved = false;
+        if (parsed->admin.auth_token.empty() && !current_cfg.admin.auth_token.empty()) {
+          parsed->admin.auth_token = current_cfg.admin.auth_token;
+          preserved = true;
+        }
+        const std::string to_write = preserved ? nxdrop::serialize_config_to_toml(*parsed) : std::string(toml_text);
+        if (const auto st = nxdrop::save_config_to_file(cfg_file.path.string(), to_write); !st) {
+          return std::unexpected(st.error());
+        }
+        resolver.set_policy(parsed->upstreams.policy);
+        current_cfg = std::move(*parsed);
+        const auto snap = rule_store.load();
+        return nxdrop::ConfigSaveResult{
+            .restart_required = false,
+            .reloaded_rules = false,
+            .generation = snap->generation,
+            .rule_count = snap->rule_count,
+        };
+      },
+      .on_get_rules =
+          [&] {
+            const auto snap = rule_store.load();
+            return nxdrop::RulesOverview{
+                .generation = snap->generation,
+                .rule_count = snap->rule_count,
+                .lists = lists,
+                .custom_rules = custom_rules,
+            };
+          },
+      .on_remove_rule = [&](std::string_view rule) -> nxdrop::Status {
+        const auto it = std::ranges::find(custom_rules, rule);
+        if (it == custom_rules.end()) {
+          return std::unexpected(
+              nxdrop::Error{.code = nxdrop::ErrorCode::NotFound, .sys_errno = 0, .message = "rule not found"});
+        }
+        custom_rules.erase(it);
+        return reload_fn();
+      },
+  });
+  REQUIRE(admin_res.has_value());
+  auto &admin = **admin_res;
+  REQUIRE(admin.start().has_value());
+
+  httplib::Client cli("127.0.0.1", admin.bound_port());
+  const httplib::Headers auth_hdr = {{"Authorization", "Bearer tok-secret-999"}};
+
+  // 1. GET /api/stats includes upstreams health & pool stats
+  const auto stats_res = cli.Get("/api/stats", auth_hdr);
+  REQUIRE(stats_res != nullptr);
+  CHECK(stats_res->status == 200);
+  CHECK(stats_res->body.contains(R"("upstreams":[{"url":"udp://127.0.0.1:1","proto":"udp")"));
+  CHECK(stats_res->body.contains(R"("pool":{"connections_created":0,"connections_reused":0,"reconnect_retries":0})"));
+
+  // 2. GET /api/stats/summary
+  const auto sum_res = cli.Get("/api/stats/summary", auth_hdr);
+  REQUIRE(sum_res != nullptr);
+  CHECK(sum_res->status == 200);
+  CHECK(sum_res->body.contains(R"("window_queries":3)"));
+  CHECK(sum_res->body.contains(R"("top_blocked":[{"domain":"blocked-ads.example","count":1}])"));
+  CHECK(sum_res->body.contains(R"("client_ip":"192.168.1.10","count":2,"blocked":1)"));
+  CHECK(sum_res->body.contains(R"("qtype":1,"count":2)"));
+  CHECK(sum_res->body.contains(R"("qtype":28,"count":1)"));
+  CHECK(sum_res->body.contains(R"("timeline":[)"));
+
+  // 3. GET /api/querylog filtering (action, cache, q)
+  const auto ql_block = cli.Get("/api/querylog?action=block", auth_hdr);
+  REQUIRE(ql_block != nullptr);
+  CHECK(ql_block->status == 200);
+  CHECK(ql_block->body.contains("blocked-ads.example"));
+  CHECK_FALSE(ql_block->body.contains("ok.example"));
+
+  const auto ql_cache = cli.Get("/api/querylog?cache=stale", auth_hdr);
+  REQUIRE(ql_cache != nullptr);
+  CHECK(ql_cache->status == 200);
+  CHECK(ql_cache->body.contains("stale.example"));
+  CHECK_FALSE(ql_cache->body.contains("ok.example"));
+
+  const auto ql_search = cli.Get("/api/querylog?q=192.168.1.20", auth_hdr);
+  REQUIRE(ql_search != nullptr);
+  CHECK(ql_search->status == 200);
+  CHECK(ql_search->body.contains("stale.example"));
+  CHECK_FALSE(ql_search->body.contains("blocked-ads.example"));
+
+  // 4. GET /api/rules, GET /api/rules/test, DELETE /api/rules
+  const auto rules_res = cli.Get("/api/rules", auth_hdr);
+  REQUIRE(rules_res != nullptr);
+  CHECK(rules_res->status == 200);
+  CHECK(rules_res->body.contains(R"("name":"ads")"));
+  CHECK(rules_res->body.contains(R"("||custom-block.example^")"));
+
+  const auto test_blocked = cli.Get("/api/rules/test?domain=blocked-ads.example&qtype=A", auth_hdr);
+  REQUIRE(test_blocked != nullptr);
+  CHECK(test_blocked->status == 200);
+  CHECK(test_blocked->body.contains(R"("action":"block")"));
+  CHECK(test_blocked->body.contains(R"("has_rule_loc":true)"));
+  CHECK(test_blocked->body.contains(R"("rule_text":"||blocked-ads.example^")"));
+
+  const auto test_allowed = cli.Get("/api/rules/test?domain=safe.example&qtype=AAAA", auth_hdr);
+  REQUIRE(test_allowed != nullptr);
+  CHECK(test_allowed->status == 200);
+  CHECK(test_allowed->body.contains(R"("action":"allow")"));
+  CHECK(test_allowed->body.contains(R"("has_rule_loc":false)"));
+
+  const auto del_res = cli.Delete("/api/rules", auth_hdr, R"({"rule":"||custom-block.example^"})", "application/json");
+  REQUIRE(del_res != nullptr);
+  CHECK(del_res->status == 200);
+  CHECK(rule_store.load()->match("custom-block.example").action == nxdrop::MatchAction::Allow);
+
+  const auto del_missing =
+      cli.Delete("/api/rules", auth_hdr, R"({"rule":"||does-not-exist.example^"})", "application/json");
+  REQUIRE(del_missing != nullptr);
+  CHECK(del_missing->status == 404);
+
+  // 5. GET /api/config redacts auth_token
+  const auto cfg_res = cli.Get("/api/config", auth_hdr);
+  REQUIRE(cfg_res != nullptr);
+  CHECK(cfg_res->status == 200);
+  CHECK(cfg_res->body.contains(R"("auth_token_set":true)"));
+  CHECK_FALSE(cfg_res->body.contains("tok-secret-999"));
+
+  // 6. POST /api/config/validate
+  const auto val_ok = cli.Post(
+      "/api/config/validate", auth_hdr,
+      R"({"toml":"[server]\nlisten_udp = \"127.0.0.1:5353\"\n[upstreams]\nservers = [\"udp://1.1.1.1:53\"]\n"})",
+      "application/json");
+  REQUIRE(val_ok != nullptr);
+  CHECK(val_ok->status == 200);
+  CHECK(val_ok->body.contains(R"("valid":true)"));
+
+  const auto val_bad = cli.Post("/api/config/validate", auth_hdr, R"({"toml":"[server\nbroken"})", "application/json");
+  REQUIRE(val_bad != nullptr);
+  CHECK(val_bad->status == 400);
+  CHECK(val_bad->body.contains(R"("valid":false)"));
+
+  // 7. PUT /api/config preserves auth_token when omitted, rejects invalid TOML
+  const auto put_bad =
+      cli.Put("/api/config", auth_hdr, R"({"toml":"[upstreams]\nservers = []\n"})", "application/json");
+  REQUIRE(put_bad != nullptr);
+  CHECK(put_bad->status == 400);
+
+  const auto put_ok = cli.Put(
+      "/api/config", auth_hdr,
+      R"({"toml":"[server]\nlisten_udp = \"0.0.0.0:53\"\n[upstreams]\npolicy = \"parallel\"\nservers = [\"udp://127.0.0.1:1\"]\n[admin]\nenabled = true\nlisten = \"127.0.0.1:8080\"\n"})",
+      "application/json");
+  REQUIRE(put_ok != nullptr);
+  CHECK(put_ok->status == 200);
+  CHECK(put_ok->body.contains(R"("status":"ok")"));
+  CHECK(resolver.policy() == nxdrop::UpstreamPolicy::Parallel);
+  CHECK(current_cfg.admin.auth_token == "tok-secret-999");
+
+  const auto persisted = nxdrop::load_config_from_file(cfg_file.path.string());
+  REQUIRE(persisted.has_value());
+  CHECK(persisted->admin.auth_token == "tok-secret-999");
+  CHECK(persisted->upstreams.policy == nxdrop::UpstreamPolicy::Parallel);
+
+  admin.stop();
+}

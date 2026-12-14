@@ -176,6 +176,65 @@ Result<UpstreamEndpoint> parse_upstream_url(std::string_view url) {
   return ep;
 }
 
+std::string format_upstream_url(const UpstreamEndpoint &endpoint) {
+  std::string_view scheme = "udp";
+  switch (endpoint.proto) {
+  case TransportProto::Udp:
+    scheme = "udp";
+    break;
+  case TransportProto::Tcp:
+    scheme = "tcp";
+    break;
+  case TransportProto::DoT:
+    scheme = "tls";
+    break;
+  case TransportProto::DoH:
+    scheme = "https";
+    break;
+  case TransportProto::DoQ:
+    scheme = "quic";
+    break;
+  case TransportProto::DoH3:
+    scheme = "h3";
+    break;
+  }
+
+  std::string host = !endpoint.host.empty() ? endpoint.host : NXDROP_TU::socket_addr_ip_string(endpoint.addr);
+  std::uint16_t port = default_transport_port(endpoint.proto);
+  if (endpoint.port != 0) {
+    port = endpoint.port;
+  } else if (endpoint.addr.valid()) {
+    port = endpoint.addr.port();
+  }
+
+  std::string out;
+  out.reserve(scheme.size() + host.size() + 16U);
+  out.append(scheme);
+  out.append("://");
+  const bool needs_brackets = host.contains(':') && (host.empty() || host.front() != '[');
+  if (needs_brackets) {
+    out.push_back('[');
+    out.append(host);
+    out.push_back(']');
+  } else {
+    out.append(host);
+  }
+  out.push_back(':');
+  out.append(std::to_string(port));
+
+  if (endpoint.proto == TransportProto::DoH || endpoint.proto == TransportProto::DoH3) {
+    if (endpoint.path.empty()) {
+      out.append("/dns-query");
+    } else {
+      if (endpoint.path.front() != '/') {
+        out.push_back('/');
+      }
+      out.append(endpoint.path);
+    }
+  }
+  return out;
+}
+
 Result<SocketAddr> resolve_endpoint_addr(const UpstreamEndpoint &endpoint) {
   if (endpoint.addr.valid()) {
     return endpoint.addr;

@@ -6,12 +6,16 @@
 #include <cctype>
 #include <charconv>
 #include <config/Config.hpp>
+#include <dns/DnsMessage.hpp>
 #include <format>
 #include <httplib.h>
 #include <openssl/crypto.h>
+#include <rules/ClientMatcher.hpp>
+#include <span>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace nxdrop {
@@ -46,24 +50,138 @@ namespace NXDROP_TU {
 
 constexpr std::size_t kMaxAdminPayloadBytes = std::size_t{64} * 1024U;
 
-// Extracts a string value for `"key":"value"` from a flat JSON object body, handling basic escapes.
-[[nodiscard]] std::optional<std::string> extract_json_string_field(std::string_view body, std::string_view key) {
-  const std::string needle = std::format("\"{}\"", key);
-  const std::size_t key_pos = body.find(needle);
-  if (key_pos == std::string_view::npos) {
-    return std::nullopt;
+[[nodiscard]] bool icontains_ascii(std::string_view haystack, std::string_view needle) noexcept {
+  if (needle.empty()) {
+    return true;
   }
-  std::size_t pos = key_pos + needle.size();
+  if (needle.size() > haystack.size()) {
+    return false;
+  }
+  for (std::size_t i = 0; i + needle.size() <= haystack.size(); ++i) {
+    bool match = true;
+    for (std::size_t j = 0; j < needle.size(); ++j) {
+      if (std::tolower(static_cast<unsigned char>(haystack[i + j])) !=
+          std::tolower(static_cast<unsigned char>(needle[j]))) {
+        match = false;
+        break;
+      }
+    }
+    if (match) {
+      return true;
+    }
+  }
+  return false;
+}
+
+[[nodiscard]] std::string normalize_domain_query(std::string_view raw) {
+  raw = trim_ascii(raw);
+  while (!raw.empty() && raw.back() == '.') {
+    raw.remove_suffix(1);
+  }
+  std::string out;
+  out.reserve(raw.size());
+  for (const char c : raw) {
+    out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+  }
+  return out;
+}
+
+[[nodiscard]] std::uint16_t parse_qtype_param(std::string_view raw) noexcept {
+  raw = trim_ascii(raw);
+  if (raw.empty()) {
+    return kDnsTypeA;
+  }
+  std::uint32_t numeric = 0;
+  const auto [ptr, ec] = std::from_chars(raw.data(), raw.data() + raw.size(), numeric);
+  if (ec == std::errc{} && ptr == raw.data() + raw.size() && numeric <= 65535U) {
+    return static_cast<std::uint16_t>(numeric);
+  }
+  if (iequals_ascii(raw, "A")) {
+    return kDnsTypeA;
+  }
+  if (iequals_ascii(raw, "AAAA")) {
+    return kDnsTypeAaaa;
+  }
+  if (iequals_ascii(raw, "CNAME")) {
+    return kDnsTypeCname;
+  }
+  if (iequals_ascii(raw, "TXT")) {
+    return kDnsTypeTxt;
+  }
+  if (iequals_ascii(raw, "NS")) {
+    return kDnsTypeNs;
+  }
+  if (iequals_ascii(raw, "PTR")) {
+    return kDnsTypePtr;
+  }
+  if (iequals_ascii(raw, "SOA")) {
+    return kDnsTypeSoa;
+  }
+  if (iequals_ascii(raw, "MX")) {
+    return 15;
+  }
+  if (iequals_ascii(raw, "SRV")) {
+    return 33;
+  }
+  if (iequals_ascii(raw, "SVCB")) {
+    return 64;
+  }
+  if (iequals_ascii(raw, "HTTPS")) {
+    return 65;
+  }
+  if (iequals_ascii(raw, "ANY")) {
+    return 255;
+  }
+  return kDnsTypeA;
+}
+
+void skip_json_ws(std::string_view body, std::size_t &pos) noexcept {
   while (pos < body.size() && std::isspace(static_cast<unsigned char>(body[pos])) != 0) {
     ++pos;
   }
-  if (pos >= body.size() || body[pos] != ':') {
+}
+
+[[nodiscard]] std::optional<std::uint32_t> parse_hex4(std::string_view body, std::size_t pos) noexcept {
+  if (pos + 4 > body.size()) {
     return std::nullopt;
   }
-  ++pos;
-  while (pos < body.size() && std::isspace(static_cast<unsigned char>(body[pos])) != 0) {
-    ++pos;
+  std::uint32_t val = 0;
+  for (std::size_t i = 0; i < 4; ++i) {
+    const auto c = static_cast<unsigned char>(body[pos + i]);
+    std::uint32_t digit = 0;
+    if (c >= '0' && c <= '9') {
+      digit = static_cast<std::uint32_t>(c - '0');
+    } else if (c >= 'a' && c <= 'f') {
+      digit = static_cast<std::uint32_t>(10 + (c - 'a'));
+    } else if (c >= 'A' && c <= 'F') {
+      digit = static_cast<std::uint32_t>(10 + (c - 'A'));
+    } else {
+      return std::nullopt;
+    }
+    val = (val << 4U) | digit;
   }
+  return val;
+}
+
+void append_utf8_codepoint(std::string &out, std::uint32_t cp) {
+  if (cp <= 0x7FU) {
+    out.push_back(static_cast<char>(cp));
+  } else if (cp <= 0x7FFU) {
+    out.push_back(static_cast<char>(0xC0U | (cp >> 6U)));
+    out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+  } else if (cp <= 0xFFFFU) {
+    out.push_back(static_cast<char>(0xE0U | (cp >> 12U)));
+    out.push_back(static_cast<char>(0x80U | ((cp >> 6U) & 0x3FU)));
+    out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+  } else if (cp <= 0x10FFFFU) {
+    out.push_back(static_cast<char>(0xF0U | (cp >> 18U)));
+    out.push_back(static_cast<char>(0x80U | ((cp >> 12U) & 0x3FU)));
+    out.push_back(static_cast<char>(0x80U | ((cp >> 6U) & 0x3FU)));
+    out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+  }
+}
+
+[[nodiscard]] std::optional<std::string> parse_json_string(std::string_view body, std::size_t &pos) {
   if (pos >= body.size() || body[pos] != '"') {
     return std::nullopt;
   }
@@ -74,13 +192,22 @@ constexpr std::size_t kMaxAdminPayloadBytes = std::size_t{64} * 1024U;
     if (c == '"') {
       return out;
     }
-    if (c == '\\' && pos < body.size()) {
+    if (c == '\\') {
+      if (pos >= body.size()) {
+        return std::nullopt;
+      }
       const char esc = body[pos++];
       switch (esc) {
       case '"':
       case '\\':
       case '/':
         out.push_back(esc);
+        break;
+      case 'b':
+        out.push_back('\b');
+        break;
+      case 'f':
+        out.push_back('\f');
         break;
       case 'n':
         out.push_back('\n');
@@ -91,13 +218,175 @@ constexpr std::size_t kMaxAdminPayloadBytes = std::size_t{64} * 1024U;
       case 't':
         out.push_back('\t');
         break;
-      default:
-        out.push_back(esc);
+      case 'u': {
+        const auto hi = parse_hex4(body, pos);
+        if (!hi.has_value()) {
+          return std::nullopt;
+        }
+        pos += 4;
+        std::uint32_t cp = *hi;
+        if (cp >= 0xD800U && cp <= 0xDBFFU && pos + 6 <= body.size() && body[pos] == '\\' && body[pos + 1] == 'u') {
+          if (const auto lo = parse_hex4(body, pos + 2); lo.has_value() && *lo >= 0xDC00U && *lo <= 0xDFFFU) {
+            pos += 6;
+            cp = 0x10000U + (((cp - 0xD800U) << 10U) | (*lo - 0xDC00U));
+          }
+        }
+        append_utf8_codepoint(out, cp);
         break;
+      }
+      default:
+        return std::nullopt;
       }
       continue;
     }
     out.push_back(c);
+  }
+  return std::nullopt;
+}
+
+[[nodiscard]] bool skip_json_value(std::string_view body, std::size_t &pos, int depth = 0);
+
+[[nodiscard]] bool skip_json_object(std::string_view body, std::size_t &pos, int depth) {
+  ++pos;
+  skip_json_ws(body, pos);
+  if (pos < body.size() && body[pos] == '}') {
+    ++pos;
+    return true;
+  }
+  while (pos < body.size()) {
+    skip_json_ws(body, pos);
+    if (!parse_json_string(body, pos).has_value()) {
+      return false;
+    }
+    skip_json_ws(body, pos);
+    if (pos >= body.size() || body[pos] != ':') {
+      return false;
+    }
+    ++pos;
+    if (!skip_json_value(body, pos, depth + 1)) {
+      return false;
+    }
+    skip_json_ws(body, pos);
+    if (pos >= body.size()) {
+      return false;
+    }
+    if (body[pos] == ',') {
+      ++pos;
+      continue;
+    }
+    if (body[pos] == '}') {
+      ++pos;
+      return true;
+    }
+    return false;
+  }
+  return false;
+}
+
+[[nodiscard]] bool skip_json_array(std::string_view body, std::size_t &pos, int depth) {
+  ++pos;
+  skip_json_ws(body, pos);
+  if (pos < body.size() && body[pos] == ']') {
+    ++pos;
+    return true;
+  }
+  while (pos < body.size()) {
+    if (!skip_json_value(body, pos, depth + 1)) {
+      return false;
+    }
+    skip_json_ws(body, pos);
+    if (pos >= body.size()) {
+      return false;
+    }
+    if (body[pos] == ',') {
+      ++pos;
+      continue;
+    }
+    if (body[pos] == ']') {
+      ++pos;
+      return true;
+    }
+    return false;
+  }
+  return false;
+}
+
+[[nodiscard]] bool skip_json_value(std::string_view body, std::size_t &pos, int depth) {
+  if (depth > 32) {
+    return false;
+  }
+  skip_json_ws(body, pos);
+  if (pos >= body.size()) {
+    return false;
+  }
+  const char c = body[pos];
+  if (c == '"') {
+    return parse_json_string(body, pos).has_value();
+  }
+  if (c == '{') {
+    return skip_json_object(body, pos, depth);
+  }
+  if (c == '[') {
+    return skip_json_array(body, pos, depth);
+  }
+  while (pos < body.size()) {
+    const char ch = body[pos];
+    if (ch == ',' || ch == '}' || ch == ']' || std::isspace(static_cast<unsigned char>(ch)) != 0) {
+      return true;
+    }
+    ++pos;
+  }
+  return true;
+}
+
+// Extracts a top-level string value for `"key":"value"` from a JSON object body.
+[[nodiscard]] std::optional<std::string> extract_json_string_field(std::string_view body, std::string_view key) {
+  std::size_t pos = 0;
+  skip_json_ws(body, pos);
+  if (pos >= body.size() || body[pos] != '{') {
+    return std::nullopt;
+  }
+  ++pos;
+  skip_json_ws(body, pos);
+  if (pos < body.size() && body[pos] == '}') {
+    return std::nullopt;
+  }
+  while (pos < body.size()) {
+    skip_json_ws(body, pos);
+    const auto field_key = parse_json_string(body, pos);
+    if (!field_key.has_value()) {
+      return std::nullopt;
+    }
+    skip_json_ws(body, pos);
+    if (pos >= body.size() || body[pos] != ':') {
+      return std::nullopt;
+    }
+    ++pos;
+    skip_json_ws(body, pos);
+    if (pos >= body.size()) {
+      return std::nullopt;
+    }
+    if (*field_key == key) {
+      if (body[pos] != '"') {
+        return std::nullopt;
+      }
+      return parse_json_string(body, pos);
+    }
+    if (!skip_json_value(body, pos)) {
+      return std::nullopt;
+    }
+    skip_json_ws(body, pos);
+    if (pos >= body.size()) {
+      return std::nullopt;
+    }
+    if (body[pos] == ',') {
+      ++pos;
+      continue;
+    }
+    if (body[pos] == '}') {
+      return std::nullopt;
+    }
+    return std::nullopt;
   }
   return std::nullopt;
 }
@@ -138,6 +427,161 @@ constexpr std::size_t kMaxAdminPayloadBytes = std::size_t{64} * 1024U;
                        e.timestamp_ms, escape_json_string(e.client_ip), escape_json_string(e.qname), e.qtype,
                        match_action_name(e.action), cache_status_name(e.cache_status), e.latency_us, e.list_idx,
                        e.file_offset, escape_json_string(e.rule_text));
+  }
+  out.push_back(']');
+  return out;
+}
+
+struct TimelineBucket {
+  std::int64_t ts_ms{0};
+  std::uint64_t total{0};
+  std::uint64_t blocked{0};
+  std::uint64_t cached{0};
+};
+
+[[nodiscard]] std::vector<std::pair<std::string, std::uint64_t>>
+top_domain_counts(const std::unordered_map<std::string, std::uint64_t> &counts, std::size_t limit) {
+  std::vector<std::pair<std::string, std::uint64_t>> out(counts.begin(), counts.end());
+  std::ranges::sort(out, [](const auto &a, const auto &b) {
+    return (a.second != b.second) ? (a.second > b.second) : (a.first < b.first);
+  });
+  if (out.size() > limit) {
+    out.resize(limit);
+  }
+  return out;
+}
+
+[[nodiscard]] std::vector<TimelineBucket> build_timeline(std::span<const QueryLogEntry> entries, std::int64_t min_ts,
+                                                         std::int64_t max_ts) {
+  constexpr std::size_t kMaxBuckets = 24;
+  const std::int64_t span_ms = std::max<std::int64_t>(0, max_ts - min_ts);
+  const std::int64_t bucket_ms =
+      (span_ms == 0) ? 1 : std::max<std::int64_t>(1, (span_ms / static_cast<std::int64_t>(kMaxBuckets)) + 1);
+  const std::size_t num_buckets =
+      (span_ms == 0) ? 1U : std::min<std::size_t>(kMaxBuckets, static_cast<std::size_t>(span_ms / bucket_ms) + 1U);
+  std::vector<TimelineBucket> timeline(num_buckets);
+  for (std::size_t i = 0; i < num_buckets; ++i) {
+    timeline[i].ts_ms = min_ts + (static_cast<std::int64_t>(i) * bucket_ms);
+  }
+  for (const QueryLogEntry &e : entries) {
+    const std::size_t idx =
+        std::min<std::size_t>(num_buckets - 1U, static_cast<std::size_t>((e.timestamp_ms - min_ts) / bucket_ms));
+    ++timeline[idx].total;
+    if (e.action == MatchAction::Block) {
+      ++timeline[idx].blocked;
+    }
+    if (e.cache_status != CacheLookupStatus::Miss) {
+      ++timeline[idx].cached;
+    }
+  }
+  return timeline;
+}
+
+void append_domain_counts_json(std::string &out, std::span<const std::pair<std::string, std::uint64_t>> items) {
+  for (std::size_t i = 0; i < items.size(); ++i) {
+    if (i > 0) {
+      out.push_back(',');
+    }
+    out += std::format(R"({{"domain":"{}","count":{}}})", escape_json_string(items[i].first), items[i].second);
+  }
+}
+
+[[nodiscard]] std::string compute_stats_summary_json(std::span<const QueryLogEntry> entries) {
+  struct ClientCounts {
+    std::uint64_t count{0};
+    std::uint64_t blocked{0};
+  };
+
+  std::unordered_map<std::string, std::uint64_t> blocked_domains;
+  std::unordered_map<std::string, std::uint64_t> queried_domains;
+  std::unordered_map<std::string, ClientCounts> clients;
+  std::unordered_map<std::uint16_t, std::uint64_t> qtype_counts;
+
+  std::int64_t min_ts = 0;
+  std::int64_t max_ts = 0;
+  bool has_ts = false;
+
+  for (const QueryLogEntry &e : entries) {
+    ++queried_domains[e.qname];
+    ClientCounts &cc = clients[e.client_ip];
+    ++cc.count;
+    if (e.action == MatchAction::Block) {
+      ++blocked_domains[e.qname];
+      ++cc.blocked;
+    }
+    ++qtype_counts[e.qtype];
+    if (!has_ts) {
+      min_ts = e.timestamp_ms;
+      max_ts = e.timestamp_ms;
+      has_ts = true;
+    } else {
+      min_ts = std::min(min_ts, e.timestamp_ms);
+      max_ts = std::max(max_ts, e.timestamp_ms);
+    }
+  }
+
+  constexpr std::size_t kTopLimit = 10;
+  const auto top_blocked = top_domain_counts(blocked_domains, kTopLimit);
+  const auto top_queried = top_domain_counts(queried_domains, kTopLimit);
+
+  std::vector<std::pair<std::string, ClientCounts>> top_clients(clients.begin(), clients.end());
+  std::ranges::sort(top_clients, [](const auto &a, const auto &b) {
+    return (a.second.count != b.second.count) ? (a.second.count > b.second.count) : (a.first < b.first);
+  });
+  if (top_clients.size() > kTopLimit) {
+    top_clients.resize(kTopLimit);
+  }
+
+  std::vector<std::pair<std::uint16_t, std::uint64_t>> qtypes(qtype_counts.begin(), qtype_counts.end());
+  std::ranges::sort(qtypes, [](const auto &a, const auto &b) {
+    return (a.second != b.second) ? (a.second > b.second) : (a.first < b.first);
+  });
+
+  const std::vector<TimelineBucket> timeline =
+      has_ts ? build_timeline(entries, min_ts, max_ts) : std::vector<TimelineBucket>{};
+
+  std::string out = std::format(R"({{"window_queries":{},"top_blocked":[)", entries.size());
+  append_domain_counts_json(out, top_blocked);
+  out += R"(],"top_queried":[)";
+  append_domain_counts_json(out, top_queried);
+  out += R"(],"top_clients":[)";
+  for (std::size_t i = 0; i < top_clients.size(); ++i) {
+    if (i > 0) {
+      out.push_back(',');
+    }
+    out += std::format(R"({{"client_ip":"{}","count":{},"blocked":{}}})", escape_json_string(top_clients[i].first),
+                       top_clients[i].second.count, top_clients[i].second.blocked);
+  }
+  out += R"(],"qtypes":[)";
+  for (std::size_t i = 0; i < qtypes.size(); ++i) {
+    if (i > 0) {
+      out.push_back(',');
+    }
+    out += std::format(R"({{"qtype":{},"count":{}}})", qtypes[i].first, qtypes[i].second);
+  }
+  out += R"(],"timeline":[)";
+  for (std::size_t i = 0; i < timeline.size(); ++i) {
+    if (i > 0) {
+      out.push_back(',');
+    }
+    const TimelineBucket &b = timeline[i];
+    out += std::format(R"({{"ts_ms":{},"total":{},"blocked":{},"cached":{}}})", b.ts_ms, b.total, b.blocked, b.cached);
+  }
+  out += "]}";
+  return out;
+}
+
+[[nodiscard]] std::string format_upstreams_health_json(std::span<const UpstreamHealthSnapshot> health) {
+  std::string out = "[";
+  for (std::size_t i = 0; i < health.size(); ++i) {
+    if (i > 0) {
+      out.push_back(',');
+    }
+    const UpstreamHealthSnapshot &h = health[i];
+    out += std::format(
+        R"({{"url":"{}","proto":"{}","ewma_us":{:.1f},"samples":{},"consecutive_failures":{},"healthy":{}}})",
+        escape_json_string(h.url), escape_json_string(h.proto), h.ewma_us, h.samples, h.consecutive_failures,
+        h.healthy ? "true" : "false");
   }
   out.push_back(']');
   return out;
@@ -212,12 +656,51 @@ struct AdminServer::Impl {
         rule_count = snap->rule_count;
       }
     }
+    const std::vector<UpstreamHealthSnapshot> upstreams =
+        (config.resolver != nullptr) ? config.resolver->upstream_health() : std::vector<UpstreamHealthSnapshot>{};
+    const ConnectionPoolStats pool =
+        (config.resolver != nullptr) ? config.resolver->connection_pool_stats() : ConnectionPoolStats{};
+
     const std::string body = std::format(
-        R"({{"queries_total":{},"blocked_total":{},"rewritten_total":{},"cache_hits_total":{},"stale_hits_total":{},"upstream_errors_total":{},"latency_us_sum":{},"policy":"{}","rule_count":{},"generation":{}}})",
+        R"({{"queries_total":{},"blocked_total":{},"rewritten_total":{},"cache_hits_total":{},"stale_hits_total":{},"upstream_errors_total":{},"latency_us_sum":{},"policy":"{}","rule_count":{},"generation":{},"upstreams":{},"pool":{{"connections_created":{},"connections_reused":{},"reconnect_retries":{}}}}})",
         s.queries_total, s.blocked_total, s.rewritten_total, s.cache_hits_total, s.stale_hits_total,
-        s.upstream_errors_total, s.latency_us_sum, pol, rule_count, generation);
+        s.upstream_errors_total, s.latency_us_sum, pol, rule_count, generation,
+        NXDROP_TU::format_upstreams_health_json(upstreams), pool.connections_created, pool.connections_reused,
+        pool.reconnect_retries);
     res.status = 200;
     res.set_content(body, "application/json");
+  }
+
+  void handle_stats_summary(const httplib::Request &req, httplib::Response &res) const {
+    if (!check_auth(req, res)) {
+      return;
+    }
+    const std::vector<QueryLogEntry> entries = (config.query_log != nullptr)
+                                                   ? config.query_log->recent(QueryLog::kDefaultCapacity)
+                                                   : std::vector<QueryLogEntry>{};
+    res.status = 200;
+    res.set_content(NXDROP_TU::compute_stats_summary_json(entries), "application/json");
+  }
+
+  void annotate_entries(std::vector<QueryLogEntry> &entries) const {
+    if (config.annotator == nullptr || entries.empty()) {
+      return;
+    }
+    std::vector<RuleLoc> to_resolve;
+    std::vector<std::size_t> entry_indices;
+    for (std::size_t i = 0; i < entries.size(); ++i) {
+      const QueryLogEntry &e = entries[i];
+      if (e.has_rule_loc && e.rule_text.empty()) {
+        to_resolve.push_back(RuleLoc{.list_idx = e.list_idx, .file_offset = e.file_offset});
+        entry_indices.push_back(i);
+      }
+    }
+    if (!to_resolve.empty()) {
+      std::vector<std::string> resolved = config.annotator->resolve_batch(to_resolve);
+      for (std::size_t k = 0; k < entry_indices.size() && k < resolved.size(); ++k) {
+        entries[entry_indices[k]].rule_text = std::move(resolved[k]);
+      }
+    }
   }
 
   void handle_querylog(const httplib::Request &req, httplib::Response &res) const {
@@ -234,25 +717,49 @@ struct AdminServer::Impl {
       }
     }
 
-    std::vector<QueryLogEntry> entries =
-        (config.query_log != nullptr) ? config.query_log->recent(limit) : std::vector<QueryLogEntry>{};
+    const std::string q_filter = req.has_param("q") ? std::string(NXDROP_TU::trim_ascii(req.get_param_value("q"))) : "";
+    const std::string action_filter =
+        req.has_param("action") ? std::string(NXDROP_TU::trim_ascii(req.get_param_value("action"))) : "";
+    const std::string cache_filter =
+        req.has_param("cache") ? std::string(NXDROP_TU::trim_ascii(req.get_param_value("cache"))) : "";
+    const bool has_filters = !q_filter.empty() || !action_filter.empty() || !cache_filter.empty();
 
-    if (config.annotator != nullptr && !entries.empty()) {
-      std::vector<RuleLoc> to_resolve;
-      std::vector<std::size_t> entry_indices;
-      for (std::size_t i = 0; i < entries.size(); ++i) {
-        const QueryLogEntry &e = entries[i];
-        if (e.has_rule_loc && e.rule_text.empty()) {
-          to_resolve.push_back(RuleLoc{.list_idx = e.list_idx, .file_offset = e.file_offset});
-          entry_indices.push_back(i);
+    std::vector<QueryLogEntry> entries =
+        (config.query_log != nullptr) ? config.query_log->recent(has_filters ? QueryLog::kDefaultCapacity : limit)
+                                      : std::vector<QueryLogEntry>{};
+
+    if (!has_filters) {
+      annotate_entries(entries);
+      res.status = 200;
+      res.set_content(NXDROP_TU::format_query_log_json(entries), "application/json");
+      return;
+    }
+
+    if (!action_filter.empty() || !cache_filter.empty()) {
+      std::erase_if(entries, [&](const QueryLogEntry &e) {
+        if (!action_filter.empty() && !NXDROP_TU::iequals_ascii(match_action_name(e.action), action_filter)) {
+          return true;
         }
-      }
-      if (!to_resolve.empty()) {
-        std::vector<std::string> resolved = config.annotator->resolve_batch(to_resolve);
-        for (std::size_t k = 0; k < entry_indices.size() && k < resolved.size(); ++k) {
-          entries[entry_indices[k]].rule_text = std::move(resolved[k]);
+        if (!cache_filter.empty() && !NXDROP_TU::iequals_ascii(cache_status_name(e.cache_status), cache_filter)) {
+          return true;
         }
-      }
+        return false;
+      });
+    }
+
+    if (!q_filter.empty()) {
+      annotate_entries(entries);
+      std::erase_if(entries, [&](const QueryLogEntry &e) {
+        return !NXDROP_TU::icontains_ascii(e.qname, q_filter) && !NXDROP_TU::icontains_ascii(e.client_ip, q_filter) &&
+               !NXDROP_TU::icontains_ascii(e.rule_text, q_filter);
+      });
+    }
+
+    if (entries.size() > limit) {
+      entries.resize(limit);
+    }
+    if (q_filter.empty()) {
+      annotate_entries(entries);
     }
 
     res.status = 200;
@@ -334,6 +841,203 @@ struct AdminServer::Impl {
     respond_rule_status(res);
   }
 
+  void handle_get_rules(const httplib::Request &req, httplib::Response &res) const {
+    if (!check_auth(req, res)) {
+      return;
+    }
+    RulesOverview overview{};
+    if (config.on_get_rules) {
+      overview = config.on_get_rules();
+    } else if (config.rule_store != nullptr) {
+      if (const auto snap = config.rule_store->load(); snap != nullptr) {
+        overview.generation = snap->generation;
+        overview.rule_count = snap->rule_count;
+      }
+    }
+
+    std::string lists_json = "[";
+    for (std::size_t i = 0; i < overview.lists.size(); ++i) {
+      if (i > 0) {
+        lists_json.push_back(',');
+      }
+      const FilterListConfig &fl = overview.lists[i];
+      lists_json += std::format(R"({{"name":"{}","path":"{}","url":"{}"}})", escape_json_string(fl.name),
+                                escape_json_string(fl.path), escape_json_string(fl.url));
+    }
+    lists_json.push_back(']');
+
+    std::string custom_json = "[";
+    for (std::size_t i = 0; i < overview.custom_rules.size(); ++i) {
+      if (i > 0) {
+        custom_json.push_back(',');
+      }
+      custom_json.push_back('"');
+      custom_json += escape_json_string(overview.custom_rules[i]);
+      custom_json.push_back('"');
+    }
+    custom_json.push_back(']');
+
+    res.status = 200;
+    res.set_content(std::format(R"({{"generation":{},"rule_count":{},"lists":{},"custom_rules":{}}})",
+                                overview.generation, overview.rule_count, lists_json, custom_json),
+                    "application/json");
+  }
+
+  void handle_delete_rule(const httplib::Request &req, httplib::Response &res) const {
+    if (!check_auth(req, res) || !check_json_content_type(req, res)) {
+      return;
+    }
+    const std::string rule = std::string(NXDROP_TU::trim_ascii(NXDROP_TU::extract_body_value(req, "rule")));
+    if (rule.empty()) {
+      res.status = 400;
+      res.set_content(R"({"error":"rule must not be empty"})", "application/json");
+      return;
+    }
+    if (!config.on_remove_rule) {
+      res.status = 501;
+      res.set_content(R"({"error":"remove rule handler not configured"})", "application/json");
+      return;
+    }
+    if (const auto st = config.on_remove_rule(rule); !st) {
+      if (st.error().code == ErrorCode::NotFound) {
+        res.status = 404;
+      } else if (st.error().code == ErrorCode::InvalidArgument) {
+        res.status = 400;
+      } else {
+        res.status = 500;
+      }
+      res.set_content(std::format(R"({{"error":"{}"}})", escape_json_string(st.error().message)), "application/json");
+      return;
+    }
+    respond_rule_status(res);
+  }
+
+  void handle_test_rule(const httplib::Request &req, httplib::Response &res) const {
+    if (!check_auth(req, res)) {
+      return;
+    }
+    const std::string domain =
+        req.has_param("domain") ? NXDROP_TU::normalize_domain_query(req.get_param_value("domain")) : std::string{};
+    if (domain.empty()) {
+      res.status = 400;
+      res.set_content(R"({"error":"domain query parameter is required"})", "application/json");
+      return;
+    }
+    if (config.rule_store == nullptr) {
+      res.status = 503;
+      res.set_content(R"({"error":"rule store not configured"})", "application/json");
+      return;
+    }
+    const std::uint16_t qtype =
+        req.has_param("qtype") ? NXDROP_TU::parse_qtype_param(req.get_param_value("qtype")) : kDnsTypeA;
+
+    ClientContext client_ctx{};
+    const ClientContext *client_ptr = nullptr;
+    if (req.has_param("client")) {
+      const std::string_view client_raw = NXDROP_TU::trim_ascii(req.get_param_value("client"));
+      if (!client_raw.empty()) {
+        if (const auto parsed_ip = IpAddr::parse(client_raw); parsed_ip.has_value()) {
+          client_ctx.ip = *parsed_ip;
+        } else {
+          client_ctx.name = std::string(client_raw);
+        }
+        client_ptr = &client_ctx;
+      }
+    }
+
+    const auto snap = config.rule_store->load();
+    MatchResult match{};
+    bool has_rule_loc = false;
+    if (snap != nullptr) {
+      match = snap->match(MatchQuery{.qname = domain, .qtype = qtype, .client = client_ptr});
+      has_rule_loc = (match != snap->default_result);
+    }
+
+    std::string rule_text;
+    if (has_rule_loc && config.annotator != nullptr) {
+      const std::array<RuleLoc, 1> locs = {RuleLoc{.list_idx = match.list_idx, .file_offset = match.file_offset}};
+      if (auto resolved = config.annotator->resolve_batch(locs); !resolved.empty()) {
+        rule_text = std::move(resolved[0]);
+      }
+    }
+
+    res.status = 200;
+    res.set_content(std::format(R"({{"domain":"{}","action":"{}","has_rule_loc":{},"rule_text":"{}"}})",
+                                escape_json_string(domain), match_action_name(match.action),
+                                has_rule_loc ? "true" : "false", escape_json_string(rule_text)),
+                    "application/json");
+  }
+
+  void handle_get_config(const httplib::Request &req, httplib::Response &res) const {
+    if (!check_auth(req, res)) {
+      return;
+    }
+    if (!config.on_get_config) {
+      res.status = 501;
+      res.set_content(R"({"error":"config handler not configured"})", "application/json");
+      return;
+    }
+    const ConfigSnapshot snap = config.on_get_config();
+    res.status = 200;
+    res.set_content(format_config_json(snap.config, snap.config_path, snap.writable), "application/json");
+  }
+
+  void handle_validate_config(const httplib::Request &req, httplib::Response &res) const {
+    if (!check_auth(req, res) || !check_json_content_type(req, res)) {
+      return;
+    }
+    const auto toml_opt = NXDROP_TU::extract_json_string_field(req.body, "toml");
+    if (!toml_opt.has_value()) {
+      res.status = 400;
+      res.set_content(R"({"valid":false,"error":"toml field is required"})", "application/json");
+      return;
+    }
+    const auto parsed = load_config_from_string(*toml_opt);
+    if (!parsed) {
+      res.status = 400;
+      res.set_content(std::format(R"({{"valid":false,"error":"{}"}})", escape_json_string(parsed.error().message)),
+                      "application/json");
+      return;
+    }
+    if (parsed->upstreams.servers.empty()) {
+      res.status = 400;
+      res.set_content(R"({"valid":false,"error":"upstreams.servers must not be empty"})", "application/json");
+      return;
+    }
+    res.status = 200;
+    res.set_content(R"({"valid":true})", "application/json");
+  }
+
+  void handle_put_config(const httplib::Request &req, httplib::Response &res) const {
+    if (!check_auth(req, res) || !check_json_content_type(req, res)) {
+      return;
+    }
+    if (!config.on_save_config) {
+      res.status = 501;
+      res.set_content(R"({"error":"save config handler not configured"})", "application/json");
+      return;
+    }
+    const auto toml_opt = NXDROP_TU::extract_json_string_field(req.body, "toml");
+    if (!toml_opt.has_value()) {
+      res.status = 400;
+      res.set_content(R"({"error":"toml field is required"})", "application/json");
+      return;
+    }
+    const auto saved = config.on_save_config(*toml_opt);
+    if (!saved) {
+      res.status = (saved.error().code == ErrorCode::InvalidArgument) ? 400 : 500;
+      res.set_content(std::format(R"({{"error":"{}"}})", escape_json_string(saved.error().message)),
+                      "application/json");
+      return;
+    }
+    res.status = 200;
+    res.set_content(
+        std::format(R"({{"status":"ok","restart_required":{},"reloaded_rules":{},"generation":{},"rule_count":{}}})",
+                    saved->restart_required ? "true" : "false", saved->reloaded_rules ? "true" : "false",
+                    saved->generation, saved->rule_count),
+        "application/json");
+  }
+
   void register_routes() {
     server.Get("/", [](const httplib::Request & /*req*/, httplib::Response &res) {
       res.status = 200;
@@ -341,14 +1045,28 @@ struct AdminServer::Impl {
     });
     server.Get("/metrics", [this](const httplib::Request &req, httplib::Response &res) { handle_metrics(req, res); });
     server.Get("/api/stats", [this](const httplib::Request &req, httplib::Response &res) { handle_stats(req, res); });
+    server.Get("/api/stats/summary",
+               [this](const httplib::Request &req, httplib::Response &res) { handle_stats_summary(req, res); });
     server.Get("/api/querylog",
                [this](const httplib::Request &req, httplib::Response &res) { handle_querylog(req, res); });
     server.Post("/api/upstream-mode",
                 [this](const httplib::Request &req, httplib::Response &res) { handle_upstream_mode(req, res); });
     server.Post("/api/reload",
                 [this](const httplib::Request &req, httplib::Response &res) { handle_reload(req, res); });
+    server.Get("/api/rules",
+               [this](const httplib::Request &req, httplib::Response &res) { handle_get_rules(req, res); });
     server.Post("/api/rules",
                 [this](const httplib::Request &req, httplib::Response &res) { handle_add_rule(req, res); });
+    server.Delete("/api/rules",
+                  [this](const httplib::Request &req, httplib::Response &res) { handle_delete_rule(req, res); });
+    server.Get("/api/rules/test",
+               [this](const httplib::Request &req, httplib::Response &res) { handle_test_rule(req, res); });
+    server.Get("/api/config",
+               [this](const httplib::Request &req, httplib::Response &res) { handle_get_config(req, res); });
+    server.Post("/api/config/validate",
+                [this](const httplib::Request &req, httplib::Response &res) { handle_validate_config(req, res); });
+    server.Put("/api/config",
+               [this](const httplib::Request &req, httplib::Response &res) { handle_put_config(req, res); });
   }
 
   [[nodiscard]] Status start() {

@@ -23,6 +23,15 @@ struct ConditionalRule {
   std::vector<UpstreamEndpoint> upstreams;
 };
 
+struct UpstreamHealthSnapshot {
+  std::string url;
+  std::string proto;
+  double ewma_us{0.0};
+  std::uint64_t samples{0};
+  std::uint32_t consecutive_failures{0};
+  bool healthy{true};
+};
+
 struct ForwardingResolverConfig {
   std::vector<UpstreamEndpoint> upstreams;
   int upstream_timeout_ms{2000};
@@ -48,6 +57,7 @@ public:
   void set_policy(UpstreamPolicy policy) noexcept;
   [[nodiscard]] UpstreamPolicy policy() const noexcept;
   [[nodiscard]] ConnectionPoolStats connection_pool_stats() const noexcept;
+  [[nodiscard]] std::vector<UpstreamHealthSnapshot> upstream_health() const;
 
   [[nodiscard]] Result<DnsResponse> try_resolve_cached(DnsQueryView query);
   [[nodiscard]] Task<Result<DnsResponse>> resolve(DnsQueryView query);

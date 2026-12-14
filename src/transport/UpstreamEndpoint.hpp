@@ -75,6 +75,7 @@ struct UpstreamEndpoint {
 };
 
 [[nodiscard]] Result<UpstreamEndpoint> parse_upstream_url(std::string_view url);
+[[nodiscard]] std::string format_upstream_url(const UpstreamEndpoint &endpoint);
 
 [[nodiscard]] Result<SocketAddr> resolve_endpoint_addr(const UpstreamEndpoint &endpoint);
 

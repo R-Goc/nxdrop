@@ -297,6 +297,26 @@ UpstreamPolicy ForwardingResolver::policy() const noexcept {
 
 ConnectionPoolStats ForwardingResolver::connection_pool_stats() const noexcept { return impl_->conn_pool.stats(); }
 
+std::vector<UpstreamHealthSnapshot> ForwardingResolver::upstream_health() const {
+  const NXDROP_TU::UpstreamPool &pool = *impl_->default_pool;
+  std::vector<UpstreamHealthSnapshot> out;
+  out.reserve(pool.endpoints.size());
+  const std::scoped_lock lock(pool.stats_mu);
+  for (std::size_t i = 0; i < pool.endpoints.size(); ++i) {
+    const UpstreamEndpoint &ep = pool.endpoints[i];
+    const NXDROP_TU::UpstreamStats &st = pool.stats[i];
+    out.push_back(UpstreamHealthSnapshot{
+        .url = format_upstream_url(ep),
+        .proto = std::string(transport_proto_name(ep.proto)),
+        .ewma_us = st.ewma_us,
+        .samples = st.samples,
+        .consecutive_failures = st.consecutive_failures,
+        .healthy = (st.consecutive_failures == 0),
+    });
+  }
+  return out;
+}
+
 Result<DnsResponse> ForwardingResolver::try_resolve_cached(DnsQueryView query) {
   DnsQuestion question{};
   if (const auto st = parse_dns_query(query.wire, question); !st) {
