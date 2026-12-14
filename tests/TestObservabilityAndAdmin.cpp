@@ -1069,3 +1069,42 @@ TEST_CASE("AdminServer extended API: stats summary, querylog filters, rules CRUD
 
   admin.stop();
 }
+
+TEST_CASE("AdminServer serves pre-gzipped and plain embedded web UI based on Accept-Encoding", "[admin][webui]") {
+  nxdrop::AdminServerConfig cfg{};
+  cfg.listen_host = "127.0.0.1";
+  cfg.listen_port = 0;
+  auto admin_res = nxdrop::AdminServer::create(std::move(cfg));
+  REQUIRE(admin_res.has_value());
+  auto &admin = **admin_res;
+  REQUIRE(admin.start().has_value());
+  REQUIRE(admin.bound_port() > 0);
+
+  httplib::Client cli("127.0.0.1", admin.bound_port());
+  cli.set_decompress(false);
+
+  const auto plain_res = cli.Get("/");
+  REQUIRE(plain_res != nullptr);
+  CHECK(plain_res->status == 200);
+  CHECK(plain_res->get_header_value("Content-Encoding").empty());
+  CHECK(plain_res->get_header_value("Vary") == "Accept-Encoding");
+  CHECK(plain_res->get_header_value("Cache-Control") == "no-cache");
+  CHECK(plain_res->body.contains("<title>nxdrop</title>"));
+  CHECK(plain_res->body.contains("view-dashboard"));
+  CHECK(plain_res->body.contains("view-config"));
+  CHECK(plain_res->body.contains("buildTomlFromConfig"));
+
+  const httplib::Headers gz_hdr = {{"Accept-Encoding", "deflate, GZip"}};
+  const auto gz_res = cli.Get("/", gz_hdr);
+  REQUIRE(gz_res != nullptr);
+  CHECK(gz_res->status == 200);
+  CHECK(gz_res->get_header_value("Content-Encoding") == "gzip");
+  CHECK(gz_res->get_header_value("Vary") == "Accept-Encoding");
+  CHECK(gz_res->get_header_value("Cache-Control") == "no-cache");
+  REQUIRE(gz_res->body.size() >= 2U);
+  CHECK(static_cast<unsigned char>(gz_res->body[0]) == 0x1FU);
+  CHECK(static_cast<unsigned char>(gz_res->body[1]) == 0x8BU);
+  CHECK(gz_res->body.size() < plain_res->body.size());
+
+  admin.stop();
+}

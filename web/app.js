@@ -1,0 +1,936 @@
+(() => {
+  'use strict';
+
+  const QTYPE_NAMES = {
+    1: 'A',
+    2: 'NS',
+    5: 'CNAME',
+    6: 'SOA',
+    12: 'PTR',
+    15: 'MX',
+    16: 'TXT',
+    28: 'AAAA',
+    33: 'SRV',
+    64: 'SVCB',
+    65: 'HTTPS',
+    255: 'ANY'
+  };
+
+  const VALID_TABS = new Set(['dashboard', 'querylog', 'rules', 'config']);
+
+  const state = {
+    tab: 'dashboard',
+    token: localStorage.getItem('nxdrop_token') || '',
+    qlPaused: false,
+    cfgMode: 'form',
+    cfgWritable: false,
+    cfgLoaded: false,
+    cfgRawDirty: false,
+    cfgAuthTokenSet: false,
+    toastTimer: null,
+    searchTimer: null
+  };
+
+  const $ = (id) => document.getElementById(id);
+
+  function esc(val) {
+    return String(val ?? '').replace(/[&<>"']/g, (ch) => ({
+      '&': '&amp;',
+      '<': '&lt;',
+      '>': '&gt;',
+      '"': '&quot;',
+      "'": '&#39;'
+    }[ch]));
+  }
+
+  function qtypeLabel(code) {
+    return QTYPE_NAMES[code] || ('TYPE' + String(code));
+  }
+
+  function fmtNum(n) {
+    return Number(n || 0).toLocaleString();
+  }
+
+  function fmtLatencyUs(us) {
+    const v = Number(us || 0);
+    if (v >= 1000) return (v / 1000).toFixed(2) + ' ms';
+    return Math.round(v) + ' us';
+  }
+
+  function showToast(msg, kind = 'ok') {
+    const el = $('toast');
+    el.textContent = msg;
+    el.className = 'toast ' + kind;
+    clearTimeout(state.toastTimer);
+    state.toastTimer = setTimeout(() => {
+      el.classList.add('hidden');
+    }, 4500);
+  }
+
+  function setConnState(kind, label, meta) {
+    const badge = $('connBadge');
+    badge.className = 'pill ' + (kind === 'ok' ? 'pill-ok' : kind === 'warn' ? 'pill-warn' : 'pill-err');
+    badge.textContent = label;
+    if (meta !== undefined) {
+      $('metaInfo').textContent = meta;
+    }
+  }
+
+  // --- Theme ---
+  function applyTheme(theme) {
+    if (theme === 'dark' || theme === 'light') {
+      document.documentElement.setAttribute('data-theme', theme);
+    } else {
+      document.documentElement.removeAttribute('data-theme');
+    }
+    const effectiveDark = theme === 'dark' ||
+      (!theme && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+    $('themeToggleBtn').textContent = effectiveDark ? 'Light' : 'Dark';
+  }
+
+  function toggleTheme() {
+    const cur = document.documentElement.getAttribute('data-theme');
+    const prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+    const isDark = cur === 'dark' || (!cur && prefersDark);
+    const next = isDark ? 'light' : 'dark';
+    localStorage.setItem('nxdrop_theme', next);
+    applyTheme(next);
+  }
+
+  // --- API helper ---
+  async function apiFetch(url, opts = {}) {
+    const headers = Object.assign({}, opts.headers || {});
+    if (state.token) {
+      headers.Authorization = 'Bearer ' + state.token;
+    }
+    const res = await fetch(url, Object.assign({}, opts, { headers }));
+    let data = null;
+    const ct = res.headers.get('content-type') || '';
+    if (ct.includes('application/json')) {
+      try { data = await res.json(); } catch (_) { data = null; }
+    }
+    if (res.status === 401) {
+      setConnState('warn', 'Auth required', 'Enter Bearer token to access admin API');
+      $('authBar').classList.remove('hidden');
+      $('tokenInput').focus();
+      const err = new Error('Unauthorized (HTTP 401)');
+      err.status = 401;
+      err.data = data;
+      throw err;
+    }
+    if (!res.ok) {
+      const msg = (data && data.error) ? data.error : ('HTTP ' + res.status);
+      const err = new Error(msg);
+      err.status = res.status;
+      err.data = data;
+      throw err;
+    }
+    return data;
+  }
+
+  async function apiJson(url, method, payload) {
+    return apiFetch(url, {
+      method,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+  }
+
+  // --- Tabs ---
+  function setTab(tabName, pushHash = true) {
+    const target = VALID_TABS.has(tabName) ? tabName : 'dashboard';
+    state.tab = target;
+    document.querySelectorAll('.tab').forEach((btn) => {
+      const active = btn.dataset.tab === target;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-selected', active ? 'true' : 'false');
+    });
+    document.querySelectorAll('.view').forEach((sec) => {
+      sec.classList.toggle('active', sec.dataset.view === target);
+    });
+    if (pushHash && location.hash !== '#' + target) {
+      history.replaceState(null, '', '#' + target);
+    }
+    if (target === 'dashboard') refreshDashboard();
+    else if (target === 'querylog') refreshQueryLog();
+    else if (target === 'rules') refreshRules();
+    else if (target === 'config' && !state.cfgLoaded) loadConfig();
+  }
+
+  // --- Dashboard ---
+  function renderTimeline(buckets) {
+    const wrap = $('timelineWrap');
+    if (!buckets || !buckets.length) {
+      wrap.innerHTML = '<div class="empty-state">No query timeline data yet.</div>';
+      return;
+    }
+    const W = 760;
+    const H = 160;
+    const padL = 36;
+    const padR = 10;
+    const padT = 10;
+    const padB = 22;
+    const plotW = W - padL - padR;
+    const plotH = H - padT - padB;
+
+    const maxTotal = Math.max(1, ...buckets.map((b) => Math.max(b.total || 0, (b.blocked || 0) + (b.cached || 0))));
+    const step = plotW / buckets.length;
+    const barW = Math.max(4, Math.min(28, step * 0.72));
+    const offset = (step - barW) / 2;
+
+    const parts = [];
+    parts.push('<svg class="chart-svg" viewBox="0 0 ' + W + ' ' + H + '" preserveAspectRatio="none" role="img" aria-label="Traffic timeline">');
+    [0, 0.5, 1].forEach((f) => {
+      const y = (padT + plotH * (1 - f)).toFixed(1);
+      const val = Math.round(maxTotal * f);
+      parts.push('<line class="chart-grid" x1="' + padL + '" y1="' + y + '" x2="' + (W - padR) + '" y2="' + y + '"></line>');
+      parts.push('<text class="chart-axis" x="' + (padL - 5) + '" y="' + (Number(y) + 3) + '" text-anchor="end">' + esc(val) + '</text>');
+    });
+
+    buckets.forEach((b, i) => {
+      const total = Number(b.total || 0);
+      const blocked = Number(b.blocked || 0);
+      const cached = Number(b.cached || 0);
+      const allowed = Math.max(0, total - blocked - cached);
+      const x = (padL + i * step + offset).toFixed(1);
+      let yCur = padT + plotH;
+
+      const timeStr = b.ts_ms ? new Date(b.ts_ms).toLocaleTimeString() : ('Bucket ' + (i + 1));
+      const tip = timeStr + ' — Total: ' + total + ', Allowed: ' + allowed + ', Cached: ' + cached + ', Blocked: ' + blocked;
+
+      parts.push('<g><title>' + esc(tip) + '</title>');
+      const segs = [
+        { val: allowed, cls: 'bar-allow' },
+        { val: cached, cls: 'bar-cache' },
+        { val: blocked, cls: 'bar-block' }
+      ];
+      segs.forEach((s) => {
+        if (s.val <= 0) return;
+        const h = (s.val / maxTotal) * plotH;
+        yCur -= h;
+        parts.push('<rect class="' + s.cls + '" x="' + x + '" y="' + yCur.toFixed(1) + '" width="' + barW.toFixed(1) + '" height="' + Math.max(1, h).toFixed(1) + '"></rect>');
+      });
+      parts.push('</g>');
+    });
+
+    const firstTs = buckets[0].ts_ms ? new Date(buckets[0].ts_ms).toLocaleTimeString() : '';
+    const lastTs = buckets[buckets.length - 1].ts_ms ? new Date(buckets[buckets.length - 1].ts_ms).toLocaleTimeString() : '';
+    if (firstTs) {
+      parts.push('<text class="chart-axis" x="' + padL + '" y="' + (H - 5) + '">' + esc(firstTs) + '</text>');
+    }
+    if (lastTs && buckets.length > 1) {
+      parts.push('<text class="chart-axis" x="' + (W - padR) + '" y="' + (H - 5) + '" text-anchor="end">' + esc(lastTs) + '</text>');
+    }
+    parts.push('</svg>');
+    wrap.innerHTML = parts.join('');
+  }
+
+  function renderRankList(containerId, items, actionKind) {
+    const el = $(containerId);
+    if (!items || !items.length) {
+      el.innerHTML = '<div class="empty-state">None yet.</div>';
+      return;
+    }
+    const maxCount = Math.max(1, ...items.map((x) => Number(x.count || 0)));
+    const isAllow = actionKind === 'allow';
+    const btnCls = isAllow ? 'btn btn-ok btn-sm' : 'btn btn-danger btn-sm';
+    const btnLabel = isAllow ? 'Allow' : 'Block';
+    const barCls = isAllow ? 'rank-bar-fill danger' : 'rank-bar-fill';
+
+    el.innerHTML = items.map((item) => {
+      const pct = Math.max(2, Math.round((Number(item.count || 0) / maxCount) * 100));
+      const rule = isAllow ? ('@@||' + item.domain + '^') : ('||' + item.domain + '^');
+      return '<div class="rank-item">' +
+        '<div class="rank-meta">' +
+          '<span class="rank-domain" title="' + esc(item.domain) + '">' + esc(item.domain) + '</span>' +
+          '<div class="rank-bar-bg"><div class="' + barCls + '" style="width:' + pct + '%"></div></div>' +
+        '</div>' +
+        '<span class="rank-count">' + esc(fmtNum(item.count)) + '</span>' +
+        '<button type="button" class="' + btnCls + '" data-quick-rule="' + esc(rule) + '">' + btnLabel + '</button>' +
+      '</div>';
+    }).join('');
+  }
+
+  async function refreshDashboard() {
+    try {
+      const [stats, summary] = await Promise.all([
+        apiFetch('/api/stats'),
+        apiFetch('/api/stats/summary')
+      ]);
+
+      const total = Number(stats.queries_total || 0);
+      const blocked = Number(stats.blocked_total || 0);
+      const rewritten = Number(stats.rewritten_total || 0);
+      const hits = Number(stats.cache_hits_total || 0);
+      const stale = Number(stats.stale_hits_total || 0);
+      const errs = Number(stats.upstream_errors_total || 0);
+      const latSum = Number(stats.latency_us_sum || 0);
+
+      const blockedPct = total > 0 ? ((blocked / total) * 100).toFixed(1) : '0.0';
+      const cachePct = total > 0 ? (((hits + stale) / total) * 100).toFixed(1) : '0.0';
+      const avgMs = total > 0 ? (latSum / total / 1000).toFixed(2) + ' ms' : '0.00 ms';
+
+      $('kpiQueries').textContent = fmtNum(total);
+      $('kpiRewritten').textContent = fmtNum(rewritten) + ' rewritten';
+      $('kpiBlocked').textContent = fmtNum(blocked);
+      $('kpiBlockedPct').textContent = blockedPct + '% of queries';
+      $('kpiCacheRate').textContent = cachePct + '%';
+      $('kpiCacheDetail').textContent = fmtNum(hits) + ' hits · ' + fmtNum(stale) + ' stale';
+      $('kpiLatency').textContent = avgMs;
+      $('kpiRules').textContent = fmtNum(stats.rule_count);
+      $('kpiGen').textContent = 'gen #' + (stats.generation || 0);
+      $('kpiErrors').textContent = fmtNum(errs);
+      $('kpiWindowSub').textContent = fmtNum(summary.window_queries) + ' in log window';
+
+      if (document.activeElement !== $('policySelect')) {
+        $('policySelect').value = stats.policy || 'fastest';
+      }
+
+      setConnState('ok', 'Connected', 'Gen #' + (stats.generation || 0) + ' · Policy: ' + (stats.policy || 'fastest'));
+
+      const pool = stats.pool || {};
+      $('poolCreated').textContent = fmtNum(pool.connections_created);
+      $('poolReused').textContent = fmtNum(pool.connections_reused);
+      $('poolRetries').textContent = fmtNum(pool.reconnect_retries);
+
+      const ups = stats.upstreams || [];
+      $('upstreamsBody').innerHTML = ups.length ? ups.map((u) => {
+        const samples = Number(u.samples || 0);
+        const fails = Number(u.consecutive_failures || 0);
+        const idle = samples === 0 && fails === 0;
+        const hCls = idle ? 'b-idle' : (u.healthy && fails === 0 ? 'b-healthy' : 'b-degraded');
+        const hText = idle ? 'idle' : (u.healthy && fails === 0 ? 'healthy' : 'degraded');
+        const ewma = samples > 0 ? (Number(u.ewma_us || 0) / 1000).toFixed(2) + ' ms' : '-';
+        return '<tr>' +
+          '<td><code>' + esc(u.url) + '</code></td>' +
+          '<td><span class="badge b-proto">' + esc(u.proto) + '</span></td>' +
+          '<td class="num">' + esc(ewma) + '</td>' +
+          '<td class="num">' + esc(fmtNum(samples)) + '</td>' +
+          '<td class="num">' + esc(fmtNum(fails)) + '</td>' +
+          '<td><span class="badge ' + hCls + '">' + hText + '</span></td>' +
+        '</tr>';
+      }).join('') : '<tr><td colspan="6" class="empty-cell">No upstreams reported.</td></tr>';
+
+      renderTimeline(summary.timeline || []);
+      renderRankList('topBlockedList', summary.top_blocked || [], 'allow');
+      renderRankList('topQueriedList', summary.top_queried || [], 'block');
+
+      const clients = summary.top_clients || [];
+      $('topClientsBody').innerHTML = clients.length ? clients.map((c) =>
+        '<tr><td><code>' + esc(c.client_ip) + '</code></td>' +
+        '<td class="num">' + esc(fmtNum(c.count)) + '</td>' +
+        '<td class="num">' + esc(fmtNum(c.blocked)) + '</td></tr>'
+      ).join('') : '<tr><td colspan="3" class="empty-cell">None yet.</td></tr>';
+
+      const qtypes = summary.qtypes || [];
+      $('qtypesBody').innerHTML = qtypes.length ? qtypes.map((qt) =>
+        '<tr><td><strong>' + esc(qtypeLabel(qt.qtype)) + '</strong></td>' +
+        '<td class="num">' + esc(qt.qtype) + '</td>' +
+        '<td class="num">' + esc(fmtNum(qt.count)) + '</td></tr>'
+      ).join('') : '<tr><td colspan="3" class="empty-cell">None yet.</td></tr>';
+    } catch (err) {
+      if (err.status !== 401) {
+        setConnState('err', 'Offline', err.message);
+      }
+    }
+  }
+
+  // --- Query Log ---
+  async function refreshQueryLog() {
+    const params = new URLSearchParams();
+    params.set('limit', $('qlLimit').value || '100');
+    const q = $('qlSearch').value.trim();
+    const action = $('qlAction').value;
+    const cache = $('qlCache').value;
+    if (q) params.set('q', q);
+    if (action) params.set('action', action);
+    if (cache) params.set('cache', cache);
+
+    try {
+      const entries = await apiFetch('/api/querylog?' + params.toString());
+      const rows = (entries || []).map((e) => {
+        const ts = e.timestamp_ms ? new Date(e.timestamp_ms).toLocaleTimeString() : '-';
+        const actCls = e.action === 'block' ? 'b-block' : (e.action === 'rewrite' ? 'b-rewrite' : 'b-allow');
+        const cacheCls = e.cache_status === 'hit' ? 'b-hit' : (e.cache_status === 'stale' ? 'b-stale' : 'b-miss');
+        const ruleHtml = e.rule_text ? '<code>' + esc(e.rule_text) + '</code>' : '<span class="meta-text">-</span>';
+        const isBlocked = e.action === 'block';
+        const quickRule = isBlocked ? ('@@||' + e.qname + '^') : ('||' + e.qname + '^');
+        const quickBtn = '<button type="button" class="btn btn-sm ' + (isBlocked ? 'btn-ok' : 'btn-danger') +
+          '" data-quick-rule="' + esc(quickRule) + '">' + (isBlocked ? 'Allow' : 'Block') + '</button>';
+        return '<tr>' +
+          '<td>' + esc(ts) + '</td>' +
+          '<td><code>' + esc(e.client_ip) + '</code></td>' +
+          '<td><code>' + esc(e.qname) + '</code></td>' +
+          '<td>' + esc(qtypeLabel(e.qtype)) + '</td>' +
+          '<td><span class="badge ' + actCls + '">' + esc(e.action) + '</span></td>' +
+          '<td><span class="badge ' + cacheCls + '">' + esc(e.cache_status) + '</span></td>' +
+          '<td class="num">' + esc(fmtLatencyUs(e.latency_us)) + '</td>' +
+          '<td>' + ruleHtml + '</td>' +
+          '<td class="num">' + quickBtn + '</td>' +
+        '</tr>';
+      }).join('');
+      $('queryLogBody').innerHTML = rows || '<tr><td colspan="9" class="empty-cell">No matching queries.</td></tr>';
+    } catch (err) {
+      if (err.status !== 401) {
+        showToast('Query log failed: ' + err.message, 'err');
+      }
+    }
+  }
+
+  // --- Rules & Lists ---
+  async function refreshRules() {
+    try {
+      const data = await apiFetch('/api/rules');
+      $('rulesSummaryMeta').textContent = 'Gen #' + (data.generation || 0) + ' · ' + fmtNum(data.rule_count) + ' total rules';
+
+      const lists = data.lists || [];
+      $('filterListsBody').innerHTML = lists.length ? lists.map((l) =>
+        '<tr>' +
+          '<td>' + esc(l.name || '-') + '</td>' +
+          '<td><code>' + esc(l.path) + '</code></td>' +
+          '<td>' + (l.url ? '<code>' + esc(l.url) + '</code>' : '<span class="meta-text">-</span>') + '</td>' +
+        '</tr>'
+      ).join('') : '<tr><td colspan="3" class="empty-cell">No filter lists configured.</td></tr>';
+
+      const custom = data.custom_rules || [];
+      $('customRulesBody').innerHTML = custom.length ? custom.map((r) =>
+        '<tr>' +
+          '<td><code>' + esc(r) + '</code></td>' +
+          '<td class="num"><button type="button" class="btn btn-danger btn-sm" data-del-rule="' + esc(r) + '">Delete</button></td>' +
+        '</tr>'
+      ).join('') : '<tr><td colspan="2" class="empty-cell">No custom rules configured.</td></tr>';
+    } catch (err) {
+      if (err.status !== 401) {
+        showToast('Failed to load rules: ' + err.message, 'err');
+      }
+    }
+  }
+
+  async function addQuickRule(rule) {
+    try {
+      const r = await apiJson('/api/rules', 'POST', { rule });
+      showToast('Added rule ' + rule + ' (gen #' + r.generation + ')', 'ok');
+      if (state.tab === 'dashboard') refreshDashboard();
+      else if (state.tab === 'querylog') refreshQueryLog();
+      else if (state.tab === 'rules') refreshRules();
+    } catch (err) {
+      if (err.status !== 401) showToast('Add rule failed: ' + err.message, 'err');
+    }
+  }
+
+  async function deleteCustomRule(rule) {
+    try {
+      const r = await apiJson('/api/rules', 'DELETE', { rule });
+      showToast('Removed rule (gen #' + r.generation + ')', 'ok');
+      refreshRules();
+    } catch (err) {
+      if (err.status !== 401) showToast('Delete rule failed: ' + err.message, 'err');
+    }
+  }
+
+  // --- Configuration ---
+  function setCfgBanner(msg, kind) {
+    const el = $('cfgBanner');
+    if (!msg) {
+      el.classList.add('hidden');
+      return;
+    }
+    el.textContent = msg;
+    el.className = 'banner ' + kind;
+  }
+
+  function tomlQuote(str) {
+    let out = '"';
+    for (let i = 0; i < str.length; i++) {
+      const ch = str[i];
+      const code = str.charCodeAt(i);
+      if (ch === '"') out += '\\"';
+      else if (ch === '\\') out += '\\\\';
+      else if (ch === '\b') out += '\\b';
+      else if (ch === '\f') out += '\\f';
+      else if (ch === '\n') out += '\\n';
+      else if (ch === '\r') out += '\\r';
+      else if (ch === '\t') out += '\\t';
+      else if (code < 0x20 || code === 0x7f) out += '\\u' + code.toString(16).padStart(4, '0');
+      else out += ch;
+    }
+    return out + '"';
+  }
+
+  function tomlStrArray(arr) {
+    return '[' + (arr || []).map((s) => tomlQuote(String(s))).join(', ') + ']';
+  }
+
+  function buildTomlFromConfig(cfg) {
+    const lines = [];
+    const s = cfg.server || {};
+    lines.push('[server]');
+    lines.push('listen_udp = ' + tomlQuote(s.listen_udp || '0.0.0.0:53'));
+    lines.push('workers = ' + Math.max(0, Number(s.workers || 0)));
+    lines.push('reuse_port = ' + (s.reuse_port ? 'true' : 'false'));
+    lines.push('block_mode = ' + tomlQuote(s.block_mode || 'null_ip'));
+    if (s.tls_cert) lines.push('tls_cert = ' + tomlQuote(s.tls_cert));
+    if (s.tls_key) lines.push('tls_key = ' + tomlQuote(s.tls_key));
+    if (s.listen_tcp) lines.push('listen_tcp = ' + tomlQuote(s.listen_tcp));
+    if (s.listen_dot) lines.push('listen_dot = ' + tomlQuote(s.listen_dot));
+    if (s.listen_doh) lines.push('listen_doh = ' + tomlQuote(s.listen_doh));
+    if (s.listen_doq) lines.push('listen_doq = ' + tomlQuote(s.listen_doq));
+    if (s.listen_doh3) lines.push('listen_doh3 = ' + tomlQuote(s.listen_doh3));
+
+    const u = cfg.upstreams || {};
+    lines.push('');
+    lines.push('[upstreams]');
+    lines.push('policy = ' + tomlQuote(u.policy || 'fastest'));
+    lines.push('timeout_ms = ' + Math.max(1, Number(u.timeout_ms || 2000)));
+    lines.push('servers = ' + tomlStrArray(u.servers || []));
+    (u.conditional || []).forEach((c) => {
+      if (!c.domain) return;
+      lines.push('');
+      lines.push('[[upstreams.conditional]]');
+      lines.push('domain = ' + tomlQuote(c.domain));
+      lines.push('servers = ' + tomlStrArray(c.servers || []));
+    });
+
+    const ca = cfg.cache || {};
+    lines.push('');
+    lines.push('[cache]');
+    lines.push('shard_count = ' + Math.max(1, Number(ca.shard_count || 16)));
+    lines.push('max_entries_per_shard = ' + Math.max(1, Number(ca.max_entries_per_shard || 1024)));
+    lines.push('stale_grace_secs = ' + Math.max(0, Number(ca.stale_grace_secs || 0)));
+    lines.push('stale_reply_ttl_secs = ' + Math.max(0, Number(ca.stale_reply_ttl_secs || 0)));
+    lines.push('max_ttl_secs = ' + Math.max(1, Number(ca.max_ttl_secs || 86400)));
+
+    const r = cfg.rules || {};
+    lines.push('');
+    lines.push('[rules]');
+    if (r.dhcp_leases_path) lines.push('dhcp_leases_path = ' + tomlQuote(r.dhcp_leases_path));
+    lines.push('custom_rules = ' + tomlStrArray(r.custom_rules || []));
+    (r.lists || []).forEach((fl) => {
+      if (!fl.path) return;
+      lines.push('');
+      lines.push('[[rules.lists]]');
+      if (fl.name) lines.push('name = ' + tomlQuote(fl.name));
+      lines.push('path = ' + tomlQuote(fl.path));
+      if (fl.url) lines.push('url = ' + tomlQuote(fl.url));
+    });
+
+    (cfg.clients || []).forEach((cl) => {
+      if (!cl.name) return;
+      lines.push('');
+      lines.push('[[clients]]');
+      lines.push('name = ' + tomlQuote(cl.name));
+      if (cl.ips && cl.ips.length) lines.push('ips = ' + tomlStrArray(cl.ips));
+      if (cl.cidrs && cl.cidrs.length) lines.push('cidrs = ' + tomlStrArray(cl.cidrs));
+      if (cl.tags && cl.tags.length) lines.push('tags = ' + tomlStrArray(cl.tags));
+    });
+
+    const a = cfg.admin || {};
+    lines.push('');
+    lines.push('[admin]');
+    lines.push('enabled = ' + (a.enabled ? 'true' : 'false'));
+    lines.push('listen = ' + tomlQuote(a.listen || '127.0.0.1:8080'));
+    if (a.auth_token) {
+      lines.push('auth_token = ' + tomlQuote(a.auth_token));
+    }
+    return lines.join('\n') + '\n';
+  }
+
+  function makeDynRow(fields, removeLabel = 'Remove') {
+    const row = document.createElement('div');
+    row.className = 'dyn-row';
+    fields.forEach((f) => {
+      const inp = document.createElement('input');
+      inp.type = 'text';
+      inp.placeholder = f.placeholder || '';
+      inp.value = f.value || '';
+      inp.dataset.field = f.name;
+      row.appendChild(inp);
+    });
+    const del = document.createElement('button');
+    del.type = 'button';
+    del.className = 'btn btn-danger btn-sm';
+    del.textContent = removeLabel;
+    del.addEventListener('click', () => row.remove());
+    row.appendChild(del);
+    return row;
+  }
+
+  function addUpstreamRow(url = '') {
+    $('cfgUpstreamsList').appendChild(makeDynRow([
+      { name: 'url', placeholder: 'udp://1.1.1.1:53 or tls://9.9.9.9:853', value: url }
+    ]));
+  }
+
+  function addCondRow(domain = '', servers = []) {
+    $('cfgCondList').appendChild(makeDynRow([
+      { name: 'domain', placeholder: 'Domain suffix (e.g. lan)', value: domain },
+      { name: 'servers', placeholder: 'Comma-separated upstreams', value: (servers || []).join(', ') }
+    ]));
+  }
+
+  function addFilterListRow(name = '', path = '', url = '') {
+    $('cfgListsWrap').appendChild(makeDynRow([
+      { name: 'name', placeholder: 'Name', value: name },
+      { name: 'path', placeholder: 'Local file path', value: path },
+      { name: 'url', placeholder: 'Source URL (optional)', value: url }
+    ]));
+  }
+
+  function addClientRow(name = '', ips = [], cidrs = [], tags = []) {
+    $('cfgClientsWrap').appendChild(makeDynRow([
+      { name: 'name', placeholder: 'Client name', value: name },
+      { name: 'ips', placeholder: 'IPs (comma-sep)', value: (ips || []).join(', ') },
+      { name: 'cidrs', placeholder: 'CIDRs (comma-sep)', value: (cidrs || []).join(', ') },
+      { name: 'tags', placeholder: 'Tags (comma-sep)', value: (tags || []).join(', ') }
+    ]));
+  }
+
+  function splitCsv(str) {
+    return String(str || '').split(',').map((s) => s.trim()).filter(Boolean);
+  }
+
+  function populateConfigForm(data) {
+    const s = data.server || {};
+    $('cfg_listen_udp').value = s.listen_udp || '';
+    $('cfg_listen_tcp').value = s.listen_tcp || '';
+    $('cfg_workers').value = s.workers ?? 0;
+    $('cfg_reuse_port').checked = Boolean(s.reuse_port);
+    $('cfg_block_mode').value = s.block_mode || 'null_ip';
+    $('cfg_tls_cert').value = s.tls_cert || '';
+    $('cfg_tls_key').value = s.tls_key || '';
+    $('cfg_listen_dot').value = s.listen_dot || '';
+    $('cfg_listen_doh').value = s.listen_doh || '';
+    $('cfg_listen_doq').value = s.listen_doq || '';
+    $('cfg_listen_doh3').value = s.listen_doh3 || '';
+
+    const u = data.upstreams || {};
+    $('cfg_up_policy').value = u.policy || 'fastest';
+    $('cfg_up_timeout').value = u.timeout_ms ?? 2000;
+    $('cfgUpstreamsList').innerHTML = '';
+    (u.servers || []).forEach((srv) => addUpstreamRow(srv));
+    $('cfgCondList').innerHTML = '';
+    (u.conditional || []).forEach((c) => addCondRow(c.domain, c.servers));
+
+    const ca = data.cache || {};
+    $('cfg_cache_shards').value = ca.shard_count ?? 16;
+    $('cfg_cache_entries').value = ca.max_entries_per_shard ?? 1024;
+    $('cfg_cache_stale_grace').value = ca.stale_grace_secs ?? 30;
+    $('cfg_cache_stale_ttl').value = ca.stale_reply_ttl_secs ?? 5;
+    $('cfg_cache_max_ttl').value = ca.max_ttl_secs ?? 86400;
+
+    const r = data.rules || {};
+    $('cfg_dhcp_leases').value = r.dhcp_leases_path || '';
+    $('cfgListsWrap').innerHTML = '';
+    (r.lists || []).forEach((fl) => addFilterListRow(fl.name, fl.path, fl.url));
+    $('cfg_custom_rules').value = (r.custom_rules || []).join('\n');
+
+    $('cfgClientsWrap').innerHTML = '';
+    (data.clients || []).forEach((cl) => addClientRow(cl.name, cl.ips, cl.cidrs, cl.tags));
+
+    const a = data.admin || {};
+    $('cfg_admin_enabled').checked = Boolean(a.enabled);
+    $('cfg_admin_listen').value = a.listen || '';
+    $('cfg_admin_token').value = '';
+    state.cfgAuthTokenSet = Boolean(a.auth_token_set);
+    $('cfgTokenHint').textContent = state.cfgAuthTokenSet ? '(currently set)' : '(not set)';
+
+    $('cfgTomlEditor').value = data.toml || buildTomlFromConfig(readConfigForm());
+    state.cfgRawDirty = false;
+  }
+
+  function readConfigForm() {
+    const upServers = Array.from($('cfgUpstreamsList').querySelectorAll('.dyn-row'))
+      .map((row) => row.querySelector('[data-field="url"]').value.trim())
+      .filter(Boolean);
+
+    const conditional = Array.from($('cfgCondList').querySelectorAll('.dyn-row'))
+      .map((row) => ({
+        domain: row.querySelector('[data-field="domain"]').value.trim(),
+        servers: splitCsv(row.querySelector('[data-field="servers"]').value)
+      }))
+      .filter((c) => c.domain);
+
+    const lists = Array.from($('cfgListsWrap').querySelectorAll('.dyn-row'))
+      .map((row) => ({
+        name: row.querySelector('[data-field="name"]').value.trim(),
+        path: row.querySelector('[data-field="path"]').value.trim(),
+        url: row.querySelector('[data-field="url"]').value.trim()
+      }))
+      .filter((fl) => fl.path);
+
+    const custom_rules = $('cfg_custom_rules').value
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    const clients = Array.from($('cfgClientsWrap').querySelectorAll('.dyn-row'))
+      .map((row) => ({
+        name: row.querySelector('[data-field="name"]').value.trim(),
+        ips: splitCsv(row.querySelector('[data-field="ips"]').value),
+        cidrs: splitCsv(row.querySelector('[data-field="cidrs"]').value),
+        tags: splitCsv(row.querySelector('[data-field="tags"]').value)
+      }))
+      .filter((cl) => cl.name);
+
+    return {
+      server: {
+        listen_udp: $('cfg_listen_udp').value.trim(),
+        listen_tcp: $('cfg_listen_tcp').value.trim(),
+        workers: Number($('cfg_workers').value || 0),
+        reuse_port: $('cfg_reuse_port').checked,
+        block_mode: $('cfg_block_mode').value,
+        tls_cert: $('cfg_tls_cert').value.trim(),
+        tls_key: $('cfg_tls_key').value.trim(),
+        listen_dot: $('cfg_listen_dot').value.trim(),
+        listen_doh: $('cfg_listen_doh').value.trim(),
+        listen_doq: $('cfg_listen_doq').value.trim(),
+        listen_doh3: $('cfg_listen_doh3').value.trim()
+      },
+      upstreams: {
+        policy: $('cfg_up_policy').value,
+        timeout_ms: Number($('cfg_up_timeout').value || 2000),
+        servers: upServers,
+        conditional
+      },
+      cache: {
+        shard_count: Number($('cfg_cache_shards').value || 16),
+        max_entries_per_shard: Number($('cfg_cache_entries').value || 1024),
+        stale_grace_secs: Number($('cfg_cache_stale_grace').value || 0),
+        stale_reply_ttl_secs: Number($('cfg_cache_stale_ttl').value || 0),
+        max_ttl_secs: Number($('cfg_cache_max_ttl').value || 86400)
+      },
+      rules: {
+        dhcp_leases_path: $('cfg_dhcp_leases').value.trim(),
+        lists,
+        custom_rules
+      },
+      clients,
+      admin: {
+        enabled: $('cfg_admin_enabled').checked,
+        listen: $('cfg_admin_listen').value.trim(),
+        auth_token: $('cfg_admin_token').value
+      }
+    };
+  }
+
+  function currentTomlText() {
+    if (state.cfgMode === 'toml') {
+      return $('cfgTomlEditor').value;
+    }
+    return buildTomlFromConfig(readConfigForm());
+  }
+
+  function setConfigMode(mode) {
+    if (mode === state.cfgMode) return;
+    if (mode === 'toml') {
+      $('cfgTomlEditor').value = buildTomlFromConfig(readConfigForm());
+      state.cfgRawDirty = false;
+    } else if (state.cfgRawDirty) {
+      setCfgBanner('Note: Raw TOML edits are not parsed back into the structured form until saved.', 'warn');
+    }
+    state.cfgMode = mode;
+    $('modeFormBtn').classList.toggle('active', mode === 'form');
+    $('modeTomlBtn').classList.toggle('active', mode === 'toml');
+    $('cfgFormWrap').classList.toggle('hidden', mode !== 'form');
+    $('cfgTomlWrap').classList.toggle('hidden', mode !== 'toml');
+  }
+
+  async function loadConfig() {
+    setCfgBanner('', '');
+    try {
+      const data = await apiFetch('/api/config');
+      state.cfgLoaded = true;
+      state.cfgWritable = Boolean(data.writable);
+      $('cfgPath').textContent = data.config_path || '(in-memory / no config file)';
+      const badge = $('cfgWritableBadge');
+      badge.className = 'pill ' + (state.cfgWritable ? 'pill-ok' : 'pill-warn');
+      badge.textContent = state.cfgWritable ? 'Writable' : 'Read-only';
+      $('cfgSaveBtn').disabled = !state.cfgWritable;
+      populateConfigForm(data);
+    } catch (err) {
+      if (err.status !== 401) {
+        setCfgBanner('Failed to load configuration: ' + err.message, 'err');
+      }
+    }
+  }
+
+  async function validateConfig() {
+    const toml = currentTomlText();
+    try {
+      await apiJson('/api/config/validate', 'POST', { toml });
+      setCfgBanner('Configuration TOML is valid.', 'ok');
+    } catch (err) {
+      if (err.status !== 401) {
+        setCfgBanner('Validation error: ' + err.message, 'err');
+      }
+    }
+  }
+
+  async function saveConfig() {
+    const toml = currentTomlText();
+    try {
+      const r = await apiJson('/api/config', 'PUT', { toml });
+      const notes = ['Configuration saved.'];
+      if (r.reloaded_rules) {
+        notes.push('Rules reloaded (gen #' + r.generation + ', ' + fmtNum(r.rule_count) + ' rules).');
+      }
+      if (r.restart_required) {
+        notes.push('Restart required for listener/worker/cache changes to take effect.');
+      }
+      setCfgBanner(notes.join(' '), r.restart_required ? 'warn' : 'ok');
+      showToast('Configuration saved', 'ok');
+      await loadConfig();
+    } catch (err) {
+      if (err.status !== 401) {
+        setCfgBanner('Save failed: ' + err.message, 'err');
+      }
+    }
+  }
+
+  // --- Event wiring ---
+  function initEvents() {
+    $('themeToggleBtn').addEventListener('click', toggleTheme);
+
+    $('authToggleBtn').addEventListener('click', () => {
+      $('authBar').classList.toggle('hidden');
+      if (!$('authBar').classList.contains('hidden')) $('tokenInput').focus();
+    });
+    $('closeAuthBtn').addEventListener('click', () => $('authBar').classList.add('hidden'));
+    $('clearTokenBtn').addEventListener('click', () => {
+      state.token = '';
+      $('tokenInput').value = '';
+      localStorage.removeItem('nxdrop_token');
+      showToast('Auth token cleared', 'warn');
+    });
+    $('authForm').addEventListener('submit', (ev) => {
+      ev.preventDefault();
+      state.token = $('tokenInput').value.trim();
+      if (state.token) localStorage.setItem('nxdrop_token', state.token);
+      else localStorage.removeItem('nxdrop_token');
+      $('authBar').classList.add('hidden');
+      refreshActive();
+    });
+
+    $('refreshBtn').addEventListener('click', refreshActive);
+
+    document.querySelectorAll('.tab').forEach((btn) => {
+      btn.addEventListener('click', () => setTab(btn.dataset.tab));
+    });
+    window.addEventListener('hashchange', () => {
+      const h = location.hash.replace(/^#/, '');
+      if (VALID_TABS.has(h) && h !== state.tab) setTab(h, false);
+    });
+
+    $('applyPolicyBtn').addEventListener('click', async () => {
+      const mode = $('policySelect').value;
+      try {
+        await apiJson('/api/upstream-mode', 'POST', { mode });
+        showToast('Upstream policy set to ' + mode, 'ok');
+        refreshDashboard();
+      } catch (err) {
+        if (err.status !== 401) showToast('Failed to set policy: ' + err.message, 'err');
+      }
+    });
+
+    // Delegated quick block/allow & custom rule delete
+    document.addEventListener('click', (ev) => {
+      const quickBtn = ev.target.closest('[data-quick-rule]');
+      if (quickBtn) {
+        addQuickRule(quickBtn.dataset.quickRule);
+        return;
+      }
+      const delBtn = ev.target.closest('[data-del-rule]');
+      if (delBtn) {
+        deleteCustomRule(delBtn.dataset.delRule);
+      }
+    });
+
+    // Query log controls
+    $('qlSearch').addEventListener('input', () => {
+      clearTimeout(state.searchTimer);
+      state.searchTimer = setTimeout(refreshQueryLog, 250);
+    });
+    ['qlAction', 'qlCache', 'qlLimit'].forEach((id) => {
+      $(id).addEventListener('change', refreshQueryLog);
+    });
+    $('qlPauseBtn').addEventListener('click', () => {
+      state.qlPaused = !state.qlPaused;
+      $('qlPauseBtn').textContent = state.qlPaused ? 'Resume' : 'Pause';
+    });
+    $('qlRefreshBtn').addEventListener('click', refreshQueryLog);
+
+    // Rules controls
+    $('ruleTestForm').addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const domain = $('testDomain').value.trim();
+      if (!domain) return;
+      const params = new URLSearchParams({ domain, qtype: $('testQtype').value });
+      const client = $('testClient').value.trim();
+      if (client) params.set('client', client);
+      try {
+        const r = await apiFetch('/api/rules/test?' + params.toString());
+        const box = $('ruleTestResult');
+        const cls = r.action === 'block' ? 'b-block' : (r.action === 'rewrite' ? 'b-rewrite' : 'b-allow');
+        const matched = r.has_rule_loc
+          ? (r.rule_text ? 'Matched rule: <code>' + esc(r.rule_text) + '</code>' : 'Matched compiled rule')
+          : '<span class="meta-text">No matching rule (default allow)</span>';
+        box.innerHTML = '<code>' + esc(r.domain) + '</code>' +
+          '<span class="badge ' + cls + '">' + esc(r.action) + '</span>' +
+          '<span>' + matched + '</span>';
+        box.classList.remove('hidden');
+      } catch (err) {
+        if (err.status !== 401) showToast('Rule test failed: ' + err.message, 'err');
+      }
+    });
+
+    $('reloadListsBtn').addEventListener('click', async () => {
+      try {
+        const r = await apiJson('/api/reload', 'POST', {});
+        showToast('Reloaded filter lists (gen #' + r.generation + ', ' + fmtNum(r.rule_count) + ' rules)', 'ok');
+        refreshRules();
+      } catch (err) {
+        if (err.status !== 401) showToast('Reload failed: ' + err.message, 'err');
+      }
+    });
+
+    $('addRuleForm').addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const rule = $('newRuleInput').value.trim();
+      if (!rule) return;
+      $('newRuleInput').value = '';
+      await addQuickRule(rule);
+    });
+
+    // Config controls
+    $('modeFormBtn').addEventListener('click', () => setConfigMode('form'));
+    $('modeTomlBtn').addEventListener('click', () => setConfigMode('toml'));
+    $('cfgTomlEditor').addEventListener('input', () => { state.cfgRawDirty = true; });
+    $('addUpstreamBtn').addEventListener('click', () => addUpstreamRow(''));
+    $('addCondBtn').addEventListener('click', () => addCondRow('', []));
+    $('addListBtn').addEventListener('click', () => addFilterListRow('', '', ''));
+    $('addClientBtn').addEventListener('click', () => addClientRow('', [], [], []));
+    $('cfgValidateBtn').addEventListener('click', validateConfig);
+    $('cfgSaveBtn').addEventListener('click', saveConfig);
+  }
+
+  function refreshActive() {
+    if (state.tab === 'dashboard') refreshDashboard();
+    else if (state.tab === 'querylog') refreshQueryLog();
+    else if (state.tab === 'rules') refreshRules();
+    else if (state.tab === 'config') loadConfig();
+  }
+
+  // --- Boot ---
+  applyTheme(localStorage.getItem('nxdrop_theme'));
+  $('tokenInput').value = state.token;
+  initEvents();
+
+  const initialTab = location.hash.replace(/^#/, '');
+  setTab(VALID_TABS.has(initialTab) ? initialTab : 'dashboard', false);
+
+  setInterval(() => {
+    if (document.hidden) return;
+    if (state.tab === 'dashboard') refreshDashboard();
+    else if (state.tab === 'querylog' && !state.qlPaused) refreshQueryLog();
+  }, 5000);
+})();

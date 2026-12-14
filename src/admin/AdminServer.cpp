@@ -1039,9 +1039,17 @@ struct AdminServer::Impl {
   }
 
   void register_routes() {
-    server.Get("/", [](const httplib::Request & /*req*/, httplib::Response &res) {
+    server.Get("/", [](const httplib::Request &req, httplib::Response &res) {
       res.status = 200;
-      res.set_content(kWebUiHtml.data(), kWebUiHtml.size(), "text/html; charset=utf-8");
+      res.set_header("Vary", "Accept-Encoding");
+      res.set_header("Cache-Control", "no-cache");
+      if (NXDROP_TU::icontains_ascii(req.get_header_value("Accept-Encoding"), "gzip")) {
+        res.set_header("Content-Encoding", "gzip");
+        res.set_content(reinterpret_cast<const char *>(kWebUiHtmlGzip.data()), kWebUiHtmlGzip.size(),
+                        "text/html; charset=utf-8");
+      } else {
+        res.set_content(kWebUiHtml.data(), kWebUiHtml.size(), "text/html; charset=utf-8");
+      }
     });
     server.Get("/metrics", [this](const httplib::Request &req, httplib::Response &res) { handle_metrics(req, res); });
     server.Get("/api/stats", [this](const httplib::Request &req, httplib::Response &res) { handle_stats(req, res); });

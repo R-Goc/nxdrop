@@ -1,0 +1,419 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>nxdrop</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<div class="shell">
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true"></span>
+      <div>
+        <h1>nxdrop</h1>
+        <div class="status-line">
+          <span class="pill pill-muted" id="connBadge">Connecting</span>
+          <span class="meta-text" id="metaInfo">Loading status...</span>
+        </div>
+      </div>
+    </div>
+    <div class="topbar-actions">
+      <button type="button" class="btn btn-sec" id="authToggleBtn">Auth</button>
+      <button type="button" class="btn btn-sec" id="themeToggleBtn" title="Toggle light/dark theme">Theme</button>
+      <button type="button" class="btn btn-sec" id="refreshBtn">Refresh</button>
+    </div>
+  </header>
+
+  <section class="auth-bar hidden" id="authBar" aria-label="Bearer token authentication">
+    <form class="auth-form" id="authForm">
+      <label for="tokenInput">Bearer Token</label>
+      <input id="tokenInput" type="password" autocomplete="off" placeholder="Enter admin auth_token">
+      <button type="submit" class="btn btn-pri">Save &amp; Connect</button>
+      <button type="button" class="btn btn-sec" id="clearTokenBtn">Clear</button>
+      <button type="button" class="btn btn-ghost" id="closeAuthBtn">Close</button>
+    </form>
+  </section>
+
+  <div class="toast hidden" id="toast" role="status" aria-live="polite"></div>
+
+  <nav class="tabs" role="tablist" aria-label="Console sections">
+    <button type="button" class="tab active" role="tab" data-tab="dashboard" aria-selected="true">Dashboard</button>
+    <button type="button" class="tab" role="tab" data-tab="querylog" aria-selected="false">Query Log</button>
+    <button type="button" class="tab" role="tab" data-tab="rules" aria-selected="false">Rules &amp; Lists</button>
+    <button type="button" class="tab" role="tab" data-tab="config" aria-selected="false">Configuration</button>
+  </nav>
+
+  <main>
+    <!-- DASHBOARD -->
+    <section class="view active" id="view-dashboard" data-view="dashboard">
+      <div class="kpi-grid">
+        <div class="kpi-card">
+          <div class="kpi-label">Total Queries</div>
+          <div class="kpi-value" id="kpiQueries">-</div>
+          <div class="kpi-sub" id="kpiRewritten">0 rewritten</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Blocked</div>
+          <div class="kpi-value kpi-danger" id="kpiBlocked">-</div>
+          <div class="kpi-sub" id="kpiBlockedPct">0.0%</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Cache Hit Rate</div>
+          <div class="kpi-value kpi-ok" id="kpiCacheRate">-</div>
+          <div class="kpi-sub" id="kpiCacheDetail">0 hits · 0 stale</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Avg Latency</div>
+          <div class="kpi-value" id="kpiLatency">-</div>
+          <div class="kpi-sub" id="kpiLatencySub">per query</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Active Rules</div>
+          <div class="kpi-value" id="kpiRules">-</div>
+          <div class="kpi-sub" id="kpiGen">gen #0</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Upstream Errors</div>
+          <div class="kpi-value kpi-warn" id="kpiErrors">-</div>
+          <div class="kpi-sub" id="kpiWindowSub">0 in log window</div>
+        </div>
+      </div>
+
+      <section class="panel">
+        <div class="panel-head">
+          <h2>Traffic Timeline</h2>
+          <div class="legend">
+            <span><i class="dot dot-allow"></i>Allowed</span>
+            <span><i class="dot dot-cache"></i>Cached</span>
+            <span><i class="dot dot-block"></i>Blocked</span>
+          </div>
+        </div>
+        <div class="chart-wrap" id="timelineWrap">
+          <div class="empty-state">No query timeline data yet.</div>
+        </div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-head">
+          <h2>Upstream Health &amp; Policy</h2>
+          <div class="inline-controls">
+            <label for="policySelect" class="sr-only">Upstream policy</label>
+            <select id="policySelect">
+              <option value="fastest">fastest (EWMA)</option>
+              <option value="parallel">parallel</option>
+              <option value="round_robin">round_robin</option>
+            </select>
+            <button type="button" class="btn btn-pri btn-sm" id="applyPolicyBtn">Apply</button>
+          </div>
+        </div>
+        <div class="pool-strip" id="poolStrip">
+          <span>Pool Created: <strong id="poolCreated">0</strong></span>
+          <span>Reused: <strong id="poolReused">0</strong></span>
+          <span>Retries: <strong id="poolRetries">0</strong></span>
+        </div>
+        <div class="tbl-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Upstream URL</th>
+                <th>Proto</th>
+                <th class="num">EWMA Latency</th>
+                <th class="num">Samples</th>
+                <th class="num">Failures</th>
+                <th>Health</th>
+              </tr>
+            </thead>
+            <tbody id="upstreamsBody">
+              <tr><td colspan="6" class="empty-cell">No upstreams reported.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <div class="analytics-grid">
+        <section class="panel">
+          <div class="panel-head"><h2>Top Blocked Domains</h2></div>
+          <div class="rank-list" id="topBlockedList"><div class="empty-state">None yet.</div></div>
+        </section>
+        <section class="panel">
+          <div class="panel-head"><h2>Top Queried Domains</h2></div>
+          <div class="rank-list" id="topQueriedList"><div class="empty-state">None yet.</div></div>
+        </section>
+        <section class="panel">
+          <div class="panel-head"><h2>Top Clients</h2></div>
+          <div class="tbl-wrap">
+            <table>
+              <thead><tr><th>Client IP</th><th class="num">Queries</th><th class="num">Blocked</th></tr></thead>
+              <tbody id="topClientsBody"><tr><td colspan="3" class="empty-cell">None yet.</td></tr></tbody>
+            </table>
+          </div>
+        </section>
+        <section class="panel">
+          <div class="panel-head"><h2>Query Types</h2></div>
+          <div class="tbl-wrap">
+            <table>
+              <thead><tr><th>Type</th><th class="num">Code</th><th class="num">Count</th></tr></thead>
+              <tbody id="qtypesBody"><tr><td colspan="3" class="empty-cell">None yet.</td></tr></tbody>
+            </table>
+          </div>
+        </section>
+      </div>
+    </section>
+
+    <!-- QUERY LOG -->
+    <section class="view" id="view-querylog" data-view="querylog">
+      <section class="panel">
+        <div class="filter-bar">
+          <input id="qlSearch" type="search" placeholder="Search domain, client IP, or rule...">
+          <select id="qlAction" aria-label="Action filter">
+            <option value="">Action: All</option>
+            <option value="allow">Allow</option>
+            <option value="block">Block</option>
+            <option value="rewrite">Rewrite</option>
+          </select>
+          <select id="qlCache" aria-label="Cache filter">
+            <option value="">Cache: All</option>
+            <option value="hit">Hit</option>
+            <option value="miss">Miss</option>
+            <option value="stale">Stale</option>
+          </select>
+          <select id="qlLimit" aria-label="Row limit">
+            <option value="50">50 rows</option>
+            <option value="100" selected>100 rows</option>
+            <option value="250">250 rows</option>
+            <option value="500">500 rows</option>
+          </select>
+          <button type="button" class="btn btn-sec" id="qlPauseBtn">Pause</button>
+          <button type="button" class="btn btn-pri" id="qlRefreshBtn">Refresh</button>
+        </div>
+        <div class="tbl-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Time</th>
+                <th>Client</th>
+                <th>Domain</th>
+                <th>Type</th>
+                <th>Action</th>
+                <th>Cache</th>
+                <th class="num">Latency</th>
+                <th>Rule</th>
+                <th class="num">Quick</th>
+              </tr>
+            </thead>
+            <tbody id="queryLogBody">
+              <tr><td colspan="9" class="empty-cell">No queries recorded yet.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </section>
+
+    <!-- RULES & LISTS -->
+    <section class="view" id="view-rules" data-view="rules">
+      <section class="panel">
+        <div class="panel-head"><h2>Rule Tester</h2></div>
+        <form class="inline-form" id="ruleTestForm">
+          <input id="testDomain" type="text" placeholder="ads.example.com" required>
+          <select id="testQtype" aria-label="Query type">
+            <option value="A">A</option>
+            <option value="AAAA">AAAA</option>
+            <option value="CNAME">CNAME</option>
+            <option value="HTTPS">HTTPS</option>
+            <option value="SVCB">SVCB</option>
+            <option value="TXT">TXT</option>
+            <option value="MX">MX</option>
+            <option value="PTR">PTR</option>
+            <option value="SRV">SRV</option>
+            <option value="NS">NS</option>
+            <option value="SOA">SOA</option>
+            <option value="ANY">ANY</option>
+          </select>
+          <input id="testClient" type="text" placeholder="Client IP or name (optional)">
+          <button type="submit" class="btn btn-pri">Test</button>
+        </form>
+        <div class="test-result hidden" id="ruleTestResult"></div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-head">
+          <h2>Filter Lists</h2>
+          <button type="button" class="btn btn-sec btn-sm" id="reloadListsBtn">Reload Filter Lists</button>
+        </div>
+        <div class="tbl-wrap">
+          <table>
+            <thead><tr><th>Name</th><th>Path</th><th>URL</th></tr></thead>
+            <tbody id="filterListsBody">
+              <tr><td colspan="3" class="empty-cell">No filter lists configured.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-head">
+          <h2>Custom Rules</h2>
+          <span class="meta-text" id="rulesSummaryMeta"></span>
+        </div>
+        <form class="inline-form" id="addRuleForm">
+          <input id="newRuleInput" type="text" placeholder="||ads.example.com^ or @@||allow.example.com^" required>
+          <button type="submit" class="btn btn-pri">Add Rule</button>
+        </form>
+        <div class="tbl-wrap mt-sm">
+          <table>
+            <thead><tr><th>Rule</th><th class="num">Action</th></tr></thead>
+            <tbody id="customRulesBody">
+              <tr><td colspan="2" class="empty-cell">No custom rules.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </section>
+
+    <!-- CONFIGURATION -->
+    <section class="view" id="view-config" data-view="config">
+      <section class="panel">
+        <div class="panel-head">
+          <div>
+            <h2>Configuration</h2>
+            <div class="status-line mt-xs">
+              <code id="cfgPath">-</code>
+              <span class="pill pill-muted" id="cfgWritableBadge">Loading</span>
+            </div>
+          </div>
+          <div class="inline-controls">
+            <div class="seg-toggle" role="group" aria-label="Editor mode">
+              <button type="button" class="seg-btn active" id="modeFormBtn" data-mode="form">Structured Form</button>
+              <button type="button" class="seg-btn" id="modeTomlBtn" data-mode="toml">Raw TOML</button>
+            </div>
+            <button type="button" class="btn btn-sec" id="cfgValidateBtn">Validate</button>
+            <button type="button" class="btn btn-pri" id="cfgSaveBtn">Save Configuration</button>
+          </div>
+        </div>
+        <div class="banner hidden" id="cfgBanner"></div>
+
+        <div id="cfgFormWrap">
+          <!-- Server -->
+          <fieldset class="cfg-section">
+            <legend>Server</legend>
+            <div class="form-grid">
+              <label>Listen UDP<input id="cfg_listen_udp" type="text" placeholder="0.0.0.0:53"></label>
+              <label>Listen TCP<input id="cfg_listen_tcp" type="text" placeholder="0.0.0.0:53 (optional)"></label>
+              <label>Workers (0 = auto)<input id="cfg_workers" type="number" min="0"></label>
+              <label>Block Mode
+                <select id="cfg_block_mode">
+                  <option value="null_ip">null_ip</option>
+                  <option value="nxdomain">nxdomain</option>
+                  <option value="refused">refused</option>
+                </select>
+              </label>
+              <label class="check-label"><input id="cfg_reuse_port" type="checkbox"><span>SO_REUSEPORT</span></label>
+              <label>TLS Cert<input id="cfg_tls_cert" type="text" placeholder="/path/to/cert.pem"></label>
+              <label>TLS Key<input id="cfg_tls_key" type="text" placeholder="/path/to/key.pem"></label>
+              <label>Listen DoT<input id="cfg_listen_dot" type="text" placeholder="0.0.0.0:853"></label>
+              <label>Listen DoH<input id="cfg_listen_doh" type="text" placeholder="0.0.0.0:443"></label>
+              <label>Listen DoQ<input id="cfg_listen_doq" type="text" placeholder="0.0.0.0:853"></label>
+              <label>Listen DoH3<input id="cfg_listen_doh3" type="text" placeholder="0.0.0.0:443"></label>
+            </div>
+          </fieldset>
+
+          <!-- Upstreams -->
+          <fieldset class="cfg-section">
+            <legend>Upstreams</legend>
+            <div class="form-grid">
+              <label>Policy
+                <select id="cfg_up_policy">
+                  <option value="fastest">fastest</option>
+                  <option value="parallel">parallel</option>
+                  <option value="round_robin">round_robin</option>
+                </select>
+              </label>
+              <label>Timeout (ms)<input id="cfg_up_timeout" type="number" min="50"></label>
+            </div>
+            <div class="dyn-block">
+              <div class="dyn-head">
+                <span>Upstream Servers</span>
+                <button type="button" class="btn btn-sec btn-sm" id="addUpstreamBtn">+ Add Server</button>
+              </div>
+              <div id="cfgUpstreamsList" class="dyn-list"></div>
+            </div>
+            <div class="dyn-block">
+              <div class="dyn-head">
+                <span>Conditional Forwarding</span>
+                <button type="button" class="btn btn-sec btn-sm" id="addCondBtn">+ Add Rule</button>
+              </div>
+              <div id="cfgCondList" class="dyn-list"></div>
+            </div>
+          </fieldset>
+
+          <!-- Cache -->
+          <fieldset class="cfg-section">
+            <legend>Cache</legend>
+            <div class="form-grid">
+              <label>Shard Count<input id="cfg_cache_shards" type="number" min="1"></label>
+              <label>Max Entries / Shard<input id="cfg_cache_entries" type="number" min="1"></label>
+              <label>Stale Grace (secs)<input id="cfg_cache_stale_grace" type="number" min="0"></label>
+              <label>Stale Reply TTL (secs)<input id="cfg_cache_stale_ttl" type="number" min="0"></label>
+              <label>Max TTL (secs)<input id="cfg_cache_max_ttl" type="number" min="1"></label>
+            </div>
+          </fieldset>
+
+          <!-- Rules -->
+          <fieldset class="cfg-section">
+            <legend>Rules</legend>
+            <div class="form-grid">
+              <label>DHCP Leases Path<input id="cfg_dhcp_leases" type="text" placeholder="/var/lib/misc/dnsmasq.leases"></label>
+            </div>
+            <div class="dyn-block">
+              <div class="dyn-head">
+                <span>Filter Lists</span>
+                <button type="button" class="btn btn-sec btn-sm" id="addListBtn">+ Add List</button>
+              </div>
+              <div id="cfgListsWrap" class="dyn-list"></div>
+            </div>
+            <div class="dyn-block">
+              <label class="full-label">Custom Rules (one per line)
+                <textarea id="cfg_custom_rules" rows="5" placeholder="||ads.example.com^"></textarea>
+              </label>
+            </div>
+          </fieldset>
+
+          <!-- Clients -->
+          <fieldset class="cfg-section">
+            <legend>Static Clients</legend>
+            <div class="dyn-block">
+              <div class="dyn-head">
+                <span>Clients (comma-separated IPs, CIDRs, tags)</span>
+                <button type="button" class="btn btn-sec btn-sm" id="addClientBtn">+ Add Client</button>
+              </div>
+              <div id="cfgClientsWrap" class="dyn-list"></div>
+            </div>
+          </fieldset>
+
+          <!-- Admin -->
+          <fieldset class="cfg-section">
+            <legend>Admin</legend>
+            <div class="form-grid">
+              <label class="check-label"><input id="cfg_admin_enabled" type="checkbox"><span>Enabled</span></label>
+              <label>Listen Address<input id="cfg_admin_listen" type="text" placeholder="127.0.0.1:8080"></label>
+              <label>New Auth Token <span class="meta-text" id="cfgTokenHint"></span>
+                <input id="cfg_admin_token" type="password" autocomplete="new-password" placeholder="Leave blank to keep existing token">
+              </label>
+            </div>
+          </fieldset>
+        </div>
+
+        <div id="cfgTomlWrap" class="hidden">
+          <label class="full-label">Raw TOML
+            <textarea id="cfgTomlEditor" class="toml-editor" rows="24" spellcheck="false"></textarea>
+          </label>
+        </div>
+      </section>
+    </section>
+  </main>
+</div>
+<script src="app.js"></script>
+</body>
+</html>
