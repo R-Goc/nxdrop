@@ -318,8 +318,23 @@ struct UdpClientState {
       std::uint64_t local_recv = 0;
       std::uint64_t local_drop = 0;
       std::uint64_t seq = static_cast<std::uint64_t>(tid) * 10000000ULL;
-      std::array<std::byte, 512> rx{};
-      std::vector<std::byte> scratch_q = queries[0];
+
+      constexpr std::size_t kClientBatch = 64;
+      std::vector<std::array<std::byte, 128>> tx_bufs(kClientBatch);
+      std::vector<iovec> tx_iovs(kClientBatch);
+      std::vector<mmsghdr> tx_msgs(kClientBatch);
+      std::vector<std::uint16_t> tx_ids(kClientBatch);
+
+      std::vector<std::array<std::byte, 512>> rx_bufs(kClientBatch);
+      std::vector<iovec> rx_iovs(kClientBatch);
+      std::vector<mmsghdr> rx_msgs(kClientBatch);
+      for (std::size_t i = 0; i < kClientBatch; ++i) {
+        rx_iovs[i].iov_base = rx_bufs[i].data();
+        rx_iovs[i].iov_len = rx_bufs[i].size();
+        rx_msgs[i] = mmsghdr{};
+        rx_msgs[i].msg_hdr.msg_iov = &rx_iovs[i];
+        rx_msgs[i].msg_hdr.msg_iovlen = 1;
+      }
 
       constexpr std::uint64_t kDropTimeoutNs = 50ULL * 1000ULL * 1000ULL;
 
@@ -327,77 +342,99 @@ struct UdpClientState {
         const bool sending = Clock::now() < t_end;
         const std::uint64_t ts_now = now_ns();
 
-        // 1. Top up in-flight window on each socket.
+        // 1. Top up in-flight window on each socket via sendmmsg.
         if (sending) {
           for (std::uint32_t s = 0; s < socks_per; ++s) {
             UdpClientState &st = socks[s];
             while (st.outstanding < max_inflight) {
-              const std::uint16_t txid = st.next_txid++;
-              if (st.active[txid] != 0) {
-                if (ts_now - st.sent_ns[txid] < kDropTimeoutNs) {
-                  break;
+              const std::size_t want = std::min<std::size_t>(kClientBatch, max_inflight - st.outstanding);
+              std::size_t batch = 0;
+              for (; batch < want; ++batch) {
+                const std::uint16_t txid = st.next_txid++;
+                if (st.active[txid] != 0) {
+                  if (ts_now - st.sent_ns[txid] < kDropTimeoutNs) {
+                    --st.next_txid;
+                    break;
+                  }
+                  st.active[txid] = 0;
+                  --st.outstanding;
+                  ++local_drop;
                 }
-                st.active[txid] = 0;
-                --st.outstanding;
-                ++local_drop;
-              }
-              const auto &tmpl = queries[seq % queries.size()];
-              if (scratch_q.size() != tmpl.size()) {
-                scratch_q.resize(tmpl.size());
-              }
-              std::memcpy(scratch_q.data(), tmpl.data(), tmpl.size());
-              const auto txid_u = static_cast<std::uint32_t>(txid);
-              scratch_q[0] = static_cast<std::byte>((txid_u >> 8U) & 0xFFU);
-              scratch_q[1] = static_cast<std::byte>(txid_u & 0xFFU);
-              if (unique_qname_patch && scratch_q.size() > 21) {
-                // Template qname starts with "q0000000." at byte 13..20 (after header=12, label_len=8).
-                std::uint64_t v = seq;
-                for (std::size_t d = 0; d < 7; ++d) {
-                  scratch_q[14 + d] = static_cast<std::byte>('0' + (v % 10U));
-                  v /= 10U;
+                const auto &tmpl = queries[seq % queries.size()];
+                const std::size_t qlen = std::min<std::size_t>(tmpl.size(), tx_bufs[batch].size());
+                std::memcpy(tx_bufs[batch].data(), tmpl.data(), qlen);
+                const auto txid_u = static_cast<std::uint32_t>(txid);
+                tx_bufs[batch][0] = static_cast<std::byte>((txid_u >> 8U) & 0xFFU);
+                tx_bufs[batch][1] = static_cast<std::byte>(txid_u & 0xFFU);
+                if (unique_qname_patch && qlen > 21) {
+                  std::uint64_t v = seq;
+                  for (std::size_t d = 0; d < 7; ++d) {
+                    tx_bufs[batch][14 + d] = static_cast<std::byte>('0' + (v % 10U));
+                    v /= 10U;
+                  }
                 }
+                tx_ids[batch] = txid;
+                tx_iovs[batch].iov_base = tx_bufs[batch].data();
+                tx_iovs[batch].iov_len = qlen;
+                tx_msgs[batch] = mmsghdr{};
+                tx_msgs[batch].msg_hdr.msg_iov = &tx_iovs[batch];
+                tx_msgs[batch].msg_hdr.msg_iovlen = 1;
+                ++seq;
               }
-              const ssize_t wn = ::send(st.fd, scratch_q.data(), scratch_q.size(), 0);
-              if (wn < 0) {
-                if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                  break;
-                }
+              if (batch == 0) {
                 break;
               }
-              st.sent_ns[txid] = now_ns();
-              st.active[txid] = 1;
-              ++st.outstanding;
-              ++local_sent;
-              ++seq;
+              const std::uint64_t send_ts = now_ns();
+              const int sent = ::sendmmsg(st.fd, tx_msgs.data(), static_cast<unsigned int>(batch), MSG_DONTWAIT);
+              if (sent <= 0) {
+                break;
+              }
+              const auto n_sent = static_cast<std::size_t>(sent);
+              for (std::size_t i = 0; i < n_sent; ++i) {
+                const std::uint16_t txid = tx_ids[i];
+                st.sent_ns[txid] = send_ts;
+                st.active[txid] = 1;
+                ++st.outstanding;
+              }
+              local_sent += n_sent;
+              if (n_sent < batch) {
+                break;
+              }
             }
           }
         }
 
-        // 2. Drain all ready replies.
+        // 2. Drain all ready replies via recvmmsg.
         bool any_rx = false;
         for (std::uint32_t s = 0; s < socks_per; ++s) {
           UdpClientState &st = socks[s];
           for (;;) {
-            const ssize_t rn = ::recv(st.fd, rx.data(), rx.size(), 0);
-            if (rn < 0) {
-              if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                break;
-              }
+            const int rn =
+                ::recvmmsg(st.fd, rx_msgs.data(), static_cast<unsigned int>(kClientBatch), MSG_DONTWAIT, nullptr);
+            if (rn <= 0) {
               break;
             }
-            if (rn >= 12) {
-              const auto rx_txid = static_cast<std::uint16_t>((static_cast<std::uint32_t>(rx[0]) << 8U) |
-                                                              static_cast<std::uint32_t>(rx[1]));
-              if (st.active[rx_txid] != 0) {
-                const std::uint64_t lat_ns = now_ns() - st.sent_ns[rx_txid];
-                st.active[rx_txid] = 0;
-                --st.outstanding;
-                ++local_recv;
-                if ((local_recv & 3U) == 0U) {
-                  lats.push_back(static_cast<std::uint32_t>(lat_ns / 1000ULL));
+            const std::uint64_t recv_ts = now_ns();
+            const auto n_rx = static_cast<std::size_t>(rn);
+            for (std::size_t i = 0; i < n_rx; ++i) {
+              if (rx_msgs[i].msg_len >= 12) {
+                const auto &rb = rx_bufs[i];
+                const auto rx_txid = static_cast<std::uint16_t>((static_cast<std::uint32_t>(rb[0]) << 8U) |
+                                                                static_cast<std::uint32_t>(rb[1]));
+                if (st.active[rx_txid] != 0) {
+                  const std::uint64_t lat_ns = recv_ts - st.sent_ns[rx_txid];
+                  st.active[rx_txid] = 0;
+                  --st.outstanding;
+                  ++local_recv;
+                  if ((local_recv & 3U) == 0U) {
+                    lats.push_back(static_cast<std::uint32_t>(lat_ns / 1000ULL));
+                  }
+                  any_rx = true;
                 }
-                any_rx = true;
               }
+            }
+            if (n_rx < kClientBatch) {
+              break;
             }
           }
         }

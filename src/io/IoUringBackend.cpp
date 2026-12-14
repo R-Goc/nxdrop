@@ -7,12 +7,21 @@
 #include <cstdint>
 #include <cstring>
 #include <liburing.h>
+#include <limits>
 #include <sys/socket.h>
 #include <unordered_map>
 #include <vector>
 
 namespace nxdrop {
 namespace {
+
+inline constexpr std::uint64_t kSkipSendCqeTag = std::numeric_limits<std::uint64_t>::max();
+
+struct SubmittedSend {
+  std::uint64_t slot_idx{0};
+  std::uint64_t user_data{0};
+  std::int32_t len{0};
+};
 
 struct UringBufRing {
   io_uring_buf_ring *ring{nullptr};
@@ -45,8 +54,27 @@ struct IoUringContext {
   UringBufRing *cached_buf_ring{nullptr};
   std::vector<UringPendingOp> op_slots;
   std::vector<std::uint64_t> free_op_slots;
+  std::vector<SubmittedSend> pending_skip_sends;
+  std::vector<Completion> synthetic_completions;
+  std::size_t synthetic_head{0};
   std::uint32_t pending_sqes{0};
 };
+
+void uring_reclaim_submitted_sends(IoUringContext *ctx) {
+  if (ctx->pending_skip_sends.empty()) {
+    return;
+  }
+  for (const SubmittedSend &s : ctx->pending_skip_sends) {
+    ctx->free_op_slots.push_back(s.slot_idx);
+    ctx->synthetic_completions.push_back(Completion{
+        .user_data = s.user_data,
+        .res = s.len,
+        .flags = 0,
+        .buf_id = 0,
+    });
+  }
+  ctx->pending_skip_sends.clear();
+}
 
 Status uring_ensure_enabled(IoUringContext *ctx) {
   if (!ctx->ring_disabled) {
@@ -107,6 +135,7 @@ Result<io_uring_sqe *> uring_acquire_sqe(IoUringContext *ctx) {
     return std::unexpected(Error{.code = ErrorCode::IoError, .sys_errno = -rc, .message = "io_uring_submit failed"});
   }
   ctx->pending_sqes = 0;
+  uring_reclaim_submitted_sends(ctx);
   sqe = io_uring_get_sqe(&ctx->ring);
   if (sqe == nullptr) {
     return std::unexpected(Error{.code = ErrorCode::ResourceExhausted, .sys_errno = 0, .message = "io_uring SQ full"});
@@ -293,6 +322,7 @@ Status uring_submit_read_batch(void *raw_ctx, std::span<const FileReadReq> reqs)
     return std::unexpected(Error{.code = ErrorCode::IoError, .sys_errno = -rc, .message = "io_uring_submit failed"});
   }
   ctx->pending_sqes = 0;
+  uring_reclaim_submitted_sends(ctx);
   return {};
 }
 
@@ -432,9 +462,14 @@ Status uring_submit_sendto(void *raw_ctx, FileHandle sock, BufHandle buf, const 
   op.msg.msg_namelen = op.peer_copy.len;
 
   io_uring_sqe *sqe = *sqe_res;
-  io_uring_prep_sendmsg(sqe, static_cast<int>(sock.slot), &op.msg, 0);
-  io_uring_sqe_set_flags(sqe, IOSQE_FIXED_FILE);
-  io_uring_sqe_set_data64(sqe, slot_idx);
+  io_uring_prep_sendmsg(sqe, static_cast<int>(sock.slot), &op.msg, MSG_DONTWAIT);
+  io_uring_sqe_set_flags(sqe, IOSQE_FIXED_FILE | IOSQE_CQE_SKIP_SUCCESS);
+  io_uring_sqe_set_data64(sqe, kSkipSendCqeTag);
+  ctx->pending_skip_sends.push_back(SubmittedSend{
+      .slot_idx = slot_idx,
+      .user_data = user_data,
+      .len = static_cast<std::int32_t>(buf.len),
+  });
   ++ctx->pending_sqes;
   return {};
 }
@@ -451,12 +486,17 @@ int uring_flush_and_wait(IoUringContext *ctx, int timeout_ms, io_uring_cqe **cqe
       if (submit_rc < 0) {
         return submit_rc;
       }
+      uring_reclaim_submitted_sends(ctx);
       return io_uring_peek_cqe(&ctx->ring, cqe_out);
     }
     if (timeout_ms < 0) {
       const int submit_rc = io_uring_submit_and_wait(&ctx->ring, 1);
       ctx->pending_sqes = 0;
-      return (submit_rc >= 0) ? io_uring_peek_cqe(&ctx->ring, cqe_out) : submit_rc;
+      if (submit_rc >= 0) {
+        uring_reclaim_submitted_sends(ctx);
+        return io_uring_peek_cqe(&ctx->ring, cqe_out);
+      }
+      return submit_rc;
     }
     __kernel_timespec ts{
         .tv_sec = timeout_ms / 1000,
@@ -464,11 +504,14 @@ int uring_flush_and_wait(IoUringContext *ctx, int timeout_ms, io_uring_cqe **cqe
     };
     const int wait_rc = io_uring_submit_and_wait_timeout(&ctx->ring, cqe_out, 1, &ts, nullptr);
     ctx->pending_sqes = 0;
+    if (wait_rc >= 0 || wait_rc == -ETIME || wait_rc == -EINTR) {
+      uring_reclaim_submitted_sends(ctx);
+    }
     return wait_rc;
   }
 
   int rc = io_uring_peek_cqe(&ctx->ring, cqe_out);
-  if (rc == -EAGAIN && timeout_ms != 0) {
+  if (rc == -EAGAIN && timeout_ms != 0 && ctx->synthetic_head >= ctx->synthetic_completions.size()) {
     if (timeout_ms < 0) {
       rc = io_uring_wait_cqe(&ctx->ring, cqe_out);
     } else {
@@ -482,6 +525,18 @@ int uring_flush_and_wait(IoUringContext *ctx, int timeout_ms, io_uring_cqe **cqe
   return rc;
 }
 
+std::size_t uring_drain_synthetic(IoUringContext *ctx, std::span<Completion> out) noexcept {
+  std::size_t count = 0;
+  while (count < out.size() && ctx->synthetic_head < ctx->synthetic_completions.size()) {
+    out[count++] = ctx->synthetic_completions[ctx->synthetic_head++];
+  }
+  if (ctx->synthetic_head >= ctx->synthetic_completions.size()) {
+    ctx->synthetic_completions.clear();
+    ctx->synthetic_head = 0;
+  }
+  return count;
+}
+
 Result<std::size_t> uring_poll_completions(void *raw_ctx, std::span<Completion> out, int timeout_ms) {
   if (out.empty()) {
     return std::size_t{0};
@@ -490,20 +545,26 @@ Result<std::size_t> uring_poll_completions(void *raw_ctx, std::span<Completion> 
 
   io_uring_cqe *cqe = nullptr;
   const int rc = uring_flush_and_wait(ctx, timeout_ms, &cqe);
+  std::size_t count = uring_drain_synthetic(ctx, out);
+
   if (rc == -EAGAIN || rc == -ETIME || rc == -EINTR) {
-    return std::size_t{0};
+    return count;
   }
   if (rc < 0) {
     return std::unexpected(Error{.code = ErrorCode::IoError, .sys_errno = -rc, .message = "io_uring wait_cqe failed"});
   }
 
-  std::size_t count = 0;
   unsigned head = 0;
+  unsigned cqe_consumed = 0;
   io_uring_for_each_cqe(&ctx->ring, head, cqe) {
     if (count >= out.size()) {
       break;
     }
+    ++cqe_consumed;
     const std::uint64_t slot_idx = io_uring_cqe_get_data64(cqe);
+    if (slot_idx == kSkipSendCqeTag) {
+      continue;
+    }
     std::uint64_t user_data = slot_idx;
     if (slot_idx < ctx->op_slots.size()) {
       const UringPendingOp &op = ctx->op_slots[static_cast<std::size_t>(slot_idx)];
@@ -533,7 +594,9 @@ Result<std::size_t> uring_poll_completions(void *raw_ctx, std::span<Completion> 
         .buf_id = buf_id,
     };
   }
-  io_uring_cq_advance(&ctx->ring, static_cast<unsigned>(count));
+  if (cqe_consumed > 0) {
+    io_uring_cq_advance(&ctx->ring, cqe_consumed);
+  }
   return count;
 }
 
