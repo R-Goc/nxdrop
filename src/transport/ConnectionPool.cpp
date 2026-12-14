@@ -12,6 +12,7 @@
 #include <memory>
 #include <mutex>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <nghttp2/nghttp2.h>
 #include <nghttp3/nghttp3.h>
 #include <ngtcp2/ngtcp2.h>
@@ -129,6 +130,8 @@ using Nghttp2SessionPtr = std::unique_ptr<nghttp2_session, Nghttp2SessionDeleter
     return std::unexpected(
         Error{.code = ErrorCode::IoError, .sys_errno = errno, .message = "TCP socket creation failed"});
   }
+  const int one = 1;
+  (void)::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
   const int rc = ::connect(fd, addr.raw(), addr.len);
   if (rc == 0) {
     return fd;
@@ -861,7 +864,7 @@ ngtcp2_conn *pool_get_conn_from_ref(ngtcp2_crypto_conn_ref *ref) {
 
   ngtcp2_transport_params params{};
   ngtcp2_transport_params_default(&params);
-  params.initial_max_streams_bidi = 16;
+  params.initial_max_streams_bidi = 128;
   params.initial_max_streams_uni = 16;
   params.initial_max_stream_data_bidi_local = 65536;
   params.initial_max_stream_data_bidi_remote = 65536;
@@ -1146,6 +1149,10 @@ int pool_h3_recv_data_cb(nghttp3_conn * /*conn*/, std::int64_t stream_id, const 
     const auto *ptr = reinterpret_cast<const std::byte *>(data);
     st->response_body.insert(st->response_body.end(), ptr, ptr + datalen);
   }
+  if (datalen > 0 && st->base.conn != nullptr) {
+    ngtcp2_conn_extend_max_stream_offset(st->base.conn, stream_id, datalen);
+    ngtcp2_conn_extend_max_offset(st->base.conn, datalen);
+  }
   return 0;
 }
 
@@ -1229,6 +1236,15 @@ int pool_doh3_acked_cb(ngtcp2_conn * /*conn*/, std::int64_t stream_id, std::uint
   return 0;
 }
 
+int pool_doh3_extend_max_stream_data_cb(ngtcp2_conn * /*conn*/, std::int64_t stream_id, std::uint64_t /*max_data*/,
+                                        void *user_data, void * /*stream_user_data*/) {
+  const auto *st = static_cast<PooledDoh3Conn *>(user_data);
+  if (st->base.h3_conn != nullptr && nghttp3_conn_unblock_stream(st->base.h3_conn, stream_id) != 0) {
+    return NGTCP2_ERR_CALLBACK_FAILURE;
+  }
+  return 0;
+}
+
 int pool_doh3_stream_close_cb(ngtcp2_conn * /*conn*/, std::uint32_t /*flags*/, std::int64_t stream_id,
                               std::uint64_t app_error_code, void *user_data, void * /*stream_user_data*/) {
   const auto *st = static_cast<PooledDoh3Conn *>(user_data);
@@ -1291,7 +1307,15 @@ int pool_doh3_stream_close_cb(ngtcp2_conn * /*conn*/, std::uint32_t /*flags*/, s
   return {};
 }
 
-[[nodiscard]] Status doh3_flush_packets(PooledDoh3Conn &st) {
+[[nodiscard]] bool handle_pool_doh3_blocked(const PooledDoh3Conn &st, std::int64_t sid) {
+  if (ngtcp2_conn_get_max_data_left(st.base.conn) == 0 || sid < 0 || st.base.h3_conn == nullptr) {
+    return false;
+  }
+  nghttp3_conn_block_stream(st.base.h3_conn, sid);
+  return true;
+}
+
+[[nodiscard]] Status doh3_prepare_query(PooledDoh3Conn &st) {
   if (st.base.handshake_done && !st.h3_ready) {
     if (const auto init_st = doh3_init_h3_session(st); !init_st) {
       return init_st;
@@ -1301,6 +1325,13 @@ int pool_doh3_stream_close_cb(ngtcp2_conn * /*conn*/, std::uint32_t /*flags*/, s
     if (const auto sub_st = doh3_submit_query(st); !sub_st) {
       return sub_st;
     }
+  }
+  return {};
+}
+
+[[nodiscard]] Status doh3_flush_packets(PooledDoh3Conn &st) {
+  if (const auto prep_st = doh3_prepare_query(st); !prep_st) {
+    return prep_st;
   }
 
   std::array<std::uint8_t, kMaxQuicUdpPayload> pkt{};
@@ -1336,8 +1367,10 @@ int pool_doh3_stream_close_cb(ngtcp2_conn * /*conn*/, std::uint32_t /*flags*/, s
                                                      wflags, sid, reinterpret_cast<const ngtcp2_vec *>(vec.data()),
                                                      static_cast<std::size_t>(sveccnt), ts);
     if (n < 0) {
-      if (n == NGTCP2_ERR_STREAM_DATA_BLOCKED && sid >= 0 && st.base.h3_conn != nullptr) {
-        nghttp3_conn_block_stream(st.base.h3_conn, sid);
+      if (n == NGTCP2_ERR_STREAM_DATA_BLOCKED) {
+        if (!handle_pool_doh3_blocked(st, sid)) {
+          break;
+        }
         continue;
       }
       if (n == NGTCP2_ERR_WRITE_MORE) {
@@ -1381,6 +1414,7 @@ int pool_doh3_stream_close_cb(ngtcp2_conn * /*conn*/, std::uint32_t /*flags*/, s
   cbs.hp_mask = &ngtcp2_crypto_hp_mask_cb;
   cbs.recv_stream_data = &pool_doh3_recv_stream_cb;
   cbs.acked_stream_data_offset = &pool_doh3_acked_cb;
+  cbs.extend_max_stream_data = &pool_doh3_extend_max_stream_data_cb;
   cbs.stream_close = &pool_doh3_stream_close_cb;
   cbs.rand = &pool_quic_rand_cb;
   cbs.get_new_connection_id = &pool_quic_get_new_cid_cb;

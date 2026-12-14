@@ -20,6 +20,10 @@
 #include <netinet/tcp.h>
 #include <obs/Metrics.hpp>
 #include <obs/QueryLog.hpp>
+#include <openssl/bio.h>
+#include <openssl/evp.h>
+#include <openssl/pem.h>
+#include <openssl/x509.h>
 #include <poll.h>
 #include <print>
 #include <resolver/ForwardingResolver.hpp>
@@ -30,6 +34,7 @@
 #include <string_view>
 #include <sys/socket.h>
 #include <thread>
+#include <transport/ConnectionPool.hpp>
 #include <transport/EncryptedListener.hpp>
 #include <transport/UpstreamEndpoint.hpp>
 #include <unistd.h>
@@ -612,13 +617,159 @@ void warm_udp_cache(std::uint16_t port, const std::vector<std::vector<std::byte>
   ::close(fd);
 }
 
-void print_row(std::string_view backend_name, std::string_view scenario, const BenchStats &st) {
+void print_row(std::string_view backend_name, std::string_view scenario, const BenchStats &st,
+               std::string_view extra = {}) {
   const double drop_pct =
       (st.sent > 0) ? (100.0 * static_cast<double>(st.dropped) / static_cast<double>(st.sent)) : 0.0;
-  std::println("  {:<10} {:<14} {:>10.1f} QPS | p50 {:>6.0f} us  p95 {:>6.0f} us  p99 {:>6.0f} us  p99.9 {:>6.0f} us | "
-               "recv={} drop={} ({:.2f}%)",
-               backend_name, scenario, st.qps, st.p50_us, st.p95_us, st.p99_us, st.p999_us, st.recv, st.dropped,
-               drop_pct);
+  if (extra.empty()) {
+    std::println(
+        "  {:<10} {:<14} {:>10.1f} QPS | p50 {:>6.0f} us  p95 {:>6.0f} us  p99 {:>6.0f} us  p99.9 {:>6.0f} us | "
+        "recv={} drop={} ({:.2f}%)",
+        backend_name, scenario, st.qps, st.p50_us, st.p95_us, st.p99_us, st.p999_us, st.recv, st.dropped, drop_pct);
+  } else {
+    std::println(
+        "  {:<10} {:<14} {:>10.1f} QPS | p50 {:>6.0f} us  p95 {:>6.0f} us  p99 {:>6.0f} us  p99.9 {:>6.0f} us | "
+        "recv={} drop={} ({:.2f}%) [{}]",
+        backend_name, scenario, st.qps, st.p50_us, st.p95_us, st.p99_us, st.p999_us, st.recv, st.dropped, drop_pct,
+        extra);
+  }
+}
+
+[[nodiscard]] nxdrop::TlsCredentials generate_ephemeral_self_signed_tls() {
+  struct EvpPkeyDel {
+    void operator()(EVP_PKEY *k) const noexcept { EVP_PKEY_free(k); }
+  };
+  struct X509Del {
+    void operator()(X509 *x) const noexcept { X509_free(x); }
+  };
+  struct X509NameDel {
+    void operator()(X509_NAME *n) const noexcept { X509_NAME_free(n); }
+  };
+  struct BioDel {
+    void operator()(BIO *b) const noexcept { BIO_free(b); }
+  };
+
+  const std::unique_ptr<EVP_PKEY, EvpPkeyDel> pkey(EVP_EC_gen("P-256"));
+  const std::unique_ptr<X509, X509Del> x509(X509_new());
+  if (!pkey || !x509) {
+    return {};
+  }
+  (void)X509_set_version(x509.get(), 2);
+  (void)ASN1_INTEGER_set(X509_get_serialNumber(x509.get()), 1);
+  (void)X509_gmtime_adj(X509_getm_notBefore(x509.get()), 0);
+  (void)X509_gmtime_adj(X509_getm_notAfter(x509.get()), 86400);
+  (void)X509_set_pubkey(x509.get(), pkey.get());
+
+  const std::unique_ptr<X509_NAME, X509NameDel> name(X509_NAME_new());
+  if (!name) {
+    return {};
+  }
+  const auto *cn = reinterpret_cast<const unsigned char *>("localhost");
+  (void)X509_NAME_add_entry_by_txt(name.get(), "CN", MBSTRING_ASC, cn, -1, -1, 0);
+  (void)X509_set_subject_name(x509.get(), name.get());
+  (void)X509_set_issuer_name(x509.get(), name.get());
+  (void)X509_sign(x509.get(), pkey.get(), EVP_sha256());
+
+  const std::unique_ptr<BIO, BioDel> cert_bio(BIO_new(BIO_s_mem()));
+  const std::unique_ptr<BIO, BioDel> key_bio(BIO_new(BIO_s_mem()));
+  if (!cert_bio || !key_bio) {
+    return {};
+  }
+  (void)PEM_write_bio_X509(cert_bio.get(), x509.get());
+  (void)PEM_write_bio_PrivateKey(key_bio.get(), pkey.get(), nullptr, nullptr, 0, nullptr, nullptr);
+
+  char *cert_ptr = nullptr;
+  const long cert_len = BIO_get_mem_data(cert_bio.get(), &cert_ptr);
+  char *key_ptr = nullptr;
+  const long key_len = BIO_get_mem_data(key_bio.get(), &key_ptr);
+  if (cert_len <= 0 || key_len <= 0) {
+    return {};
+  }
+  return nxdrop::TlsCredentials{
+      .cert_pem_file = {},
+      .key_pem_file = {},
+      .cert_pem_data = std::string(cert_ptr, static_cast<std::size_t>(cert_len)),
+      .key_pem_data = std::string(key_ptr, static_cast<std::size_t>(key_len)),
+  };
+}
+
+[[nodiscard]] BenchStats run_encrypted_load(const nxdrop::UpstreamEndpoint &ep,
+                                            const std::vector<std::vector<std::byte>> &queries, const BenchConfig &cfg,
+                                            std::uint64_t &conns_created, std::uint64_t &conns_reused) {
+  const std::uint32_t n_clients = std::max<std::uint32_t>(1U, cfg.clients);
+  std::vector<std::uint64_t> sent_per_thread(n_clients, 0);
+  std::vector<std::uint64_t> recv_per_thread(n_clients, 0);
+  std::vector<std::uint64_t> created_per_thread(n_clients, 0);
+  std::vector<std::uint64_t> reused_per_thread(n_clients, 0);
+  std::vector<std::vector<std::uint32_t>> lat_per_thread(n_clients);
+
+  const auto t_start = Clock::now();
+  const auto t_end = t_start + std::chrono::milliseconds(cfg.duration_ms);
+
+  std::vector<std::thread> threads;
+  threads.reserve(n_clients);
+
+  for (std::uint32_t tid = 0; tid < n_clients; ++tid) {
+    threads.emplace_back([&, tid] {
+      nxdrop::ConnectionPool pool(nxdrop::ConnectionPoolConfig{.max_idle_per_endpoint = 2, .idle_timeout_ms = 30000});
+      auto &lats = lat_per_thread[tid];
+      lats.reserve(50000);
+      std::uint64_t seq = static_cast<std::uint64_t>(tid) * 100000ULL;
+      std::vector<std::byte> scratch = queries[0];
+
+      while (Clock::now() < t_end) {
+        const auto &tmpl = queries[seq % queries.size()];
+        if (scratch.size() != tmpl.size()) {
+          scratch.resize(tmpl.size());
+        }
+        std::memcpy(scratch.data(), tmpl.data(), tmpl.size());
+        const auto txid = static_cast<std::uint16_t>(seq & 0xFFFFU);
+        const auto txid_u = static_cast<std::uint32_t>(txid);
+        scratch[0] = static_cast<std::byte>((txid_u >> 8U) & 0xFFU);
+        scratch[1] = static_cast<std::byte>(txid_u & 0xFFU);
+
+        ++sent_per_thread[tid];
+        const std::uint64_t t0 = now_ns();
+        const auto res = pool.exchange(ep, scratch, txid, 2000);
+        const std::uint64_t t1 = now_ns();
+        if (res.has_value() && res->size() >= 12) {
+          ++recv_per_thread[tid];
+          lats.push_back(static_cast<std::uint32_t>((t1 - t0) / 1000ULL));
+        }
+        ++seq;
+      }
+
+      const nxdrop::ConnectionPoolStats ps = pool.stats();
+      created_per_thread[tid] = ps.connections_created;
+      reused_per_thread[tid] = ps.connections_reused;
+    });
+  }
+
+  for (auto &t : threads) {
+    t.join();
+  }
+
+  const double elapsed_sec = std::chrono::duration<double>(Clock::now() - t_start).count();
+  BenchStats out{};
+  out.elapsed_sec = elapsed_sec;
+  conns_created = 0;
+  conns_reused = 0;
+  std::vector<std::uint32_t> all_lats;
+  for (std::uint32_t tid = 0; tid < n_clients; ++tid) {
+    out.sent += sent_per_thread[tid];
+    out.recv += recv_per_thread[tid];
+    conns_created += created_per_thread[tid];
+    conns_reused += reused_per_thread[tid];
+    all_lats.insert(all_lats.end(), lat_per_thread[tid].begin(), lat_per_thread[tid].end());
+  }
+  out.dropped = (out.sent > out.recv) ? (out.sent - out.recv) : 0;
+  std::ranges::sort(all_lats);
+  out.qps = (elapsed_sec > 0.0) ? static_cast<double>(out.recv) / elapsed_sec : 0.0;
+  out.p50_us = percentile_us(all_lats, 0.50);
+  out.p95_us = percentile_us(all_lats, 0.95);
+  out.p99_us = percentile_us(all_lats, 0.99);
+  out.p999_us = percentile_us(all_lats, 0.999);
+  return out;
 }
 
 void run_for_backend(bool prefer_io_uring, const BenchConfig &cfg, std::uint16_t upstream_port,
@@ -651,10 +802,22 @@ void run_for_backend(bool prefer_io_uring, const BenchConfig &cfg, std::uint16_t
     return;
   }
 
+  const bool want_tcp = (cfg.scenario == "all" || cfg.scenario == "encrypted" || cfg.scenario == "tcp");
+  const bool want_dot = (cfg.scenario == "encrypted" || cfg.scenario == "dot");
+  const bool want_doh = (cfg.scenario == "encrypted" || cfg.scenario == "doh");
+  const bool want_doq = (cfg.scenario == "encrypted" || cfg.scenario == "doq");
+  const bool want_doh3 = (cfg.scenario == "encrypted" || cfg.scenario == "doh3");
+  const nxdrop::TlsCredentials tls =
+      (want_dot || want_doh || want_doq || want_doh3) ? generate_ephemeral_self_signed_tls() : nxdrop::TlsCredentials{};
+
   std::vector<std::unique_ptr<nxdrop::DnsServer>> servers;
   servers.reserve(cfg.workers);
   std::uint16_t udp_port = 0;
   std::uint16_t tcp_port = 0;
+  std::uint16_t dot_port = 0;
+  std::uint16_t doh_port = 0;
+  std::uint16_t doq_port = 0;
+  std::uint16_t doh3_port = 0;
 
   for (std::uint32_t i = 0; i < cfg.workers; ++i) {
     nxdrop::DnsServerConfig scfg{};
@@ -668,14 +831,26 @@ void run_for_backend(bool prefer_io_uring, const BenchConfig &cfg, std::uint16_t
     scfg.query_log = cfg.query_log ? &query_log : nullptr;
     scfg.worker_id = i;
     scfg.async_workers = 4;
-    if (i == 0 && (cfg.scenario == "all" || cfg.scenario == "tcp")) {
-      scfg.encrypted_listeners.push_back(nxdrop::EncryptedListenerConfig{
-          .proto = nxdrop::TransportProto::Tcp,
-          .bind_addr = *loopback,
-          .reuse_port = true,
-          .io_timeout_ms = 2000,
-          .max_connections = 128,
-      });
+    if (i == 0) {
+      const auto add_enc = [&](bool enabled, nxdrop::TransportProto proto, bool use_tls) {
+        if (!enabled) {
+          return;
+        }
+        scfg.encrypted_listeners.push_back(nxdrop::EncryptedListenerConfig{
+            .proto = proto,
+            .bind_addr = *loopback,
+            .reuse_port = true,
+            .tls = use_tls ? tls : nxdrop::TlsCredentials{},
+            .doh_path = "/dns-query",
+            .io_timeout_ms = 2000,
+            .max_connections = 128,
+        });
+      };
+      add_enc(want_tcp, nxdrop::TransportProto::Tcp, false);
+      add_enc(want_dot, nxdrop::TransportProto::DoT, true);
+      add_enc(want_doh, nxdrop::TransportProto::DoH, true);
+      add_enc(want_doq, nxdrop::TransportProto::DoQ, true);
+      add_enc(want_doh3, nxdrop::TransportProto::DoH3, true);
     }
     auto srv = nxdrop::DnsServer::create(scfg, resolver->backend(), &rule_store);
     if (!srv) {
@@ -684,8 +859,26 @@ void run_for_backend(bool prefer_io_uring, const BenchConfig &cfg, std::uint16_t
     }
     if (i == 0) {
       udp_port = (*srv)->bound_addr().port();
-      if (!(*srv)->encrypted_listeners().empty()) {
-        tcp_port = (*srv)->encrypted_listeners().front()->bound_addr().port();
+      for (const auto &l : (*srv)->encrypted_listeners()) {
+        switch (l->proto()) {
+        case nxdrop::TransportProto::Tcp:
+          tcp_port = l->bound_addr().port();
+          break;
+        case nxdrop::TransportProto::DoT:
+          dot_port = l->bound_addr().port();
+          break;
+        case nxdrop::TransportProto::DoH:
+          doh_port = l->bound_addr().port();
+          break;
+        case nxdrop::TransportProto::DoQ:
+          doq_port = l->bound_addr().port();
+          break;
+        case nxdrop::TransportProto::DoH3:
+          doh3_port = l->bound_addr().port();
+          break;
+        case nxdrop::TransportProto::Udp:
+          break;
+        }
       }
     }
     servers.push_back(std::move(*srv));
@@ -712,10 +905,40 @@ void run_for_backend(bool prefer_io_uring, const BenchConfig &cfg, std::uint16_t
     const BenchStats st = run_udp_load(udp_port, miss_queries, true, cfg);
     print_row(active_backend, "udp-miss", st);
   }
-  if ((cfg.scenario == "all" || cfg.scenario == "tcp") && tcp_port != 0) {
+  if (want_tcp && tcp_port != 0) {
     warm_udp_cache(udp_port, cache_queries);
     const BenchStats st = run_tcp_load(tcp_port, cache_queries, cfg);
     print_row(active_backend, "tcp-cache", st);
+  }
+
+  const auto run_proto = [&](std::string_view label, const std::string &url, std::uint16_t port) {
+    if (port == 0) {
+      return;
+    }
+    warm_udp_cache(udp_port, cache_queries);
+    auto ep = nxdrop::parse_upstream_url(url);
+    if (!ep) {
+      std::println(stderr, "Failed to parse {}: {}", url, ep.error().message);
+      return;
+    }
+    ep->insecure_skip_verify = true;
+    std::uint64_t created = 0;
+    std::uint64_t reused = 0;
+    const BenchStats st = run_encrypted_load(*ep, cache_queries, cfg, created, reused);
+    print_row(active_backend, label, st, "conns=" + std::to_string(created) + " reused=" + std::to_string(reused));
+  };
+
+  if (want_dot) {
+    run_proto("dot-cache", "tls://127.0.0.1:" + std::to_string(dot_port), dot_port);
+  }
+  if (want_doh) {
+    run_proto("doh-cache", "https://127.0.0.1:" + std::to_string(doh_port) + "/dns-query", doh_port);
+  }
+  if (want_doq) {
+    run_proto("doq-cache", "quic://127.0.0.1:" + std::to_string(doq_port), doq_port);
+  }
+  if (want_doh3) {
+    run_proto("doh3-cache", "h3://127.0.0.1:" + std::to_string(doh3_port) + "/dns-query", doh3_port);
   }
 
   for (const auto &s : servers) {

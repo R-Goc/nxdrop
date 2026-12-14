@@ -182,7 +182,7 @@ ngtcp2_conn *get_conn_from_ref(ngtcp2_crypto_conn_ref *ref) {
 
   ngtcp2_transport_params params{};
   ngtcp2_transport_params_default(&params);
-  params.initial_max_streams_bidi = 16;
+  params.initial_max_streams_bidi = 128;
   params.initial_max_streams_uni = 16;
   params.initial_max_stream_data_bidi_local = 65536;
   params.initial_max_stream_data_bidi_remote = 65536;
@@ -434,6 +434,10 @@ int h3_recv_data_cb(nghttp3_conn * /*conn*/, std::int64_t stream_id, const std::
     const auto *ptr = reinterpret_cast<const std::byte *>(data);
     st->response_body.insert(st->response_body.end(), ptr, ptr + datalen);
   }
+  if (datalen > 0 && st->base.conn != nullptr) {
+    ngtcp2_conn_extend_max_stream_offset(st->base.conn, stream_id, datalen);
+    ngtcp2_conn_extend_max_offset(st->base.conn, datalen);
+  }
   return 0;
 }
 
@@ -569,6 +573,15 @@ int doh3_acked_stream_data_cb(ngtcp2_conn * /*conn*/, std::int64_t stream_id, st
   return 0;
 }
 
+int doh3_extend_max_stream_data_cb(ngtcp2_conn * /*conn*/, std::int64_t stream_id, std::uint64_t /*max_data*/,
+                                   void *user_data, void * /*stream_user_data*/) {
+  const auto *st = static_cast<Doh3ClientState *>(user_data);
+  if (st->base.h3_conn != nullptr && nghttp3_conn_unblock_stream(st->base.h3_conn, stream_id) != 0) {
+    return NGTCP2_ERR_CALLBACK_FAILURE;
+  }
+  return 0;
+}
+
 int doh3_stream_close_cb(ngtcp2_conn * /*conn*/, std::uint32_t /*flags*/, std::int64_t stream_id,
                          std::uint64_t app_error_code, void *user_data, void * /*stream_user_data*/) {
   const auto *st = static_cast<Doh3ClientState *>(user_data);
@@ -576,6 +589,14 @@ int doh3_stream_close_cb(ngtcp2_conn * /*conn*/, std::uint32_t /*flags*/, std::i
     (void)nghttp3_conn_close_stream(st->base.h3_conn, stream_id, app_error_code);
   }
   return 0;
+}
+
+[[nodiscard]] bool handle_doh3_blocked(const Doh3ClientState &st, std::int64_t sid) {
+  if (ngtcp2_conn_get_max_data_left(st.base.conn) == 0 || sid < 0 || st.base.h3_conn == nullptr) {
+    return false;
+  }
+  nghttp3_conn_block_stream(st.base.h3_conn, sid);
+  return true;
 }
 
 [[nodiscard]] Status doh3_flush_packets(Doh3ClientState &st) {
@@ -618,9 +639,11 @@ int doh3_stream_close_cb(ngtcp2_conn * /*conn*/, std::uint32_t /*flags*/, std::i
                                                      wflags, sid, reinterpret_cast<const ngtcp2_vec *>(vec.data()),
                                                      static_cast<std::size_t>(sveccnt), ts);
     if (n < 0) {
-      if (n == NGTCP2_ERR_STREAM_DATA_BLOCKED && sid >= 0 && st.base.h3_conn != nullptr) {
-        nghttp3_conn_block_stream(st.base.h3_conn, sid);
-        continue;
+      if (n == NGTCP2_ERR_STREAM_DATA_BLOCKED) {
+        if (handle_doh3_blocked(st, sid)) {
+          continue;
+        }
+        break;
       }
       if (n == NGTCP2_ERR_WRITE_MORE) {
         if (sid >= 0 && st.base.h3_conn != nullptr && wdatalen >= 0) {
@@ -739,6 +762,7 @@ Result<std::vector<std::byte>> exchange_doh3(const UpstreamEndpoint &endpoint, s
   cbs.hp_mask = &ngtcp2_crypto_hp_mask_cb;
   cbs.recv_stream_data = &NXDROP_TU::doh3_recv_stream_data_cb;
   cbs.acked_stream_data_offset = &NXDROP_TU::doh3_acked_stream_data_cb;
+  cbs.extend_max_stream_data = &NXDROP_TU::doh3_extend_max_stream_data_cb;
   cbs.stream_close = &NXDROP_TU::doh3_stream_close_cb;
   cbs.rand = &NXDROP_TU::quic_rand_cb;
   cbs.get_new_connection_id = &NXDROP_TU::quic_get_new_cid_cb;

@@ -7,6 +7,8 @@
 #include <chrono>
 #include <cstring>
 #include <memory>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <nghttp2/nghttp2.h>
 #include <nghttp3/nghttp3.h>
 #include <ngtcp2/ngtcp2.h>
@@ -740,6 +742,10 @@ int srv_h3_recv_data_cb(nghttp3_conn * /*conn*/, std::int64_t stream_id, const s
     }
     const auto *ptr = reinterpret_cast<const std::byte *>(data);
     sb->rx.insert(sb->rx.end(), ptr, ptr + datalen);
+    if (sess->conn != nullptr) {
+      ngtcp2_conn_extend_max_stream_offset(sess->conn, stream_id, datalen);
+      ngtcp2_conn_extend_max_offset(sess->conn, datalen);
+    }
   }
   return 0;
 }
@@ -913,13 +919,25 @@ int srv_quic_acked_stream_data_cb(ngtcp2_conn * /*conn*/, std::int64_t stream_id
   return 0;
 }
 
-int srv_quic_stream_close_cb(ngtcp2_conn * /*conn*/, std::uint32_t /*flags*/, std::int64_t stream_id,
+int srv_quic_extend_max_stream_data_cb(ngtcp2_conn * /*conn*/, std::int64_t stream_id, std::uint64_t /*max_data*/,
+                                       void *user_data, void * /*stream_user_data*/) {
+  const auto *sess = static_cast<QuicServerSession *>(user_data);
+  if (sess->h3_conn != nullptr && nghttp3_conn_unblock_stream(sess->h3_conn, stream_id) != 0) {
+    return NGTCP2_ERR_CALLBACK_FAILURE;
+  }
+  return 0;
+}
+
+int srv_quic_stream_close_cb(ngtcp2_conn *conn, std::uint32_t /*flags*/, std::int64_t stream_id,
                              std::uint64_t app_error_code, void *user_data, void * /*stream_user_data*/) {
   auto *sess = static_cast<QuicServerSession *>(user_data);
   if (sess->h3_conn != nullptr) {
     (void)nghttp3_conn_close_stream(sess->h3_conn, stream_id, app_error_code);
   }
   sess->streams.erase(stream_id);
+  if (ngtcp2_is_bidi_stream(stream_id) != 0 && ngtcp2_conn_is_local_stream(conn, stream_id) == 0) {
+    ngtcp2_conn_extend_max_streams_bidi(conn, 1);
+  }
   return 0;
 }
 
@@ -994,9 +1012,15 @@ void flush_quic_server_session(QuicServerSession &sess) {
     const ngtcp2_ssize n = ngtcp2_conn_writev_stream(sess.conn, &ps.path, &pi, pkt.data(), pkt.size(), &wdatalen,
                                                      pw.wflags, pw.sid, pw.datav, pw.datavcnt, ts);
     if (n < 0) {
-      if (n == NGTCP2_ERR_STREAM_DATA_BLOCKED && pw.sid >= 0 && sess.h3_conn != nullptr) {
-        nghttp3_conn_block_stream(sess.h3_conn, pw.sid);
-        continue;
+      if (n == NGTCP2_ERR_STREAM_DATA_BLOCKED) {
+        if (ngtcp2_conn_get_max_data_left(sess.conn) == 0) {
+          break;
+        }
+        if (pw.sid >= 0 && sess.h3_conn != nullptr) {
+          nghttp3_conn_block_stream(sess.h3_conn, pw.sid);
+          continue;
+        }
+        break;
       }
       if (n == NGTCP2_ERR_WRITE_MORE) {
         record_quic_server_written(sess, pw, wdatalen);
@@ -1066,6 +1090,7 @@ accept_quic_session(TransportProto proto, int udp_fd, const SocketAddr &local_ad
   cbs.hp_mask = &ngtcp2_crypto_hp_mask_cb;
   cbs.recv_stream_data = &srv_quic_recv_stream_data_cb;
   cbs.acked_stream_data_offset = &srv_quic_acked_stream_data_cb;
+  cbs.extend_max_stream_data = &srv_quic_extend_max_stream_data_cb;
   cbs.stream_close = &srv_quic_stream_close_cb;
   cbs.rand = &srv_quic_rand_cb;
   cbs.get_new_connection_id = &srv_quic_get_new_cid_cb;
@@ -1083,7 +1108,7 @@ accept_quic_session(TransportProto proto, int udp_fd, const SocketAddr &local_ad
   ngtcp2_transport_params_default(&params);
   params.original_dcid = orig_dcid;
   params.original_dcid_present = 1;
-  params.initial_max_streams_bidi = 16;
+  params.initial_max_streams_bidi = 128;
   params.initial_max_streams_uni = 16;
   params.initial_max_stream_data_bidi_local = 65536;
   params.initial_max_stream_data_bidi_remote = 65536;
@@ -1161,6 +1186,8 @@ struct EncryptedListener::Impl {
     if (client_fd < 0) {
       return;
     }
+    const int one = 1;
+    (void)::setsockopt(client_fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
     const std::uint32_t max_conn =
         (config.max_connections > 0) ? config.max_connections : NXDROP_TU::kDefaultMaxConnections;
     if (active_connections.load(std::memory_order_relaxed) >= max_conn) {

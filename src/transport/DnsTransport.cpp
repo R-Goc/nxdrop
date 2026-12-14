@@ -9,6 +9,8 @@
 #include <dns/DnsMessage.hpp>
 #include <memory>
 #include <mutex>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <nghttp2/nghttp2.h>
 #include <ngtcp2/ngtcp2_crypto_ossl.h>
 #include <openssl/err.h>
@@ -95,6 +97,8 @@ using Nghttp2SessionPtr = std::unique_ptr<nghttp2_session, Nghttp2SessionDeleter
     return std::unexpected(
         Error{.code = ErrorCode::IoError, .sys_errno = errno, .message = "TCP socket creation failed"});
   }
+  const int one = 1;
+  (void)::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
 
   const int rc = ::connect(fd, addr.raw(), addr.len);
   if (rc == 0) {
