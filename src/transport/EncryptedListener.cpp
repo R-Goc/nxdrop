@@ -560,6 +560,36 @@ int doh_srv_stream_close_cb(nghttp2_session * /*session*/, std::int32_t stream_i
   return 0;
 }
 
+[[nodiscard]] bool flush_h2_server_writes(nghttp2_session *session, SSL *ssl, std::vector<std::uint8_t> &tx_buf,
+                                          bool &want_ssl_write) {
+  while (nghttp2_session_want_write(session) != 0) {
+    const std::uint8_t *chunk = nullptr;
+    const nghttp2_ssize len = nghttp2_session_mem_send2(session, &chunk);
+    if (len < 0) {
+      return false;
+    }
+    if (len == 0) {
+      break;
+    }
+    tx_buf.insert(tx_buf.end(), chunk, chunk + len);
+  }
+  while (!tx_buf.empty()) {
+    const int n = SSL_write(ssl, tx_buf.data(), static_cast<int>(tx_buf.size()));
+    if (n > 0) {
+      want_ssl_write = false;
+      tx_buf.erase(tx_buf.begin(), tx_buf.begin() + n);
+      continue;
+    }
+    const int err = SSL_get_error(ssl, n);
+    if (err == SSL_ERROR_WANT_WRITE || err == SSL_ERROR_WANT_READ) {
+      want_ssl_write = (err == SSL_ERROR_WANT_WRITE);
+      return true;
+    }
+    return false;
+  }
+  return true;
+}
+
 void handle_doh_client(int client_fd, const SocketAddr &peer, SSL_CTX *ssl_ctx, DnsQueryHandlerFn handler,
                        void *handler_ctx, int timeout_ms, const std::atomic<bool> &stop_requested) {
   auto deadline = Clock::now() + std::chrono::milliseconds(timeout_ms);
@@ -599,19 +629,23 @@ void handle_doh_client(int client_fd, const SocketAddr &peer, SSL_CTX *ssl_ctx, 
   (void)nghttp2_submit_settings(session.get(), NGHTTP2_FLAG_NONE, h2_settings.data(), h2_settings.size());
 
   std::array<std::uint8_t, 8192> io_buf{};
+  std::vector<std::uint8_t> tx_buf;
+  tx_buf.reserve(4096);
   while (!stop_requested.load(std::memory_order_relaxed)) {
-    if (nghttp2_session_want_write(session.get()) != 0) {
-      if (nghttp2_session_send(session.get()) != 0) {
+    if (!tx_buf.empty() || nghttp2_session_want_write(session.get()) != 0) {
+      if (!flush_h2_server_writes(session.get(), ssl.get(), tx_buf, st.want_ssl_write)) {
         break;
       }
       deadline = Clock::now() + std::chrono::milliseconds(timeout_ms);
     }
-    if (nghttp2_session_want_read(session.get()) == 0 && nghttp2_session_want_write(session.get()) == 0) {
+    if (tx_buf.empty() && nghttp2_session_want_read(session.get()) == 0 &&
+        nghttp2_session_want_write(session.get()) == 0) {
       break;
     }
     if (SSL_pending(ssl.get()) == 0) {
       const auto events = static_cast<std::int16_t>(
-          POLLIN | ((st.want_ssl_write || nghttp2_session_want_write(session.get()) != 0) ? POLLOUT : 0));
+          POLLIN |
+          ((st.want_ssl_write || !tx_buf.empty() || nghttp2_session_want_write(session.get()) != 0) ? POLLOUT : 0));
       if (!poll_fd(client_fd, events, deadline, stop_requested)) {
         break;
       }
@@ -1145,6 +1179,11 @@ struct EncryptedListener::Impl {
   std::unordered_map<std::string, std::size_t> quic_cid_index;
   std::vector<std::unique_ptr<ClientWorker>> client_workers;
   std::atomic<std::uint32_t> active_connections{0};
+  static constexpr std::size_t kQuicRxBatch = 32;
+  std::vector<std::array<std::uint8_t, 2048>> quic_rx_bufs;
+  std::vector<SocketAddr> quic_rx_peers;
+  std::vector<iovec> quic_rx_iovs;
+  std::vector<mmsghdr> quic_rx_msgs;
   std::atomic<bool> stop_requested{false};
 
   void reap_finished_workers() {
@@ -1275,35 +1314,67 @@ struct EncryptedListener::Impl {
     return ptr;
   }
 
+  void ensure_quic_rx_batch() {
+    if (!quic_rx_msgs.empty()) {
+      return;
+    }
+    quic_rx_bufs.resize(kQuicRxBatch);
+    quic_rx_peers.resize(kQuicRxBatch);
+    quic_rx_iovs.resize(kQuicRxBatch);
+    quic_rx_msgs.resize(kQuicRxBatch);
+    for (std::size_t i = 0; i < kQuicRxBatch; ++i) {
+      quic_rx_peers[i].len = sizeof(quic_rx_peers[i].storage);
+      quic_rx_iovs[i].iov_base = quic_rx_bufs[i].data();
+      quic_rx_iovs[i].iov_len = quic_rx_bufs[i].size();
+      quic_rx_msgs[i] = mmsghdr{};
+      quic_rx_msgs[i].msg_hdr.msg_name = quic_rx_peers[i].raw();
+      quic_rx_msgs[i].msg_hdr.msg_namelen = sizeof(quic_rx_peers[i].storage);
+      quic_rx_msgs[i].msg_hdr.msg_iov = &quic_rx_iovs[i];
+      quic_rx_msgs[i].msg_hdr.msg_iovlen = 1;
+    }
+  }
+
   void drain_quic_packets() {
-    std::array<std::uint8_t, 4096> pkt{};
+    ensure_quic_rx_batch();
     while (true) {
-      SocketAddr peer{};
-      peer.len = sizeof(peer.storage);
-      const ssize_t n = ::recvfrom(listen_fd, pkt.data(), pkt.size(), 0, peer.raw(), &peer.len);
-      if (n <= 0) {
+      const int n_msgs =
+          ::recvmmsg(listen_fd, quic_rx_msgs.data(), static_cast<unsigned int>(kQuicRxBatch), MSG_DONTWAIT, nullptr);
+      if (n_msgs <= 0) {
         break;
       }
-      ngtcp2_version_cid vc{};
-      if (ngtcp2_pkt_decode_version_cid(&vc, pkt.data(), static_cast<std::size_t>(n), NXDROP_TU::kServerScidLen) != 0) {
-        continue;
+      const auto count = static_cast<std::size_t>(n_msgs);
+      for (std::size_t i = 0; i < count; ++i) {
+        const std::size_t n = quic_rx_msgs[i].msg_len;
+        const socklen_t peer_len = quic_rx_msgs[i].msg_hdr.msg_namelen;
+        quic_rx_msgs[i].msg_hdr.msg_namelen = sizeof(quic_rx_peers[i].storage);
+        if (n == 0) {
+          continue;
+        }
+        quic_rx_peers[i].len = peer_len;
+        ngtcp2_version_cid vc{};
+        if (ngtcp2_pkt_decode_version_cid(&vc, quic_rx_bufs[i].data(), n, NXDROP_TU::kServerScidLen) != 0) {
+          continue;
+        }
+        auto *target = find_or_accept_quic_session(quic_rx_peers[i], std::span(quic_rx_bufs[i].data(), n), vc);
+        if (target == nullptr) {
+          continue;
+        }
+        ngtcp2_path path{};
+        path.local.addr = bound_addr.raw();
+        path.local.addrlen = bound_addr.len;
+        path.remote.addr = quic_rx_peers[i].raw();
+        path.remote.addrlen = quic_rx_peers[i].len;
+        ngtcp2_pkt_info pi{};
+        const int rc =
+            ngtcp2_conn_read_pkt(target->conn, &path, &pi, quic_rx_bufs[i].data(), n, NXDROP_TU::quic_now_ns());
+        if (rc != 0) {
+          target->closed = true;
+        } else {
+          NXDROP_TU::flush_quic_server_session(*target);
+        }
       }
-      auto *target = find_or_accept_quic_session(peer, std::span(pkt.data(), static_cast<std::size_t>(n)), vc);
-      if (target == nullptr) {
-        continue;
-      }
-      ngtcp2_path path{};
-      path.local.addr = bound_addr.raw();
-      path.local.addrlen = bound_addr.len;
-      path.remote.addr = peer.raw();
-      path.remote.addrlen = peer.len;
-      ngtcp2_pkt_info pi{};
-      const int rc = ngtcp2_conn_read_pkt(target->conn, &path, &pi, pkt.data(), static_cast<std::size_t>(n),
-                                          NXDROP_TU::quic_now_ns());
-      if (rc != 0) {
-        target->closed = true;
-      } else {
-        NXDROP_TU::flush_quic_server_session(*target);
+      if (count < kQuicRxBatch) {
+        break;
       }
     }
   }

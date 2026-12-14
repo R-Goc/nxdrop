@@ -202,6 +202,13 @@ struct BenchConfig {
   std::uint32_t batch_size{64};
   std::uint32_t duration_ms{2000};
   bool query_log{false};
+  std::string label{"external"};
+  std::uint16_t target_udp{0};
+  std::uint16_t target_tcp{0};
+  std::uint16_t target_dot{0};
+  std::uint16_t target_doh{0};
+  std::uint16_t target_doq{0};
+  std::uint16_t target_doh3{0};
 };
 
 struct BenchStats {
@@ -1011,6 +1018,41 @@ static int run_main(std::span<char *const> args) {
       cfg.duration_ms = static_cast<std::uint32_t>(std::stoul(std::string(val)));
     } else if (arg == "--query-log") {
       cfg.query_log = true;
+    } else if (arg == "--label") {
+      if (!next_val("--label", val)) {
+        return 2;
+      }
+      cfg.label = std::string(val);
+    } else if (arg == "--target-udp") {
+      if (!next_val("--target-udp", val)) {
+        return 2;
+      }
+      cfg.target_udp = static_cast<std::uint16_t>(std::stoul(std::string(val)));
+    } else if (arg == "--target-tcp") {
+      if (!next_val("--target-tcp", val)) {
+        return 2;
+      }
+      cfg.target_tcp = static_cast<std::uint16_t>(std::stoul(std::string(val)));
+    } else if (arg == "--target-dot") {
+      if (!next_val("--target-dot", val)) {
+        return 2;
+      }
+      cfg.target_dot = static_cast<std::uint16_t>(std::stoul(std::string(val)));
+    } else if (arg == "--target-doh") {
+      if (!next_val("--target-doh", val)) {
+        return 2;
+      }
+      cfg.target_doh = static_cast<std::uint16_t>(std::stoul(std::string(val)));
+    } else if (arg == "--target-doq") {
+      if (!next_val("--target-doq", val)) {
+        return 2;
+      }
+      cfg.target_doq = static_cast<std::uint16_t>(std::stoul(std::string(val)));
+    } else if (arg == "--target-doh3") {
+      if (!next_val("--target-doh3", val)) {
+        return 2;
+      }
+      cfg.target_doh3 = static_cast<std::uint16_t>(std::stoul(std::string(val)));
     } else if (arg == "--help" || arg == "-h") {
       std::println(
           "Usage: nxdrop_bench_net [--backend both|io_uring|epoll] [--scenario all|udp-block|udp-cache|udp-miss|tcp]");
@@ -1019,6 +1061,72 @@ static int run_main(std::span<char *const> args) {
       std::println("                        [--rules <path>] [--query-log]");
       return 0;
     }
+  }
+
+  std::vector<std::vector<std::byte>> block_queries;
+  std::vector<std::vector<std::byte>> cache_queries;
+  block_queries.reserve(64);
+  cache_queries.reserve(64);
+  for (int i = 0; i < 64; ++i) {
+    block_queries.push_back(build_dns_query(static_cast<std::uint16_t>(i), "ads" + std::to_string(i) + ".bench.test"));
+    cache_queries.push_back(build_dns_query(static_cast<std::uint16_t>(i), "ok" + std::to_string(i) + ".bench.test"));
+  }
+  std::vector<std::vector<std::byte>> miss_queries;
+  miss_queries.push_back(build_dns_query(0, "q0000000.miss.bench.test"));
+
+  const bool external_mode = (cfg.target_udp != 0 || cfg.target_tcp != 0 || cfg.target_dot != 0 ||
+                              cfg.target_doh != 0 || cfg.target_doq != 0 || cfg.target_doh3 != 0);
+  if (external_mode) {
+    std::println("nxdrop_bench_net [external={}]: clients={} sockets/client={} inflight={} duration={}ms", cfg.label,
+                 cfg.clients, cfg.sockets_per_client, cfg.inflight, cfg.duration_ms);
+    if (cfg.target_udp != 0) {
+      if (cfg.scenario == "all" || cfg.scenario == "udp-block") {
+        print_row(cfg.label, "udp-block", run_udp_load(cfg.target_udp, block_queries, false, cfg));
+      }
+      if (cfg.scenario == "all" || cfg.scenario == "udp-cache") {
+        warm_udp_cache(cfg.target_udp, cache_queries);
+        print_row(cfg.label, "udp-cache", run_udp_load(cfg.target_udp, cache_queries, false, cfg));
+      }
+      if (cfg.scenario == "all" || cfg.scenario == "udp-miss") {
+        print_row(cfg.label, "udp-miss", run_udp_load(cfg.target_udp, miss_queries, true, cfg));
+      }
+    }
+    if (cfg.target_tcp != 0 && (cfg.scenario == "all" || cfg.scenario == "encrypted" || cfg.scenario == "tcp")) {
+      if (cfg.target_udp != 0) {
+        warm_udp_cache(cfg.target_udp, cache_queries);
+      }
+      print_row(cfg.label, "tcp-cache", run_tcp_load(cfg.target_tcp, cache_queries, cfg));
+    }
+    const auto run_ext = [&](std::string_view scen, const std::string &url, std::uint16_t port) {
+      if (port == 0) {
+        return;
+      }
+      if (cfg.target_udp != 0) {
+        warm_udp_cache(cfg.target_udp, cache_queries);
+      }
+      auto ep = nxdrop::parse_upstream_url(url);
+      if (!ep) {
+        return;
+      }
+      ep->insecure_skip_verify = true;
+      std::uint64_t created = 0;
+      std::uint64_t reused = 0;
+      const BenchStats st = run_encrypted_load(*ep, cache_queries, cfg, created, reused);
+      print_row(cfg.label, scen, st, "conns=" + std::to_string(created) + " reused=" + std::to_string(reused));
+    };
+    if (cfg.scenario == "all" || cfg.scenario == "encrypted" || cfg.scenario == "dot") {
+      run_ext("dot-cache", "tls://127.0.0.1:" + std::to_string(cfg.target_dot), cfg.target_dot);
+    }
+    if (cfg.scenario == "all" || cfg.scenario == "encrypted" || cfg.scenario == "doh") {
+      run_ext("doh-cache", "https://127.0.0.1:" + std::to_string(cfg.target_doh) + "/dns-query", cfg.target_doh);
+    }
+    if (cfg.scenario == "all" || cfg.scenario == "encrypted" || cfg.scenario == "doq") {
+      run_ext("doq-cache", "quic://127.0.0.1:" + std::to_string(cfg.target_doq), cfg.target_doq);
+    }
+    if (cfg.scenario == "all" || cfg.scenario == "encrypted" || cfg.scenario == "doh3") {
+      run_ext("doh3-cache", "h3://127.0.0.1:" + std::to_string(cfg.target_doh3) + "/dns-query", cfg.target_doh3);
+    }
+    return 0;
   }
 
   DummyUdpUpstream upstream;
@@ -1048,17 +1156,6 @@ static int run_main(std::span<char *const> args) {
   auto snapshot = compiler.build(1);
   const std::size_t total_rules = snapshot->rule_count;
   rule_store.publish(std::move(snapshot));
-
-  std::vector<std::vector<std::byte>> block_queries;
-  std::vector<std::vector<std::byte>> cache_queries;
-  block_queries.reserve(64);
-  cache_queries.reserve(64);
-  for (int i = 0; i < 64; ++i) {
-    block_queries.push_back(build_dns_query(static_cast<std::uint16_t>(i), "ads" + std::to_string(i) + ".bench.test"));
-    cache_queries.push_back(build_dns_query(static_cast<std::uint16_t>(i), "ok" + std::to_string(i) + ".bench.test"));
-  }
-  std::vector<std::vector<std::byte>> miss_queries;
-  miss_queries.push_back(build_dns_query(0, "q0000000.miss.bench.test"));
 
   std::println("nxdrop_bench_net: workers={} clients={} sockets/client={} inflight={} batch={} duration={}ms rules={} "
                "query_log={}",

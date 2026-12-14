@@ -617,6 +617,37 @@ struct PooledDohConn {
   return conn;
 }
 
+[[nodiscard]] Status flush_pool_doh_writes(nghttp2_session *session, SSL *ssl, std::vector<std::uint8_t> &tx_buf,
+                                           bool &want_ssl_write) {
+  while (nghttp2_session_want_write(session) != 0) {
+    const std::uint8_t *chunk = nullptr;
+    const nghttp2_ssize len = nghttp2_session_mem_send2(session, &chunk);
+    if (len < 0) {
+      return std::unexpected(
+          Error{.code = ErrorCode::IoError, .sys_errno = 0, .message = "nghttp2_session_mem_send2 failed"});
+    }
+    if (len == 0) {
+      break;
+    }
+    tx_buf.insert(tx_buf.end(), chunk, chunk + len);
+  }
+  while (!tx_buf.empty()) {
+    const int n = SSL_write(ssl, tx_buf.data(), static_cast<int>(tx_buf.size()));
+    if (n > 0) {
+      want_ssl_write = false;
+      tx_buf.erase(tx_buf.begin(), tx_buf.begin() + n);
+      continue;
+    }
+    const int err = SSL_get_error(ssl, n);
+    if (err == SSL_ERROR_WANT_WRITE || err == SSL_ERROR_WANT_READ) {
+      want_ssl_write = (err == SSL_ERROR_WANT_WRITE);
+      return {};
+    }
+    return std::unexpected(Error{.code = ErrorCode::IoError, .sys_errno = 0, .message = "DoH SSL_write failed"});
+  }
+  return {};
+}
+
 [[nodiscard]] Result<std::vector<std::byte>> doh_exchange_on_conn(const PooledDohConn &conn,
                                                                   std::span<const std::byte> query_wire,
                                                                   std::uint16_t expected_id,
@@ -656,15 +687,20 @@ struct PooledDohConn {
   }
 
   std::array<std::uint8_t, 8192> io_buf{};
+  std::vector<std::uint8_t> tx_buf;
+  tx_buf.reserve(4096);
   while (!st.stream_closed) {
-    if (nghttp2_session_want_write(conn.session.get()) != 0 && nghttp2_session_send(conn.session.get()) != 0) {
-      return std::unexpected(
-          Error{.code = ErrorCode::IoError, .sys_errno = 0, .message = "nghttp2_session_send failed"});
+    if (!tx_buf.empty() || nghttp2_session_want_write(conn.session.get()) != 0) {
+      if (const auto wst = flush_pool_doh_writes(conn.session.get(), conn.ssl.get(), tx_buf, st.want_ssl_write); !wst) {
+        return std::unexpected(wst.error());
+      }
     }
 
     if (SSL_pending(conn.ssl.get()) == 0) {
       const auto events = static_cast<std::int16_t>(
-          POLLIN | ((st.want_ssl_write || nghttp2_session_want_write(conn.session.get()) != 0) ? POLLOUT : 0));
+          POLLIN |
+          ((st.want_ssl_write || !tx_buf.empty() || nghttp2_session_want_write(conn.session.get()) != 0) ? POLLOUT
+                                                                                                         : 0));
       if (const auto pst = poll_fd(conn.fd, events, deadline); !pst) {
         return std::unexpected(pst.error());
       }
@@ -689,8 +725,9 @@ struct PooledDohConn {
     return std::unexpected(Error{.code = ErrorCode::IoError, .sys_errno = 0, .message = "DoH TLS read failed"});
   }
 
-  if (nghttp2_session_want_write(conn.session.get()) != 0) {
-    (void)nghttp2_session_send(conn.session.get());
+  if (!tx_buf.empty() || nghttp2_session_want_write(conn.session.get()) != 0) {
+    [[maybe_unused]] const auto tail_st =
+        flush_pool_doh_writes(conn.session.get(), conn.ssl.get(), tx_buf, st.want_ssl_write);
   }
 
   if (st.status_code != 200) {
