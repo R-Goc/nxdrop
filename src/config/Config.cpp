@@ -1,5 +1,6 @@
 #include <config/Config.hpp>
 
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <cerrno>
@@ -183,6 +184,18 @@ namespace NXDROP_TU {
 }
 
 [[nodiscard]] Status parse_rules_table(const toml::table &tbl, RulesConfig &out) {
+  if (const auto v = tbl["update_interval_secs"].value<std::int64_t>(); v.has_value()) {
+    constexpr std::int64_t kMaxUpdateIntervalSecs = 2592000;
+    if (*v < 0 || *v > kMaxUpdateIntervalSecs) {
+      return std::unexpected(Error{.code = ErrorCode::InvalidArgument,
+                                   .sys_errno = 0,
+                                   .message = "rules.update_interval_secs out of range (0..2592000)"});
+    }
+    out.update_interval_secs = static_cast<std::uint32_t>(*v);
+  }
+  if (const auto v = tbl["lists_dir"].value<std::string>(); v.has_value()) {
+    out.lists_dir = *v;
+  }
   if (const auto v = tbl["dhcp_leases_path"].value<std::string>(); v.has_value()) {
     out.dhcp_leases_path = *v;
   }
@@ -415,6 +428,10 @@ namespace NXDROP_TU {
   out += std::format("max_ttl_secs = {}\n", cfg.cache.max_ttl_secs);
 
   out += "\n[rules]\n";
+  out += std::format("update_interval_secs = {}\n", cfg.rules.update_interval_secs);
+  if (!cfg.rules.lists_dir.empty()) {
+    out += std::format("lists_dir = {}\n", toml_quote_string(cfg.rules.lists_dir));
+  }
   if (!cfg.rules.dhcp_leases_path.empty()) {
     out += std::format("dhcp_leases_path = {}\n", toml_quote_string(cfg.rules.dhcp_leases_path));
   }
@@ -458,6 +475,76 @@ std::atomic<std::uint64_t> g_save_seq{0};
 
 } // namespace NXDROP_TU
 } // namespace
+
+std::span<const TrustedFilterList> trusted_filter_list_catalog() noexcept {
+  static constexpr std::array<TrustedFilterList, 8> kCatalog = {{
+      TrustedFilterList{
+          .id = "hagezi-multi-normal",
+          .name = "HaGeZi Multi Normal",
+          .category = "General",
+          .description = "Balanced all-round protection against ads, trackers, telemetry, and malware.",
+          .url = "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/multi.txt",
+          .recommended = true,
+      },
+      TrustedFilterList{
+          .id = "hagezi-tif",
+          .name = "HaGeZi Threat Intelligence",
+          .category = "Security",
+          .description = "Blocks malware, phishing, cryptojacking, and command-and-control domains.",
+          .url = "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/tif.txt",
+          .recommended = true,
+      },
+      TrustedFilterList{
+          .id = "hagezi-multi-pro",
+          .name = "HaGeZi Multi Pro",
+          .category = "General",
+          .description = "Extended blocking for ads, affiliate links, trackers, and metrics.",
+          .url = "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/pro.txt",
+          .recommended = false,
+      },
+      TrustedFilterList{
+          .id = "oisd-big",
+          .name = "OISD Big",
+          .category = "General",
+          .description = "Comprehensive low-false-positive blocklist curated for home networks.",
+          .url = "https://big.oisd.nl/",
+          .recommended = false,
+      },
+      TrustedFilterList{
+          .id = "oisd-small",
+          .name = "OISD Small",
+          .category = "Lightweight",
+          .description = "Compact version of OISD for low-memory routers and embedded devices.",
+          .url = "https://small.oisd.nl/",
+          .recommended = false,
+      },
+      TrustedFilterList{
+          .id = "adguard-dns",
+          .name = "AdGuard DNS Filter",
+          .category = "General",
+          .description = "Official AdGuard DNS blocklist combining multiple ad and tracker filters.",
+          .url = "https://adguardteam.github.io/HostlistsRegistry/assets/filter_1.txt",
+          .recommended = false,
+      },
+      TrustedFilterList{
+          .id = "stevenblack-hosts",
+          .name = "StevenBlack Unified Hosts",
+          .category = "General",
+          .description = "Unified hosts file consolidating adware and malware domains.",
+          .url = "https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts",
+          .recommended = false,
+      },
+      TrustedFilterList{
+          .id = "peter-lowe",
+          .name = "Peter Lowe's Ad & Tracking",
+          .category = "Lightweight",
+          .description = "Minimal, long-running curated list of ad and tracking servers.",
+          .url = "https://pgl.yoyo.org/adservers/serverlist.php?hostformat=adblockplus&showintro=0&mimetype=plaintext",
+          .recommended = false,
+      },
+  }};
+  return kCatalog;
+}
 
 std::optional<UpstreamPolicy> parse_upstream_policy(std::string_view text) noexcept {
   const std::string lower = NXDROP_TU::to_lower_ascii(text);
@@ -659,7 +746,7 @@ std::string format_config_json(const NxdropConfig &cfg, std::string_view config_
   const std::string redacted_toml = NXDROP_TU::serialize_config_to_toml_impl(cfg, true);
 
   return std::format(
-      R"({{"config_path":"{}","writable":{},"server":{{"listen_udp":"{}","workers":{},"reuse_port":{},"block_mode":"{}","tls_cert":"{}","tls_key":"{}","listen_tcp":"{}","listen_dot":"{}","listen_doh":"{}","listen_doq":"{}","listen_doh3":"{}"}},"upstreams":{{"policy":"{}","timeout_ms":{},"servers":{},"conditional":{}}},"cache":{{"shard_count":{},"max_entries_per_shard":{},"stale_grace_secs":{},"stale_reply_ttl_secs":{},"max_ttl_secs":{}}},"rules":{{"dhcp_leases_path":"{}","custom_rules":{},"lists":{}}},"clients":{},"admin":{{"enabled":{},"listen":"{}","auth_token_set":{}}},"toml":"{}"}})",
+      R"({{"config_path":"{}","writable":{},"server":{{"listen_udp":"{}","workers":{},"reuse_port":{},"block_mode":"{}","tls_cert":"{}","tls_key":"{}","listen_tcp":"{}","listen_dot":"{}","listen_doh":"{}","listen_doq":"{}","listen_doh3":"{}"}},"upstreams":{{"policy":"{}","timeout_ms":{},"servers":{},"conditional":{}}},"cache":{{"shard_count":{},"max_entries_per_shard":{},"stale_grace_secs":{},"stale_reply_ttl_secs":{},"max_ttl_secs":{}}},"rules":{{"update_interval_secs":{},"lists_dir":"{}","dhcp_leases_path":"{}","custom_rules":{},"lists":{}}},"clients":{},"admin":{{"enabled":{},"listen":"{}","auth_token_set":{}}},"toml":"{}"}})",
       escape_json_string(config_path), writable ? "true" : "false", escape_json_string(cfg.server.listen_udp),
       cfg.server.workers, cfg.server.reuse_port ? "true" : "false", block_mode_name(cfg.server.block_mode),
       escape_json_string(cfg.server.tls_cert), escape_json_string(cfg.server.tls_key),
@@ -668,9 +755,9 @@ std::string format_config_json(const NxdropConfig &cfg, std::string_view config_
       escape_json_string(cfg.server.listen_doh3), upstream_policy_name(cfg.upstreams.policy), cfg.upstreams.timeout_ms,
       NXDROP_TU::format_json_endpoint_array(cfg.upstreams.servers), cond_json, cfg.cache.shard_count,
       cfg.cache.max_entries_per_shard, cfg.cache.stale_grace_secs, cfg.cache.stale_reply_ttl_secs,
-      cfg.cache.max_ttl_secs, escape_json_string(cfg.rules.dhcp_leases_path),
-      NXDROP_TU::format_json_string_array(cfg.rules.custom_rules), lists_json, clients_json,
-      cfg.admin.enabled ? "true" : "false", escape_json_string(cfg.admin.listen),
+      cfg.cache.max_ttl_secs, cfg.rules.update_interval_secs, escape_json_string(cfg.rules.lists_dir),
+      escape_json_string(cfg.rules.dhcp_leases_path), NXDROP_TU::format_json_string_array(cfg.rules.custom_rules),
+      lists_json, clients_json, cfg.admin.enabled ? "true" : "false", escape_json_string(cfg.admin.listen),
       !cfg.admin.auth_token.empty() ? "true" : "false", escape_json_string(redacted_toml));
 }
 

@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
+#include <filesystem>
 #include <fstream>
 #include <httplib.h>
 #include <limits>
@@ -346,6 +347,9 @@ struct SslDeleter {
   if (res->has_header("Last-Modified")) {
     out.last_modified = res->get_header_value("Last-Modified");
   }
+  if (res->has_header("Location")) {
+    out.location = res->get_header_value("Location");
+  }
   return out;
 }
 
@@ -446,6 +450,8 @@ struct SslDeleter {
       out.etag = std::string(val);
     } else if (iequals_ascii(name, "Last-Modified")) {
       out.last_modified = std::string(val);
+    } else if (iequals_ascii(name, "Location")) {
+      out.location = std::string(val);
     } else if (iequals_ascii(name, "Transfer-Encoding") && iequals_ascii(val, "chunked")) {
       chunked = true;
     } else if (iequals_ascii(name, "Content-Length")) {
@@ -571,6 +577,78 @@ struct SslDeleter {
   return parse_http1_response(raw_resp, req.max_bytes);
 }
 
+[[nodiscard]] bool is_redirect_status(int status_code) noexcept {
+  return status_code == 301 || status_code == 302 || status_code == 303 || status_code == 307 || status_code == 308;
+}
+
+[[nodiscard]] std::string format_parsed_url(const ParsedUrl &u) {
+  std::string out = u.is_https ? "https://" : "http://";
+  const bool is_ipv6 = u.host.contains(':');
+  if (is_ipv6) {
+    out.push_back('[');
+  }
+  out += u.host;
+  if (is_ipv6) {
+    out.push_back(']');
+  }
+  const std::uint16_t default_port = u.is_https ? 443 : 80;
+  if (u.port != default_port) {
+    out.push_back(':');
+    out += std::to_string(u.port);
+  }
+  out += u.path;
+  return out;
+}
+
+[[nodiscard]] Result<ParsedUrl> resolve_redirect_parsed(const ParsedUrl &current, std::string_view raw_location) {
+  const std::string_view loc = trim_ascii(raw_location);
+  if (loc.empty()) {
+    return std::unexpected(
+        Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "redirect missing Location header"});
+  }
+  if (loc.starts_with("http://") || loc.starts_with("https://")) {
+    auto next = parse_fetch_url(loc);
+    if (!next) {
+      return std::unexpected(next.error());
+    }
+    if (current.is_https && !next->is_https) {
+      return std::unexpected(Error{
+          .code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "refused HTTPS to HTTP redirect downgrade"});
+    }
+    return next;
+  }
+  if (loc.starts_with("//")) {
+    const std::string full = std::string(current.is_https ? "https:" : "http:") + std::string(loc);
+    return parse_fetch_url(full);
+  }
+  ParsedUrl next = current;
+  if (loc.front() == '/') {
+    next.path = std::string(loc);
+    return next;
+  }
+  const std::size_t last_slash = current.path.rfind('/');
+  const std::string_view base_dir = (last_slash == std::string::npos)
+                                        ? std::string_view("/")
+                                        : std::string_view(current.path).substr(0, last_slash + 1);
+  next.path = std::string(base_dir) + std::string(loc);
+  return next;
+}
+
+[[nodiscard]] Status ensure_parent_directory(const std::string &dest_path) {
+  const std::filesystem::path parent = std::filesystem::path(dest_path).parent_path();
+  if (parent.empty()) {
+    return {};
+  }
+  std::error_code ec;
+  std::filesystem::create_directories(parent, ec);
+  if (ec) {
+    return std::unexpected(Error{.code = ErrorCode::IoError,
+                                 .sys_errno = ec.value(),
+                                 .message = "failed to create parent directory for filter list"});
+  }
+  return {};
+}
+
 } // namespace NXDROP_TU
 } // namespace
 
@@ -582,6 +660,18 @@ Result<std::string> decode_chunked_body(std::string_view raw, std::size_t max_by
 
 Result<HttpRawResponse> parse_http1_response(std::string_view raw, std::size_t max_bytes) {
   return NXDROP_TU::parse_http1_response(raw, max_bytes);
+}
+
+Result<std::string> resolve_redirect_url(std::string_view base_url, std::string_view location) {
+  auto base = NXDROP_TU::parse_fetch_url(base_url);
+  if (!base) {
+    return std::unexpected(base.error());
+  }
+  auto next = NXDROP_TU::resolve_redirect_parsed(*base, location);
+  if (!next) {
+    return std::unexpected(next.error());
+  }
+  return NXDROP_TU::format_parsed_url(*next);
 }
 
 } // namespace detail
@@ -605,10 +695,25 @@ Result<ListFetchResult> fetch_filter_list(const ListFetchRequest &req) {
     meta = NXDROP_TU::read_meta_file(meta_path);
   }
 
-  auto raw_res =
-      parsed->is_https ? NXDROP_TU::fetch_https(*parsed, req, meta) : NXDROP_TU::fetch_http(*parsed, req, meta);
-  if (!raw_res) {
-    return std::unexpected(raw_res.error());
+  constexpr int kMaxRedirects = 5;
+  Result<detail::HttpRawResponse> raw_res = std::unexpected(Error{});
+  for (int hop = 0; hop <= kMaxRedirects; ++hop) {
+    raw_res = parsed->is_https ? NXDROP_TU::fetch_https(*parsed, req, meta) : NXDROP_TU::fetch_http(*parsed, req, meta);
+    if (!raw_res) {
+      return std::unexpected(raw_res.error());
+    }
+    if (!NXDROP_TU::is_redirect_status(raw_res->status_code)) {
+      break;
+    }
+    if (hop == kMaxRedirects) {
+      return std::unexpected(
+          Error{.code = ErrorCode::IoError, .sys_errno = 0, .message = "too many HTTP redirects fetching filter list"});
+    }
+    auto next = NXDROP_TU::resolve_redirect_parsed(*parsed, raw_res->location);
+    if (!next) {
+      return std::unexpected(next.error());
+    }
+    *parsed = std::move(*next);
   }
 
   if (raw_res->status_code == 304) {
@@ -630,6 +735,10 @@ Result<ListFetchResult> fetch_filter_list(const ListFetchRequest &req) {
   if (raw_res->body.size() > req.max_bytes) {
     return std::unexpected(
         Error{.code = ErrorCode::ResourceExhausted, .sys_errno = 0, .message = "filter list exceeds max_bytes"});
+  }
+
+  if (const auto dir_st = NXDROP_TU::ensure_parent_directory(req.dest_path); !dir_st) {
+    return std::unexpected(dir_st.error());
   }
 
   if (const auto wr = NXDROP_TU::write_file_atomic(req.dest_path, raw_res->body); !wr) {

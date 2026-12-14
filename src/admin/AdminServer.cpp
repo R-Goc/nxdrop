@@ -587,6 +587,55 @@ void append_domain_counts_json(std::string &out, std::span<const std::pair<std::
   return out;
 }
 
+[[nodiscard]] std::string format_rules_overview_json(const RulesOverview &overview) {
+  std::string lists_json = "[";
+  for (std::size_t i = 0; i < overview.lists.size(); ++i) {
+    if (i > 0) {
+      lists_json.push_back(',');
+    }
+    const FilterListConfig &fl = overview.lists[i];
+    lists_json += std::format(R"({{"name":"{}","path":"{}","url":"{}"}})", escape_json_string(fl.name),
+                              escape_json_string(fl.path), escape_json_string(fl.url));
+  }
+  lists_json.push_back(']');
+
+  std::string custom_json = "[";
+  for (std::size_t i = 0; i < overview.custom_rules.size(); ++i) {
+    if (i > 0) {
+      custom_json.push_back(',');
+    }
+    custom_json.push_back('"');
+    custom_json += escape_json_string(overview.custom_rules[i]);
+    custom_json.push_back('"');
+  }
+  custom_json.push_back(']');
+
+  return std::format(
+      R"({{"generation":{},"rule_count":{},"lists":{},"custom_rules":{},"update_interval_secs":{},"last_update_check_ms":{},"last_update_changed_ms":{},"next_update_check_ms":{},"last_update_status":"{}"}})",
+      overview.generation, overview.rule_count, lists_json, custom_json, overview.update_interval_secs,
+      overview.last_update_check_ms, overview.last_update_changed_ms, overview.next_update_check_ms,
+      escape_json_string(overview.last_update_status));
+}
+
+[[nodiscard]] const TrustedFilterList *find_catalog_entry(std::string_view id) noexcept {
+  for (const TrustedFilterList &item : trusted_filter_list_catalog()) {
+    if (item.id == id) {
+      return &item;
+    }
+  }
+  return nullptr;
+}
+
+[[nodiscard]] bool is_catalog_item_installed(const TrustedFilterList &item,
+                                             std::span<const FilterListConfig> lists) noexcept {
+  return std::ranges::any_of(lists, [&](const FilterListConfig &fl) noexcept {
+    if (!fl.url.empty() && fl.url == item.url) {
+      return true;
+    }
+    return !fl.name.empty() && (fl.name == item.id || fl.name == item.name);
+  });
+}
+
 } // namespace NXDROP_TU
 } // namespace
 
@@ -855,32 +904,158 @@ struct AdminServer::Impl {
       }
     }
 
-    std::string lists_json = "[";
-    for (std::size_t i = 0; i < overview.lists.size(); ++i) {
-      if (i > 0) {
-        lists_json.push_back(',');
-      }
-      const FilterListConfig &fl = overview.lists[i];
-      lists_json += std::format(R"({{"name":"{}","path":"{}","url":"{}"}})", escape_json_string(fl.name),
-                                escape_json_string(fl.path), escape_json_string(fl.url));
-    }
-    lists_json.push_back(']');
-
-    std::string custom_json = "[";
-    for (std::size_t i = 0; i < overview.custom_rules.size(); ++i) {
-      if (i > 0) {
-        custom_json.push_back(',');
-      }
-      custom_json.push_back('"');
-      custom_json += escape_json_string(overview.custom_rules[i]);
-      custom_json.push_back('"');
-    }
-    custom_json.push_back(']');
-
     res.status = 200;
-    res.set_content(std::format(R"({{"generation":{},"rule_count":{},"lists":{},"custom_rules":{}}})",
-                                overview.generation, overview.rule_count, lists_json, custom_json),
-                    "application/json");
+    res.set_content(NXDROP_TU::format_rules_overview_json(overview), "application/json");
+  }
+
+  void handle_get_lists_catalog(const httplib::Request &req, httplib::Response &res) const {
+    if (!check_auth(req, res)) {
+      return;
+    }
+    const std::vector<FilterListConfig> installed_lists =
+        config.on_get_rules ? config.on_get_rules().lists : std::vector<FilterListConfig>{};
+
+    const auto catalog = trusted_filter_list_catalog();
+    std::string out = "[";
+    for (std::size_t i = 0; i < catalog.size(); ++i) {
+      if (i > 0) {
+        out.push_back(',');
+      }
+      const TrustedFilterList &item = catalog[i];
+      const bool installed = NXDROP_TU::is_catalog_item_installed(item, installed_lists);
+      out += std::format(
+          R"({{"id":"{}","name":"{}","category":"{}","description":"{}","url":"{}","recommended":{},"installed":{}}})",
+          escape_json_string(item.id), escape_json_string(item.name), escape_json_string(item.category),
+          escape_json_string(item.description), escape_json_string(item.url), item.recommended ? "true" : "false",
+          installed ? "true" : "false");
+    }
+    out.push_back(']');
+    res.status = 200;
+    res.set_content(out, "application/json");
+  }
+
+  void handle_add_list(const httplib::Request &req, httplib::Response &res) const {
+    if (!check_auth(req, res) || !check_json_content_type(req, res)) {
+      return;
+    }
+    if (!config.on_add_list) {
+      res.status = 501;
+      res.set_content(R"({"error":"add list handler not configured"})", "application/json");
+      return;
+    }
+    const auto id_opt = NXDROP_TU::extract_json_string_field(req.body, "id");
+    const auto name_opt = NXDROP_TU::extract_json_string_field(req.body, "name");
+    const auto url_opt = NXDROP_TU::extract_json_string_field(req.body, "url");
+    const auto path_opt = NXDROP_TU::extract_json_string_field(req.body, "path");
+
+    FilterListConfig fl{};
+    if (id_opt.has_value() && !NXDROP_TU::trim_ascii(*id_opt).empty()) {
+      const std::string_view id_sv = NXDROP_TU::trim_ascii(*id_opt);
+      const TrustedFilterList *entry = NXDROP_TU::find_catalog_entry(id_sv);
+      if (entry == nullptr) {
+        res.status = 400;
+        res.set_content(R"({"error":"unknown catalog list id"})", "application/json");
+        return;
+      }
+      fl.name = (name_opt.has_value() && !NXDROP_TU::trim_ascii(*name_opt).empty())
+                    ? std::string(NXDROP_TU::trim_ascii(*name_opt))
+                    : std::string(entry->id);
+      fl.url = (url_opt.has_value() && !NXDROP_TU::trim_ascii(*url_opt).empty())
+                   ? std::string(NXDROP_TU::trim_ascii(*url_opt))
+                   : std::string(entry->url);
+      if (path_opt.has_value()) {
+        fl.path = std::string(NXDROP_TU::trim_ascii(*path_opt));
+      }
+    } else {
+      if (name_opt.has_value()) {
+        fl.name = std::string(NXDROP_TU::trim_ascii(*name_opt));
+      }
+      if (url_opt.has_value()) {
+        fl.url = std::string(NXDROP_TU::trim_ascii(*url_opt));
+      }
+      if (path_opt.has_value()) {
+        fl.path = std::string(NXDROP_TU::trim_ascii(*path_opt));
+      }
+    }
+
+    if (fl.name.empty() || (fl.url.empty() && fl.path.empty())) {
+      res.status = 400;
+      res.set_content(R"({"error":"filter list requires name and url or path"})", "application/json");
+      return;
+    }
+
+    const auto result = config.on_add_list(fl);
+    if (!result) {
+      if (result.error().code == ErrorCode::InvalidArgument) {
+        const bool is_conflict = NXDROP_TU::icontains_ascii(result.error().message, "already") ||
+                                 NXDROP_TU::icontains_ascii(result.error().message, "duplicate");
+        res.status = is_conflict ? 409 : 400;
+      } else {
+        res.status = 500;
+      }
+      res.set_content(std::format(R"({{"error":"{}"}})", escape_json_string(result.error().message)),
+                      "application/json");
+      return;
+    }
+    res.status = 200;
+    res.set_content(NXDROP_TU::format_rules_overview_json(*result), "application/json");
+  }
+
+  void handle_remove_list(const httplib::Request &req, httplib::Response &res) const {
+    if (!check_auth(req, res) || !check_json_content_type(req, res)) {
+      return;
+    }
+    if (!config.on_remove_list) {
+      res.status = 501;
+      res.set_content(R"({"error":"remove list handler not configured"})", "application/json");
+      return;
+    }
+    const std::string name = std::string(NXDROP_TU::trim_ascii(NXDROP_TU::extract_body_value(req, "name")));
+    if (name.empty()) {
+      res.status = 400;
+      res.set_content(R"({"error":"name must not be empty"})", "application/json");
+      return;
+    }
+    const auto result = config.on_remove_list(name);
+    if (!result) {
+      if (result.error().code == ErrorCode::NotFound) {
+        res.status = 404;
+      } else if (result.error().code == ErrorCode::InvalidArgument) {
+        res.status = 400;
+      } else {
+        res.status = 500;
+      }
+      res.set_content(std::format(R"({{"error":"{}"}})", escape_json_string(result.error().message)),
+                      "application/json");
+      return;
+    }
+    res.status = 200;
+    res.set_content(NXDROP_TU::format_rules_overview_json(*result), "application/json");
+  }
+
+  void handle_check_list_updates(const httplib::Request &req, httplib::Response &res) const {
+    if (!check_auth(req, res) || !check_json_content_type(req, res)) {
+      return;
+    }
+    if (!config.on_check_updates) {
+      res.status = 501;
+      res.set_content(R"({"error":"check updates handler not configured"})", "application/json");
+      return;
+    }
+    const auto summary = config.on_check_updates();
+    if (!summary) {
+      res.status = 500;
+      res.set_content(std::format(R"({{"error":"{}"}})", escape_json_string(summary.error().message)),
+                      "application/json");
+      return;
+    }
+    res.status = 200;
+    res.set_content(
+        std::format(
+            R"({{"status":"ok","checked":{},"updated":{},"not_modified":{},"failed":{},"generation":{},"rule_count":{},"next_update_check_ms":{}}})",
+            summary->checked, summary->updated, summary->not_modified, summary->failed, summary->generation,
+            summary->rule_count, summary->next_update_check_ms),
+        "application/json");
   }
 
   void handle_delete_rule(const httplib::Request &req, httplib::Response &res) const {
@@ -1069,6 +1244,14 @@ struct AdminServer::Impl {
                   [this](const httplib::Request &req, httplib::Response &res) { handle_delete_rule(req, res); });
     server.Get("/api/rules/test",
                [this](const httplib::Request &req, httplib::Response &res) { handle_test_rule(req, res); });
+    server.Get("/api/lists/catalog",
+               [this](const httplib::Request &req, httplib::Response &res) { handle_get_lists_catalog(req, res); });
+    server.Post("/api/lists",
+                [this](const httplib::Request &req, httplib::Response &res) { handle_add_list(req, res); });
+    server.Delete("/api/lists",
+                  [this](const httplib::Request &req, httplib::Response &res) { handle_remove_list(req, res); });
+    server.Post("/api/lists/check-updates",
+                [this](const httplib::Request &req, httplib::Response &res) { handle_check_list_updates(req, res); });
     server.Get("/api/config",
                [this](const httplib::Request &req, httplib::Response &res) { handle_get_config(req, res); });
     server.Post("/api/config/validate",

@@ -1,13 +1,18 @@
 #include <admin/AdminServer.hpp>
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
+#include <condition_variable>
 #include <config/Config.hpp>
 #include <csignal>
 #include <cstdio>
 #include <dns/DnsServer.hpp>
 #include <exception>
+#include <filesystem>
+#include <format>
 #include <fstream>
+#include <functional>
 #include <io/IoBackend.hpp>
 #include <memory>
 #include <mutex>
@@ -146,11 +151,85 @@ build_encrypted_listeners(const nxdrop::ServerConfig &sc) {
   return out;
 }
 
+[[nodiscard]] std::int64_t now_epoch_ms() noexcept {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch())
+      .count();
+}
+
+[[nodiscard]] std::string resolve_lists_dir(const std::string &configured_dir, const std::string &config_path) {
+  if (!configured_dir.empty()) {
+    return configured_dir;
+  }
+  if (!config_path.empty()) {
+    const std::filesystem::path parent = std::filesystem::path(config_path).parent_path();
+    if (!parent.empty()) {
+      return (parent / "lists").string();
+    }
+    return "lists";
+  }
+  return "/etc/nxdrop/lists";
+}
+
+[[nodiscard]] std::string_view trim_ascii(std::string_view sv) noexcept {
+  while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.front())) != 0) {
+    sv.remove_prefix(1);
+  }
+  while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.back())) != 0) {
+    sv.remove_suffix(1);
+  }
+  return sv;
+}
+
+[[nodiscard]] std::string sanitize_list_filename(std::string_view name) {
+  std::string out;
+  out.reserve(name.size());
+  bool prev_dash = false;
+  for (const unsigned char c : name) {
+    if (std::isalnum(c) != 0 || c == '_' || c == '-') {
+      out.push_back(static_cast<char>(std::tolower(c)));
+      prev_dash = (c == '-');
+    } else if (!prev_dash && !out.empty()) {
+      out.push_back('-');
+      prev_dash = true;
+    }
+  }
+  while (!out.empty() && out.back() == '-') {
+    out.pop_back();
+  }
+  return out.empty() ? std::string("list") : out;
+}
+
 class RuleManager {
 public:
-  RuleManager(std::vector<nxdrop::FilterListConfig> lists, std::vector<std::string> custom_rules,
-              nxdrop::RuleStore *store, nxdrop::RuleAnnotator *annotator)
-      : lists_(std::move(lists)), custom_rules_(std::move(custom_rules)), store_(store), annotator_(annotator) {}
+  RuleManager(std::vector<nxdrop::FilterListConfig> lists, std::vector<std::string> custom_rules, std::string lists_dir,
+              std::uint32_t update_interval_secs, nxdrop::RuleStore *store, nxdrop::RuleAnnotator *annotator)
+      : lists_(std::move(lists)), custom_rules_(std::move(custom_rules)), lists_dir_(std::move(lists_dir)),
+        update_interval_secs_(update_interval_secs), store_(store), annotator_(annotator) {
+    if (update_interval_secs_ > 0) {
+      next_update_check_ms_ = now_epoch_ms() + (static_cast<std::int64_t>(update_interval_secs_) * 1000);
+    }
+  }
+
+  void set_persist_callback(std::function<void()> cb) {
+    const std::scoped_lock lock(mu_);
+    on_persist_ = std::move(cb);
+  }
+
+  void set_update_interval_secs(std::uint32_t secs) {
+    const std::scoped_lock lock(mu_);
+    update_interval_secs_ = secs;
+    next_update_check_ms_ = (secs > 0) ? (now_epoch_ms() + (static_cast<std::int64_t>(secs) * 1000)) : 0;
+  }
+
+  void set_next_update_check_ms(std::int64_t next_ms) {
+    const std::scoped_lock lock(mu_);
+    next_update_check_ms_ = next_ms;
+  }
+
+  void set_lists_dir(std::string dir) {
+    const std::scoped_lock lock(mu_);
+    lists_dir_ = std::move(dir);
+  }
 
   [[nodiscard]] nxdrop::Status reload() {
     const std::scoped_lock lock(mu_);
@@ -160,7 +239,7 @@ public:
   [[nodiscard]] nxdrop::Status add_custom_rule(std::string_view rule) {
     const std::scoped_lock lock(mu_);
     custom_rules_.emplace_back(rule);
-    return reload_locked();
+    return compile_and_publish_locked();
   }
 
   [[nodiscard]] nxdrop::Status remove_custom_rule(std::string_view rule) {
@@ -171,7 +250,7 @@ public:
           nxdrop::Error{.code = nxdrop::ErrorCode::NotFound, .sys_errno = 0, .message = "custom rule not found"});
     }
     custom_rules_.erase(it);
-    return reload_locked();
+    return compile_and_publish_locked();
   }
 
   [[nodiscard]] nxdrop::Status set_rules(std::vector<nxdrop::FilterListConfig> lists,
@@ -182,11 +261,164 @@ public:
     return reload_locked();
   }
 
+  [[nodiscard]] nxdrop::Result<nxdrop::RulesOverview> add_filter_list(nxdrop::FilterListConfig fl) {
+    fl.name = std::string(trim_ascii(fl.name));
+    fl.url = std::string(trim_ascii(fl.url));
+    fl.path = std::string(trim_ascii(fl.path));
+    if (fl.name.empty()) {
+      return std::unexpected(nxdrop::Error{
+          .code = nxdrop::ErrorCode::InvalidArgument, .sys_errno = 0, .message = "filter list name must not be empty"});
+    }
+    if (fl.url.empty() && fl.path.empty()) {
+      return std::unexpected(nxdrop::Error{
+          .code = nxdrop::ErrorCode::InvalidArgument, .sys_errno = 0, .message = "filter list requires url or path"});
+    }
+
+    {
+      const std::scoped_lock lock(mu_);
+      if (has_duplicate_locked(fl)) {
+        return std::unexpected(nxdrop::Error{
+            .code = nxdrop::ErrorCode::InvalidArgument, .sys_errno = 0, .message = "filter list already exists"});
+      }
+      if (fl.path.empty()) {
+        const std::string stem = sanitize_list_filename(fl.name);
+        fl.path = (std::filesystem::path(lists_dir_) / (stem + ".txt")).string();
+      }
+    }
+
+    if (!fl.url.empty()) {
+      if (const auto fetch_res =
+              nxdrop::fetch_filter_list(nxdrop::ListFetchRequest{.url = fl.url, .dest_path = fl.path});
+          !fetch_res) {
+        return std::unexpected(fetch_res.error());
+      }
+    }
+
+    nxdrop::RulesOverview ov;
+    std::function<void()> persist_cb;
+    {
+      const std::scoped_lock lock(mu_);
+      if (has_duplicate_locked(fl)) {
+        return std::unexpected(nxdrop::Error{
+            .code = nxdrop::ErrorCode::InvalidArgument, .sys_errno = 0, .message = "filter list already exists"});
+      }
+      lists_.push_back(std::move(fl));
+      if (const auto st = compile_and_publish_locked(); !st) {
+        return std::unexpected(st.error());
+      }
+      ov = overview_locked();
+      persist_cb = on_persist_;
+    }
+    if (persist_cb) {
+      persist_cb();
+    }
+    return ov;
+  }
+
+  [[nodiscard]] nxdrop::Result<nxdrop::RulesOverview> remove_filter_list(std::string_view name) {
+    nxdrop::RulesOverview ov;
+    std::function<void()> persist_cb;
+    {
+      const std::scoped_lock lock(mu_);
+      const auto it =
+          std::ranges::find_if(lists_, [name](const nxdrop::FilterListConfig &fl) { return fl.name == name; });
+      if (it == lists_.end()) {
+        return std::unexpected(
+            nxdrop::Error{.code = nxdrop::ErrorCode::NotFound, .sys_errno = 0, .message = "filter list not found"});
+      }
+      lists_.erase(it);
+      if (const auto st = compile_and_publish_locked(); !st) {
+        return std::unexpected(st.error());
+      }
+      ov = overview_locked();
+      persist_cb = on_persist_;
+    }
+    if (persist_cb) {
+      persist_cb();
+    }
+    return ov;
+  }
+
+  [[nodiscard]] nxdrop::Result<nxdrop::ListUpdateSummary> check_for_updates() {
+    std::vector<nxdrop::FilterListConfig> remote_lists;
+    {
+      const std::scoped_lock lock(mu_);
+      for (const nxdrop::FilterListConfig &fl : lists_) {
+        if (!fl.url.empty()) {
+          remote_lists.push_back(fl);
+        }
+      }
+    }
+
+    nxdrop::ListUpdateSummary summary{};
+    for (const nxdrop::FilterListConfig &fl : remote_lists) {
+      ++summary.checked;
+      const auto res = nxdrop::fetch_filter_list(nxdrop::ListFetchRequest{.url = fl.url, .dest_path = fl.path});
+      if (!res) {
+        ++summary.failed;
+        std::println(stderr, "nxdrop: warning: failed to update filter list '{}' from '{}': {}", fl.name, fl.url,
+                     res.error().message);
+      } else if (res->updated) {
+        ++summary.updated;
+      } else if (res->not_modified) {
+        ++summary.not_modified;
+      }
+    }
+
+    const std::scoped_lock lock(mu_);
+    const std::int64_t now_ms = now_epoch_ms();
+    last_update_check_ms_ = now_ms;
+    if (summary.updated > 0) {
+      if (const auto st = compile_and_publish_locked(); !st) {
+        return std::unexpected(st.error());
+      }
+      last_update_changed_ms_ = now_ms;
+    }
+
+    if (summary.checked == 0) {
+      last_update_status_ = "no remote lists";
+    } else if (summary.failed > 0) {
+      last_update_status_ =
+          std::format("{} updated, {} unchanged, {} failed", summary.updated, summary.not_modified, summary.failed);
+    } else if (summary.updated > 0) {
+      last_update_status_ = std::format("updated {} of {} lists", summary.updated, summary.checked);
+    } else {
+      last_update_status_ = std::format("up to date ({} checked)", summary.checked);
+    }
+
+    next_update_check_ms_ =
+        (update_interval_secs_ > 0) ? (now_ms + (static_cast<std::int64_t>(update_interval_secs_) * 1000)) : 0;
+    summary.next_update_check_ms = next_update_check_ms_;
+    if (store_ != nullptr) {
+      if (const auto snap = store_->load(); snap != nullptr) {
+        summary.generation = snap->generation;
+        summary.rule_count = snap->rule_count;
+      }
+    }
+    return summary;
+  }
+
   [[nodiscard]] nxdrop::RulesOverview overview() const {
     const std::scoped_lock lock(mu_);
+    return overview_locked();
+  }
+
+private:
+  [[nodiscard]] bool has_duplicate_locked(const nxdrop::FilterListConfig &candidate) const noexcept {
+    return std::ranges::any_of(lists_, [&](const nxdrop::FilterListConfig &existing) noexcept {
+      return existing.name == candidate.name || (!candidate.url.empty() && existing.url == candidate.url);
+    });
+  }
+
+  [[nodiscard]] nxdrop::RulesOverview overview_locked() const {
     nxdrop::RulesOverview out;
     out.lists = lists_;
     out.custom_rules = custom_rules_;
+    out.update_interval_secs = update_interval_secs_;
+    out.last_update_check_ms = last_update_check_ms_;
+    out.last_update_changed_ms = last_update_changed_ms_;
+    out.next_update_check_ms = next_update_check_ms_;
+    out.last_update_status = last_update_status_;
     if (store_ != nullptr) {
       if (const auto snap = store_->load(); snap != nullptr) {
         out.generation = snap->generation;
@@ -196,21 +428,13 @@ public:
     return out;
   }
 
-private:
-  [[nodiscard]] nxdrop::Status reload_locked() {
+  [[nodiscard]] nxdrop::Status compile_and_publish_locked() {
     nxdrop::RuleCompiler compiler;
     std::vector<std::string> annotator_paths;
     annotator_paths.reserve(lists_.size());
 
     std::uint16_t list_idx = 0;
     for (const nxdrop::FilterListConfig &fl : lists_) {
-      if (!fl.url.empty()) {
-        auto fetch_res = nxdrop::fetch_filter_list(nxdrop::ListFetchRequest{.url = fl.url, .dest_path = fl.path});
-        if (!fetch_res) {
-          std::println(stderr, "nxdrop: warning: failed to fetch filter list '{}' from '{}': {}", fl.path, fl.url,
-                       fetch_res.error().message);
-        }
-      }
       auto contents = read_text_file(fl.path);
       if (!contents) {
         std::println(stderr, "nxdrop: warning: failed to read filter list '{}': {}", fl.path, contents.error().message);
@@ -240,12 +464,117 @@ private:
     return {};
   }
 
+  [[nodiscard]] nxdrop::Status reload_locked() {
+    for (const nxdrop::FilterListConfig &fl : lists_) {
+      if (!fl.url.empty()) {
+        const auto fetch_res = nxdrop::fetch_filter_list(nxdrop::ListFetchRequest{.url = fl.url, .dest_path = fl.path});
+        if (!fetch_res) {
+          std::println(stderr, "nxdrop: warning: failed to fetch filter list '{}' from '{}': {}", fl.path, fl.url,
+                       fetch_res.error().message);
+        }
+      }
+    }
+    return compile_and_publish_locked();
+  }
+
   mutable std::mutex mu_;
   std::vector<nxdrop::FilterListConfig> lists_;
   std::vector<std::string> custom_rules_;
+  std::string lists_dir_;
+  std::uint32_t update_interval_secs_{3600};
+  std::int64_t last_update_check_ms_{0};
+  std::int64_t last_update_changed_ms_{0};
+  std::int64_t next_update_check_ms_{0};
+  std::string last_update_status_;
   nxdrop::RuleStore *store_{nullptr};
   nxdrop::RuleAnnotator *annotator_{nullptr};
+  std::function<void()> on_persist_{}; // NOLINT(readability-redundant-member-init)
   std::uint64_t generation_{0};
+};
+
+class ListUpdateScheduler {
+public:
+  ListUpdateScheduler(RuleManager *rule_manager, std::uint32_t interval_secs)
+      : rule_manager_(rule_manager), interval_secs_(interval_secs) {}
+
+  ~ListUpdateScheduler() { stop(); }
+
+  ListUpdateScheduler(const ListUpdateScheduler &) = delete;
+  ListUpdateScheduler &operator=(const ListUpdateScheduler &) = delete;
+  ListUpdateScheduler(ListUpdateScheduler &&) = delete;
+  ListUpdateScheduler &operator=(ListUpdateScheduler &&) = delete;
+
+  void start() {
+    const std::scoped_lock lock(mu_);
+    if (thread_.joinable()) {
+      return;
+    }
+    stop_ = false;
+    thread_ = std::thread([this] { run_loop(); });
+  }
+
+  void set_interval_secs(std::uint32_t secs) {
+    {
+      const std::scoped_lock lock(mu_);
+      interval_secs_ = secs;
+    }
+    cv_.notify_all();
+  }
+
+  void stop() {
+    {
+      const std::scoped_lock lock(mu_);
+      stop_ = true;
+    }
+    cv_.notify_all();
+    if (thread_.joinable()) {
+      thread_.join();
+    }
+  }
+
+private:
+  void run_loop() {
+    std::unique_lock lock(mu_);
+    while (!stop_) {
+      if (interval_secs_ == 0) {
+        if (rule_manager_ != nullptr) {
+          rule_manager_->set_next_update_check_ms(0);
+        }
+        cv_.wait(lock, [this] { return stop_ || interval_secs_ > 0; });
+        continue;
+      }
+      const std::uint32_t wait_secs = interval_secs_;
+      if (rule_manager_ != nullptr) {
+        rule_manager_->set_next_update_check_ms(now_epoch_ms() + (static_cast<std::int64_t>(wait_secs) * 1000));
+      }
+      const bool woken = cv_.wait_for(lock, std::chrono::seconds(wait_secs),
+                                      [this, wait_secs] { return stop_ || interval_secs_ != wait_secs; });
+      if (stop_) {
+        break;
+      }
+      if (woken) {
+        continue;
+      }
+      lock.unlock();
+      if (rule_manager_ != nullptr) {
+        const auto res = rule_manager_->check_for_updates();
+        if (!res) {
+          std::println(stderr, "nxdrop: scheduled list update failed: {}", res.error().message);
+        } else if (res->updated > 0 || res->failed > 0) {
+          std::println("nxdrop: scheduled list update (checked={}, updated={}, unchanged={}, failed={}, rules={})",
+                       res->checked, res->updated, res->not_modified, res->failed, res->rule_count);
+        }
+      }
+      lock.lock();
+    }
+  }
+
+  RuleManager *rule_manager_{nullptr};
+  std::mutex mu_;
+  std::condition_variable cv_;
+  std::uint32_t interval_secs_{3600};
+  bool stop_{false};
+  std::thread thread_;
 };
 
 [[nodiscard]] bool server_config_equal(const nxdrop::ServerConfig &a, const nxdrop::ServerConfig &b) noexcept {
@@ -320,9 +649,24 @@ private:
 class ConfigManager {
 public:
   ConfigManager(nxdrop::NxdropConfig initial_cfg, std::string config_path, nxdrop::ForwardingResolver *resolver,
-                RuleManager *rule_manager, nxdrop::RuleStore *rule_store)
+                RuleManager *rule_manager, nxdrop::RuleStore *rule_store, ListUpdateScheduler *scheduler)
       : current_(std::move(initial_cfg)), config_path_(std::move(config_path)), resolver_(resolver),
-        rule_manager_(rule_manager), rule_store_(rule_store) {}
+        rule_manager_(rule_manager), rule_store_(rule_store), scheduler_(scheduler) {}
+
+  void persist_rules_snapshot() {
+    const std::scoped_lock lock(mu_);
+    if (rule_manager_ != nullptr) {
+      const nxdrop::RulesOverview ov = rule_manager_->overview();
+      current_.rules.lists = ov.lists;
+      current_.rules.custom_rules = ov.custom_rules;
+    }
+    if (!config_path_.empty()) {
+      const std::string toml_text = nxdrop::serialize_config_to_toml(current_);
+      if (const auto st = nxdrop::save_config_to_file(config_path_, toml_text); !st) {
+        std::println(stderr, "nxdrop: warning: failed to persist config after list change: {}", st.error().message);
+      }
+    }
+  }
 
   [[nodiscard]] nxdrop::ConfigSnapshot snapshot() const {
     const std::scoped_lock lock(mu_);
@@ -395,6 +739,18 @@ public:
       resolver_->set_policy(next_cfg.upstreams.policy);
     }
 
+    if (current_.rules.update_interval_secs != next_cfg.rules.update_interval_secs) {
+      if (rule_manager_ != nullptr) {
+        rule_manager_->set_update_interval_secs(next_cfg.rules.update_interval_secs);
+      }
+      if (scheduler_ != nullptr) {
+        scheduler_->set_interval_secs(next_cfg.rules.update_interval_secs);
+      }
+    }
+    if (current_.rules.lists_dir != next_cfg.rules.lists_dir && rule_manager_ != nullptr) {
+      rule_manager_->set_lists_dir(resolve_lists_dir(next_cfg.rules.lists_dir, config_path_));
+    }
+
     bool reloaded_rules = false;
     if (rules_changed && rule_manager_ != nullptr) {
       if (const auto st = rule_manager_->set_rules(next_cfg.rules.lists, next_cfg.rules.custom_rules); !st) {
@@ -427,6 +783,7 @@ private:
   nxdrop::ForwardingResolver *resolver_{nullptr};
   RuleManager *rule_manager_{nullptr};
   nxdrop::RuleStore *rule_store_{nullptr};
+  ListUpdateScheduler *scheduler_{nullptr};
 };
 
 void print_usage() { std::println("Usage: nxdrop [--config <path>] [--validate-config] [--check-backend] [--help]"); }
@@ -477,18 +834,23 @@ int run_daemon(const nxdrop::NxdropConfig &cfg, const std::string &config_path) 
   const std::unique_ptr<nxdrop::RuleAnnotator> annotator = std::move(*annotator_res);
 
   nxdrop::RuleStore rule_store;
-  RuleManager rule_manager(cfg.rules.lists, cfg.rules.custom_rules, &rule_store, annotator.get());
+  const std::string lists_dir = resolve_lists_dir(cfg.rules.lists_dir, config_path);
+  RuleManager rule_manager(cfg.rules.lists, cfg.rules.custom_rules, lists_dir, cfg.rules.update_interval_secs,
+                           &rule_store, annotator.get());
   if (const auto st = rule_manager.reload(); !st) {
     std::println(stderr, "nxdrop: failed to load initial rules: {}", st.error().message);
     return 1;
   }
+
+  ListUpdateScheduler list_scheduler(&rule_manager, cfg.rules.update_interval_secs);
 
   const std::uint32_t worker_count =
       (cfg.server.workers > 0) ? cfg.server.workers : std::max<std::uint32_t>(1U, std::thread::hardware_concurrency());
 
   nxdrop::Metrics metrics(worker_count);
   nxdrop::QueryLog query_log;
-  ConfigManager config_manager(cfg, config_path, resolver.get(), &rule_manager, &rule_store);
+  ConfigManager config_manager(cfg, config_path, resolver.get(), &rule_manager, &rule_store, &list_scheduler);
+  rule_manager.set_persist_callback([&config_manager] { config_manager.persist_rules_snapshot(); });
 
   std::unique_ptr<nxdrop::AdminServer> admin_server;
   if (cfg.admin.enabled) {
@@ -512,6 +874,9 @@ int run_daemon(const nxdrop::NxdropConfig &cfg, const std::string &config_path) 
         .on_save_config = [&config_manager](std::string_view toml_text) { return config_manager.save(toml_text); },
         .on_get_rules = [&rule_manager] { return rule_manager.overview(); },
         .on_remove_rule = [&rule_manager](std::string_view rule) { return rule_manager.remove_custom_rule(rule); },
+        .on_add_list = [&rule_manager](const nxdrop::FilterListConfig &fl) { return rule_manager.add_filter_list(fl); },
+        .on_remove_list = [&rule_manager](std::string_view name) { return rule_manager.remove_filter_list(name); },
+        .on_check_updates = [&rule_manager] { return rule_manager.check_for_updates(); },
     });
     if (!admin_res) {
       std::println(stderr, "nxdrop: failed to create AdminServer: {}", admin_res.error().message);
@@ -554,6 +919,8 @@ int run_daemon(const nxdrop::NxdropConfig &cfg, const std::string &config_path) 
     worker_threads.emplace_back([ptr = w.get()] { ptr->run(); });
   }
 
+  list_scheduler.start();
+
   std::println("nxdrop running (workers={}, udp={}, io_backend={}, rules={})", worker_count, cfg.server.listen_udp,
                workers.front()->io_backend_name(), rule_store.load()->rule_count);
 
@@ -577,6 +944,7 @@ int run_daemon(const nxdrop::NxdropConfig &cfg, const std::string &config_path) 
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
   }
 
+  list_scheduler.stop();
   if (admin_server) {
     admin_server->stop();
   }

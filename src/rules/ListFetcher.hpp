@@ -30,11 +30,13 @@ struct HttpRawResponse {
   int status_code{0};
   std::string etag;
   std::string last_modified;
+  std::string location;
   std::string body;
 };
 
 [[nodiscard]] Result<std::string> decode_chunked_body(std::string_view raw, std::size_t max_bytes);
 [[nodiscard]] Result<HttpRawResponse> parse_http1_response(std::string_view raw, std::size_t max_bytes);
+[[nodiscard]] Result<std::string> resolve_redirect_url(std::string_view base_url, std::string_view location);
 } // namespace detail
 
 } // namespace nxdrop

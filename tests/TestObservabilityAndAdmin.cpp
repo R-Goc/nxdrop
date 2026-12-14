@@ -1108,3 +1108,368 @@ TEST_CASE("AdminServer serves pre-gzipped and plain embedded web UI based on Acc
 
   admin.stop();
 }
+
+TEST_CASE("ListFetcher follows HTTP redirects, rejects HTTPS downgrade, and creates missing parent dirs",
+          "[rules][fetcher][security]") {
+  httplib::Server svr;
+  int port = 0;
+  svr.Get("/redirect-abs", [&](const httplib::Request & /*req*/, httplib::Response &res) {
+    res.status = 301;
+    res.set_header("Location", "http://127.0.0.1:" + std::to_string(port) + "/redirect-rel");
+  });
+  svr.Get("/redirect-rel", [](const httplib::Request & /*req*/, httplib::Response &res) {
+    res.status = 302;
+    res.set_header("Location", "/final/list.txt");
+  });
+  svr.Get("/final/list.txt", [](const httplib::Request & /*req*/, httplib::Response &res) {
+    res.status = 200;
+    res.set_header("ETag", "\"redir-v1\"");
+    res.set_content("||redirected.example^\n", "text/plain");
+  });
+  svr.Get("/loop", [](const httplib::Request & /*req*/, httplib::Response &res) {
+    res.status = 302;
+    res.set_header("Location", "/loop");
+  });
+
+  port = svr.bind_to_any_port("127.0.0.1");
+  REQUIRE(port > 0);
+  std::thread svr_thread([&] { svr.listen_after_bind(); });
+  struct ServerStopGuard {
+    httplib::Server *s;
+    std::thread *t;
+    ~ServerStopGuard() {
+      s->stop();
+      if (t->joinable()) {
+        t->join();
+      }
+    }
+  };
+  const ServerStopGuard stop_guard{.s = &svr, .t = &svr_thread};
+
+  const std::filesystem::path temp_root =
+      std::filesystem::temp_directory_path() / ("nxdrop_redir_dir_" + std::to_string(::getpid()));
+  struct TempDirGuard {
+    std::filesystem::path dir;
+    ~TempDirGuard() {
+      std::error_code ec;
+      std::filesystem::remove_all(dir, ec);
+    }
+  };
+  const TempDirGuard dir_guard{.dir = temp_root};
+  std::error_code pre_ec;
+  std::filesystem::remove_all(temp_root, pre_ec);
+
+  const std::filesystem::path nested_dest = temp_root / "nested" / "lists" / "redir.txt";
+  const auto res = nxdrop::fetch_filter_list(nxdrop::ListFetchRequest{
+      .url = "http://127.0.0.1:" + std::to_string(port) + "/redirect-abs",
+      .dest_path = nested_dest.string(),
+      .timeout_ms = 5000,
+  });
+  REQUIRE(res.has_value());
+  CHECK(res->status_code == 200);
+  CHECK(res->updated);
+  CHECK(res->etag == "\"redir-v1\"");
+  CHECK(std::filesystem::exists(nested_dest));
+  CHECK(NXDROP_TU::read_file_contents(nested_dest) == "||redirected.example^\n");
+
+  // Excessive redirects (> 5 hops) fail cleanly.
+  const auto loop_res = nxdrop::fetch_filter_list(nxdrop::ListFetchRequest{
+      .url = "http://127.0.0.1:" + std::to_string(port) + "/loop",
+      .dest_path = (temp_root / "loop.txt").string(),
+      .timeout_ms = 5000,
+  });
+  REQUIRE_FALSE(loop_res.has_value());
+  CHECK(loop_res.error().code == nxdrop::ErrorCode::IoError);
+
+  // HTTP/1.1 parser captures Location header on 3xx responses.
+  const auto raw_301 = nxdrop::detail::parse_http1_response(
+      "HTTP/1.1 301 Moved\r\nLocation: https://cdn.example/list.txt\r\n\r\n", 1024);
+  REQUIRE(raw_301.has_value());
+  CHECK(raw_301->status_code == 301);
+  CHECK(raw_301->location == "https://cdn.example/list.txt");
+
+  // HTTPS -> HTTP downgrade redirect is refused.
+  const auto downgrade =
+      nxdrop::detail::resolve_redirect_url("https://secure.example/list.txt", "http://insecure.example/list.txt");
+  REQUIRE_FALSE(downgrade.has_value());
+  CHECK(downgrade.error().code == nxdrop::ErrorCode::InvalidArgument);
+
+  // HTTPS -> HTTPS and relative redirects resolve properly.
+  const auto https_ok = nxdrop::detail::resolve_redirect_url("https://a.example/old.txt", "https://b.example/new.txt");
+  REQUIRE(https_ok.has_value());
+  CHECK(*https_ok == "https://b.example/new.txt");
+
+  const auto rel_root = nxdrop::detail::resolve_redirect_url("https://a.example/dir/old.txt", "/v2/list.txt");
+  REQUIRE(rel_root.has_value());
+  CHECK(*rel_root == "https://a.example/v2/list.txt");
+
+  const auto proto_rel = nxdrop::detail::resolve_redirect_url("https://a.example/old.txt", "//cdn.example/list.txt");
+  REQUIRE(proto_rel.has_value());
+  CHECK(*proto_rel == "https://cdn.example/list.txt");
+}
+
+TEST_CASE("RulesConfig update_interval_secs and lists_dir round-trip and trusted catalog sanity", "[config]") {
+  constexpr std::string_view kToml = R"(
+[server]
+listen_udp = "127.0.0.1:5353"
+
+[upstreams]
+servers = ["udp://1.1.1.1:53"]
+
+[rules]
+update_interval_secs = 7200
+lists_dir = "/var/lib/nxdrop/lists"
+)";
+
+  const auto parsed = nxdrop::load_config_from_string(kToml);
+  REQUIRE(parsed.has_value());
+  CHECK(parsed->rules.update_interval_secs == 7200);
+  CHECK(parsed->rules.lists_dir == "/var/lib/nxdrop/lists");
+
+  const std::string emitted = nxdrop::serialize_config_to_toml(*parsed);
+  const auto roundtrip = nxdrop::load_config_from_string(emitted);
+  REQUIRE(roundtrip.has_value());
+  CHECK(roundtrip->rules.update_interval_secs == 7200);
+  CHECK(roundtrip->rules.lists_dir == "/var/lib/nxdrop/lists");
+
+  const std::string json = nxdrop::format_config_json(*parsed, "/etc/nxdrop/config.toml", true);
+  CHECK(json.contains(R"("update_interval_secs":7200)"));
+  CHECK(json.contains(R"("lists_dir":"/var/lib/nxdrop/lists")"));
+
+  // 0 disables periodic updates; negative and > 30 days are rejected.
+  const auto disabled = nxdrop::load_config_from_string("[rules]\nupdate_interval_secs = 0\n");
+  REQUIRE(disabled.has_value());
+  CHECK(disabled->rules.update_interval_secs == 0);
+
+  CHECK_FALSE(nxdrop::load_config_from_string("[rules]\nupdate_interval_secs = -1\n").has_value());
+  CHECK_FALSE(nxdrop::load_config_from_string("[rules]\nupdate_interval_secs = 2592001\n").has_value());
+
+  const auto catalog = nxdrop::trusted_filter_list_catalog();
+  REQUIRE(catalog.size() == 8);
+  std::size_t recommended_count = 0;
+  for (const nxdrop::TrustedFilterList &item : catalog) {
+    CHECK_FALSE(item.id.empty());
+    CHECK_FALSE(item.name.empty());
+    CHECK_FALSE(item.category.empty());
+    CHECK_FALSE(item.description.empty());
+    CHECK(item.url.starts_with("https://"));
+    if (item.recommended) {
+      ++recommended_count;
+    }
+  }
+  CHECK(recommended_count == 2);
+}
+
+TEST_CASE("AdminServer list catalog, add/remove lists, and ETag-aware check-updates", "[admin][lists][e2e]") {
+  std::mutex feed_mu;
+  std::string feed_etag = "\"feed-v1\"";
+  std::string feed_body = "||tracker-v1.example^\n";
+
+  httplib::Server feed_svr;
+  feed_svr.Get("/feed.txt", [&](const httplib::Request &req, httplib::Response &res) {
+    const std::scoped_lock lock(feed_mu);
+    if (req.has_header("If-None-Match") && req.get_header_value("If-None-Match") == feed_etag) {
+      res.status = 304;
+      res.set_header("ETag", feed_etag);
+      return;
+    }
+    res.status = 200;
+    res.set_header("ETag", feed_etag);
+    res.set_content(feed_body, "text/plain");
+  });
+
+  const int feed_port = feed_svr.bind_to_any_port("127.0.0.1");
+  REQUIRE(feed_port > 0);
+  std::thread feed_thread([&] { feed_svr.listen_after_bind(); });
+  struct ServerStopGuard {
+    httplib::Server *s;
+    std::thread *t;
+    ~ServerStopGuard() {
+      s->stop();
+      if (t->joinable()) {
+        t->join();
+      }
+    }
+  };
+  const ServerStopGuard feed_guard{.s = &feed_svr, .t = &feed_thread};
+
+  const NXDROP_TU::TempFileGuard feed_dest("admin_feed.txt");
+  const std::filesystem::path feed_meta(feed_dest.path.string() + ".meta");
+  std::filesystem::remove(feed_dest.path);
+  std::filesystem::remove(feed_meta);
+
+  nxdrop::RuleStore rule_store;
+  std::vector<nxdrop::FilterListConfig> lists;
+  std::uint64_t generation = 0;
+  std::int64_t last_check_ms = 0;
+  std::int64_t last_changed_ms = 0;
+  std::int64_t next_check_ms = 500000;
+  std::string last_status;
+
+  const auto compile_fn = [&] {
+    nxdrop::RuleCompiler compiler;
+    std::uint16_t idx = 0;
+    for (const auto &fl : lists) {
+      compiler.add_list(NXDROP_TU::read_file_contents(fl.path), idx++);
+    }
+    rule_store.publish(compiler.build(++generation));
+  };
+  compile_fn();
+
+  const auto make_overview = [&] {
+    const auto snap = rule_store.load();
+    return nxdrop::RulesOverview{
+        .generation = snap->generation,
+        .rule_count = snap->rule_count,
+        .lists = lists,
+        .custom_rules = {},
+        .update_interval_secs = 3600,
+        .last_update_check_ms = last_check_ms,
+        .last_update_changed_ms = last_changed_ms,
+        .next_update_check_ms = next_check_ms,
+        .last_update_status = last_status,
+    };
+  };
+
+  auto admin_res = nxdrop::AdminServer::create(nxdrop::AdminServerConfig{
+      .listen_host = "127.0.0.1",
+      .listen_port = 0,
+      .auth_token = "tok-lists",
+      .rule_store = &rule_store,
+      .on_get_rules = make_overview,
+      .on_add_list = [&](const nxdrop::FilterListConfig &fl) -> nxdrop::Result<nxdrop::RulesOverview> {
+        for (const auto &existing : lists) {
+          if (existing.name == fl.name || (!fl.url.empty() && existing.url == fl.url)) {
+            return std::unexpected(nxdrop::Error{
+                .code = nxdrop::ErrorCode::InvalidArgument, .sys_errno = 0, .message = "filter list already exists"});
+          }
+        }
+        if (!fl.url.empty()) {
+          if (const auto st = nxdrop::fetch_filter_list(nxdrop::ListFetchRequest{.url = fl.url, .dest_path = fl.path});
+              !st) {
+            return std::unexpected(st.error());
+          }
+        }
+        lists.push_back(fl);
+        compile_fn();
+        return make_overview();
+      },
+      .on_remove_list = [&](std::string_view name) -> nxdrop::Result<nxdrop::RulesOverview> {
+        const auto it = std::ranges::find_if(lists, [name](const auto &fl) { return fl.name == name; });
+        if (it == lists.end()) {
+          return std::unexpected(
+              nxdrop::Error{.code = nxdrop::ErrorCode::NotFound, .sys_errno = 0, .message = "filter list not found"});
+        }
+        lists.erase(it);
+        compile_fn();
+        return make_overview();
+      },
+      .on_check_updates = [&] -> nxdrop::Result<nxdrop::ListUpdateSummary> {
+        nxdrop::ListUpdateSummary summary{};
+        for (const auto &fl : lists) {
+          if (fl.url.empty()) {
+            continue;
+          }
+          ++summary.checked;
+          const auto r = nxdrop::fetch_filter_list(nxdrop::ListFetchRequest{.url = fl.url, .dest_path = fl.path});
+          if (!r) {
+            ++summary.failed;
+          } else if (r->updated) {
+            ++summary.updated;
+          } else if (r->not_modified) {
+            ++summary.not_modified;
+          }
+        }
+        last_check_ms = 123456;
+        if (summary.updated > 0) {
+          compile_fn();
+          last_changed_ms = last_check_ms;
+          last_status = "updated";
+        } else {
+          last_status = "up to date";
+        }
+        const auto snap = rule_store.load();
+        summary.generation = snap->generation;
+        summary.rule_count = snap->rule_count;
+        summary.next_update_check_ms = next_check_ms;
+        return summary;
+      },
+  });
+  REQUIRE(admin_res.has_value());
+  auto &admin = **admin_res;
+  REQUIRE(admin.start().has_value());
+
+  httplib::Client cli("127.0.0.1", admin.bound_port());
+  const httplib::Headers auth_hdr = {{"Authorization", "Bearer tok-lists"}};
+
+  // 1. GET /api/lists/catalog returns curated lists with installed=false.
+  const auto cat_res = cli.Get("/api/lists/catalog", auth_hdr);
+  REQUIRE(cat_res != nullptr);
+  CHECK(cat_res->status == 200);
+  CHECK(cat_res->body.contains(R"("id":"hagezi-multi-normal")"));
+  CHECK(cat_res->body.contains(R"("installed":false)"));
+
+  // 2. POST /api/lists with unknown catalog id -> 400.
+  const auto bad_id = cli.Post("/api/lists", auth_hdr, R"({"id":"nonexistent-catalog-id"})", "application/json");
+  REQUIRE(bad_id != nullptr);
+  CHECK(bad_id->status == 400);
+
+  // 3. POST /api/lists adds remote list, downloads it, and compiles rules.
+  const std::string add_body =
+      std::format(R"({{"name":"local-feed","url":"http://127.0.0.1:{}/feed.txt","path":"{}"}})", feed_port,
+                  nxdrop::escape_json_string(feed_dest.path.string()));
+  const auto add_res = cli.Post("/api/lists", auth_hdr, add_body, "application/json");
+  REQUIRE(add_res != nullptr);
+  CHECK(add_res->status == 200);
+  CHECK(add_res->body.contains(R"("name":"local-feed")"));
+  CHECK(add_res->body.contains(R"("update_interval_secs":3600)"));
+  CHECK(rule_store.load()->match("tracker-v1.example").action == nxdrop::MatchAction::Block);
+
+  // 4. Duplicate POST /api/lists -> 409.
+  const auto dup_res = cli.Post("/api/lists", auth_hdr, add_body, "application/json");
+  REQUIRE(dup_res != nullptr);
+  CHECK(dup_res->status == 409);
+
+  // 5. POST /api/lists/check-updates with 304 Not Modified does NOT bump generation.
+  const std::uint64_t gen_before_304 = rule_store.load()->generation;
+  const auto chk_304 = cli.Post("/api/lists/check-updates", auth_hdr, "{}", "application/json");
+  REQUIRE(chk_304 != nullptr);
+  CHECK(chk_304->status == 200);
+  CHECK(chk_304->body.contains(R"("checked":1,"updated":0,"not_modified":1,"failed":0)"));
+  CHECK(rule_store.load()->generation == gen_before_304);
+
+  // 6. Upstream changes -> POST /api/lists/check-updates bumps generation and loads new rules.
+  {
+    const std::scoped_lock lock(feed_mu);
+    feed_etag = "\"feed-v2\"";
+    feed_body = "||tracker-v2.example^\n";
+  }
+  const auto chk_200 = cli.Post("/api/lists/check-updates", auth_hdr, "{}", "application/json");
+  REQUIRE(chk_200 != nullptr);
+  CHECK(chk_200->status == 200);
+  CHECK(chk_200->body.contains(R"("checked":1,"updated":1,"not_modified":0,"failed":0)"));
+  CHECK(rule_store.load()->generation == gen_before_304 + 1);
+  CHECK(rule_store.load()->match("tracker-v2.example").action == nxdrop::MatchAction::Block);
+
+  // 7. GET /api/rules includes update scheduler metadata.
+  const auto rules_res = cli.Get("/api/rules", auth_hdr);
+  REQUIRE(rules_res != nullptr);
+  CHECK(rules_res->status == 200);
+  CHECK(rules_res->body.contains(R"("update_interval_secs":3600)"));
+  CHECK(rules_res->body.contains(R"("last_update_check_ms":123456)"));
+  CHECK(rules_res->body.contains(R"("last_update_changed_ms":123456)"));
+  CHECK(rules_res->body.contains(R"("last_update_status":"updated")"));
+
+  // 8. DELETE /api/lists removes list and recompiles; missing list -> 404.
+  const auto del_ok = cli.Delete("/api/lists", auth_hdr, R"({"name":"local-feed"})", "application/json");
+  REQUIRE(del_ok != nullptr);
+  CHECK(del_ok->status == 200);
+  CHECK(rule_store.load()->match("tracker-v2.example").action == nxdrop::MatchAction::Allow);
+
+  const auto del_missing = cli.Delete("/api/lists", auth_hdr, R"({"name":"local-feed"})", "application/json");
+  REQUIRE(del_missing != nullptr);
+  CHECK(del_missing->status == 404);
+
+  admin.stop();
+  std::filesystem::remove(feed_meta);
+}

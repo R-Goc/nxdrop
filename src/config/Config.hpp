@@ -7,6 +7,7 @@
 #include <io/SocketUtil.hpp>
 #include <optional>
 #include <resolver/ForwardingResolver.hpp>
+#include <span>
 #include <string>
 #include <string_view>
 #include <transport/UpstreamEndpoint.hpp>
@@ -46,7 +47,20 @@ struct RulesConfig {
   std::vector<FilterListConfig> lists;
   std::vector<std::string> custom_rules;
   std::string dhcp_leases_path;
+  std::uint32_t update_interval_secs{3600};
+  std::string lists_dir;
 };
+
+struct TrustedFilterList {
+  std::string_view id;
+  std::string_view name;
+  std::string_view category;
+  std::string_view description;
+  std::string_view url;
+  bool recommended{false};
+};
+
+[[nodiscard]] std::span<const TrustedFilterList> trusted_filter_list_catalog() noexcept;
 
 struct StaticClientConfig {
   std::string name;

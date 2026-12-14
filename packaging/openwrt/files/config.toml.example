@@ -49,6 +49,8 @@ stale_reply_ttl_secs = 5
 max_ttl_secs = 86400
 
 [rules]
+update_interval_secs = 3600    # 0 = disabled, default 3600 (1 hour), max 2592000 (30 days)
+lists_dir = "/etc/nxdrop/lists"
 dhcp_leases_path = "/tmp/dhcp.leases"
 custom_rules = [
     "||ads.example.com^",
