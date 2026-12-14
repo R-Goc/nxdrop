@@ -507,11 +507,94 @@ textarea {
   letter-spacing: 0.03em;
 }
 
-.pill-ok, .b-allow, .b-hit, .b-healthy { background: var(--ok-bg); color: var(--ok); }
+.pill-ok, .b-allow, .b-hit, .b-healthy, .b-installed { background: var(--ok-bg); color: var(--ok); }
 .pill-err, .b-block, .b-degraded { background: var(--danger-bg); color: var(--danger); }
 .pill-warn, .b-rewrite, .b-stale { background: var(--warn-bg); color: var(--warn); }
-.pill-info, .b-proto { background: var(--info-bg); color: var(--info); }
-.pill-muted, .b-miss, .b-idle { background: var(--code-bg); color: var(--muted); }
+.pill-info, .b-proto, .b-recommended { background: var(--info-bg); color: var(--info); }
+.pill-muted, .b-miss, .b-idle, .b-category { background: var(--code-bg); color: var(--muted); }
+
+/* Schedule bar & Trusted Filter List catalog */
+.schedule-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 18px;
+  padding: 8px 11px;
+  margin-bottom: 12px;
+  border-radius: 6px;
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  font-size: 12px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.schedule-bar strong { color: var(--fg); }
+
+.catalog-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(290px, 1fr));
+  gap: 12px;
+}
+
+.catalog-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  background: var(--surface-alt);
+}
+
+.catalog-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 6px 8px;
+}
+
+.catalog-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--fg);
+}
+
+.catalog-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+
+.catalog-desc {
+  margin: 0;
+  font-size: 12px;
+  color: var(--muted);
+  flex: 1;
+}
+
+.catalog-url {
+  display: block;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--muted);
+  background: var(--code-bg);
+  padding: 3px 6px;
+  border-radius: 4px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.catalog-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 2px;
+}
 
 /* Forms & Filters */
 .filter-bar, .inline-form {
@@ -522,7 +605,7 @@ textarea {
 }
 
 .filter-bar { margin-bottom: 12px; }
-.filter-bar input[type="search"], .inline-form input[type="text"] {
+.filter-bar input[type="search"], .inline-form input[type="text"], .inline-form input[type="url"] {
   flex: 1;
   min-width: 200px;
 }

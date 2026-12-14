@@ -250,15 +250,36 @@
       <section class="panel">
         <div class="panel-head">
           <h2>Filter Lists</h2>
-          <button type="button" class="btn btn-sec btn-sm" id="reloadListsBtn">Reload Filter Lists</button>
+          <div class="inline-controls">
+            <button type="button" class="btn btn-pri btn-sm" id="checkUpdatesBtn">Check for Updates</button>
+            <button type="button" class="btn btn-sec btn-sm" id="reloadListsBtn">Reload Lists</button>
+          </div>
+        </div>
+        <div class="schedule-bar" id="updateScheduleMeta">
+          <span>Auto-update: <strong>Loading...</strong></span>
         </div>
         <div class="tbl-wrap">
           <table>
-            <thead><tr><th>Name</th><th>Path</th><th>URL</th></tr></thead>
+            <thead><tr><th>Name</th><th>Path</th><th>URL</th><th class="num">Action</th></tr></thead>
             <tbody id="filterListsBody">
-              <tr><td colspan="3" class="empty-cell">No filter lists configured.</td></tr>
+              <tr><td colspan="4" class="empty-cell">No filter lists configured.</td></tr>
             </tbody>
           </table>
+        </div>
+        <form class="inline-form mt-sm" id="addListForm">
+          <input id="newListName" type="text" placeholder="List name (e.g. custom-blocklist)" required>
+          <input id="newListUrl" type="url" placeholder="https://example.com/hosts.txt" required>
+          <button type="submit" class="btn btn-pri" id="addListSubmitBtn">Add &amp; Download</button>
+        </form>
+      </section>
+
+      <section class="panel">
+        <div class="panel-head">
+          <h2>Trusted Filter List Sources</h2>
+          <button type="button" class="btn btn-pri btn-sm hidden" id="installStarterBtn">Install Recommended Starter</button>
+        </div>
+        <div class="catalog-grid" id="catalogList">
+          <div class="empty-state">Loading trusted sources...</div>
         </div>
       </section>
 
@@ -374,6 +395,8 @@
           <fieldset class="cfg-section">
             <legend>Rules</legend>
             <div class="form-grid">
+              <label>Update Interval (secs)<input id="cfg_rules_update_interval" type="number" min="0" max="2592000" placeholder="3600 (0 = disabled)"></label>
+              <label>Lists Directory<input id="cfg_rules_lists_dir" type="text" placeholder="lists/"></label>
               <label>DHCP Leases Path<input id="cfg_dhcp_leases" type="text" placeholder="/var/lib/misc/dnsmasq.leases"></label>
             </div>
             <div class="dyn-block">
