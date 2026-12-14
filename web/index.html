@@ -26,26 +26,36 @@
     </div>
   </header>
 
-  <section class="auth-bar hidden" id="authBar" aria-label="Bearer token authentication">
-    <form class="auth-form" id="authForm">
-      <label for="tokenInput">Bearer Token</label>
-      <input id="tokenInput" type="password" autocomplete="off" placeholder="Enter admin auth_token">
-      <button type="submit" class="btn btn-pri">Save &amp; Connect</button>
-      <button type="button" class="btn btn-sec" id="clearTokenBtn">Clear</button>
-      <button type="button" class="btn btn-ghost" id="closeAuthBtn">Close</button>
-    </form>
+  <section class="auth-gate hidden" id="authGate" aria-label="Bearer token authentication">
+    <div class="auth-card">
+      <h2 id="authTitle">Sign in to nxdrop</h2>
+      <p class="auth-desc" id="authReason">This admin server requires a Bearer token (<code>admin.auth_token</code> in <code>config.toml</code>).</p>
+      <div class="banner err hidden" id="authError" role="alert"></div>
+      <form class="auth-form-col" id="authForm">
+        <label for="tokenInput">Bearer token</label>
+        <div class="token-row">
+          <input id="tokenInput" type="password" autocomplete="current-password" placeholder="Paste admin.auth_token">
+          <button type="button" class="btn btn-sec" id="toggleTokenVisBtn">Show</button>
+        </div>
+        <div class="auth-actions">
+          <button type="submit" class="btn btn-pri" id="authSubmitBtn">Sign in</button>
+          <button type="button" class="btn btn-sec" id="clearTokenBtn">Clear</button>
+          <button type="button" class="btn btn-ghost hidden" id="closeAuthBtn">Cancel</button>
+        </div>
+      </form>
+    </div>
   </section>
 
   <div class="toast hidden" id="toast" role="status" aria-live="polite"></div>
 
-  <nav class="tabs" role="tablist" aria-label="Console sections">
+  <nav class="tabs hidden" id="mainTabs" role="tablist" aria-label="Console sections">
     <button type="button" class="tab active" role="tab" data-tab="dashboard" aria-selected="true">Dashboard</button>
     <button type="button" class="tab" role="tab" data-tab="querylog" aria-selected="false">Query Log</button>
     <button type="button" class="tab" role="tab" data-tab="rules" aria-selected="false">Rules &amp; Lists</button>
     <button type="button" class="tab" role="tab" data-tab="config" aria-selected="false">Configuration</button>
   </nav>
 
-  <main>
+  <main id="mainContent" class="hidden">
     <!-- DASHBOARD -->
     <section class="view active" id="view-dashboard" data-view="dashboard">
       <div class="kpi-grid">

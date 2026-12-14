@@ -144,32 +144,61 @@ body {
   gap: 8px;
 }
 
-/* Auth bar */
-.auth-bar {
-  margin-top: 12px;
-  padding: 12px 14px;
+/* Auth gate */
+.auth-gate {
+  display: flex;
+  justify-content: center;
+  padding: 40px 0 24px;
+}
+
+.auth-card {
+  width: 100%;
+  max-width: 440px;
+  padding: 22px 24px;
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: var(--radius);
   box-shadow: var(--shadow);
 }
 
-.auth-form {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
+.auth-card h2 {
+  margin: 0 0 6px;
+  font-size: 18px;
 }
 
-.auth-form label {
+.auth-desc {
+  margin: 0 0 14px;
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.auth-form-col {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.auth-form-col label {
   font-size: 12px;
   font-weight: 600;
   color: var(--muted);
 }
 
-.auth-form input {
+.token-row {
+  display: flex;
+  gap: 8px;
+}
+
+.token-row input {
   flex: 1;
-  min-width: 220px;
+  min-width: 0;
+}
+
+.auth-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 4px;
 }
 
 /* Toast & Banner */

@@ -20,6 +20,7 @@
 
   const state = {
     tab: 'dashboard',
+    auth: 'checking',
     token: localStorage.getItem('nxdrop_token') || '',
     qlPaused: false,
     cfgMode: 'form',
@@ -97,6 +98,84 @@
     applyTheme(next);
   }
 
+  // --- Auth state machine ---
+  function setAuthError(msg) {
+    const el = $('authError');
+    if (msg) {
+      el.textContent = msg;
+      el.classList.remove('hidden');
+    } else {
+      el.textContent = '';
+      el.classList.add('hidden');
+    }
+  }
+
+  function showAuthGate(errorMsg = '', allowCancel = false) {
+    if (!allowCancel) {
+      state.auth = 'unauthenticated';
+      $('mainTabs').classList.add('hidden');
+      $('mainContent').classList.add('hidden');
+      setConnState('warn', 'Sign in required', 'Enter admin.auth_token to connect');
+    }
+    $('closeAuthBtn').classList.toggle('hidden', !allowCancel);
+    setAuthError(errorMsg);
+    $('authGate').classList.remove('hidden');
+    if (document.activeElement !== $('tokenInput')) {
+      $('tokenInput').focus();
+    }
+  }
+
+  function hideAuthGate() {
+    $('authGate').classList.add('hidden');
+    setAuthError('');
+    $('mainTabs').classList.remove('hidden');
+    $('mainContent').classList.remove('hidden');
+  }
+
+  async function probeAuth(candidateToken, userSubmitted = false) {
+    const submitBtn = $('authSubmitBtn');
+    submitBtn.disabled = true;
+    submitBtn.textContent = 'Signing in...';
+    setAuthError('');
+    const trimmed = String(candidateToken || '').trim();
+    const headers = trimmed ? { Authorization: 'Bearer ' + trimmed } : {};
+    try {
+      const res = await fetch('/api/stats', { headers });
+      if (res.status === 401) {
+        state.token = trimmed;
+        const msg = userSubmitted
+          ? (trimmed
+              ? 'Invalid Bearer token (HTTP 401). Check admin.auth_token in config.toml.'
+              : 'Please enter the Bearer token configured in admin.auth_token.')
+          : (trimmed
+              ? 'Saved Bearer token was rejected (HTTP 401). Enter the current admin.auth_token.'
+              : '');
+        showAuthGate(msg, false);
+        return false;
+      }
+      if (!res.ok) {
+        showAuthGate('Server returned HTTP ' + res.status + ' while checking authentication.', false);
+        return false;
+      }
+      state.token = trimmed;
+      if (trimmed) localStorage.setItem('nxdrop_token', trimmed);
+      else localStorage.removeItem('nxdrop_token');
+      state.auth = 'authenticated';
+      hideAuthGate();
+      if (userSubmitted) showToast('Signed in', 'ok');
+      const initialTab = VALID_TABS.has(state.tab) ? state.tab : 'dashboard';
+      setTab(initialTab, false);
+      return true;
+    } catch (err) {
+      setConnState('err', 'Offline', 'Cannot reach admin server');
+      showAuthGate('Cannot reach nxdrop admin server: ' + err.message, false);
+      return false;
+    } finally {
+      submitBtn.disabled = false;
+      submitBtn.textContent = 'Sign in';
+    }
+  }
+
   // --- API helper ---
   async function apiFetch(url, opts = {}) {
     const headers = Object.assign({}, opts.headers || {});
@@ -110,9 +189,7 @@
       try { data = await res.json(); } catch (_) { data = null; }
     }
     if (res.status === 401) {
-      setConnState('warn', 'Auth required', 'Enter Bearer token to access admin API');
-      $('authBar').classList.remove('hidden');
-      $('tokenInput').focus();
+      showAuthGate('Authentication expired or rejected (HTTP 401). Re-enter your Bearer token.', false);
       const err = new Error('Unauthorized (HTTP 401)');
       err.status = 401;
       err.data = data;
@@ -151,6 +228,7 @@
     if (pushHash && location.hash !== '#' + target) {
       history.replaceState(null, '', '#' + target);
     }
+    if (state.auth !== 'authenticated') return;
     if (target === 'dashboard') refreshDashboard();
     else if (target === 'querylog') refreshQueryLog();
     else if (target === 'rules') refreshRules();
@@ -792,26 +870,40 @@
     $('themeToggleBtn').addEventListener('click', toggleTheme);
 
     $('authToggleBtn').addEventListener('click', () => {
-      $('authBar').classList.toggle('hidden');
-      if (!$('authBar').classList.contains('hidden')) $('tokenInput').focus();
+      if ($('authGate').classList.contains('hidden')) {
+        $('tokenInput').value = state.token;
+        showAuthGate('', state.auth === 'authenticated');
+      } else if (state.auth === 'authenticated') {
+        hideAuthGate();
+      }
     });
-    $('closeAuthBtn').addEventListener('click', () => $('authBar').classList.add('hidden'));
+    $('closeAuthBtn').addEventListener('click', () => {
+      if (state.auth === 'authenticated') hideAuthGate();
+    });
+    $('toggleTokenVisBtn').addEventListener('click', () => {
+      const inp = $('tokenInput');
+      const showing = inp.type === 'text';
+      inp.type = showing ? 'password' : 'text';
+      $('toggleTokenVisBtn').textContent = showing ? 'Show' : 'Hide';
+    });
     $('clearTokenBtn').addEventListener('click', () => {
       state.token = '';
       $('tokenInput').value = '';
       localStorage.removeItem('nxdrop_token');
+      state.cfgLoaded = false;
+      setAuthError('');
       showToast('Auth token cleared', 'warn');
+      probeAuth('', false);
     });
     $('authForm').addEventListener('submit', (ev) => {
       ev.preventDefault();
-      state.token = $('tokenInput').value.trim();
-      if (state.token) localStorage.setItem('nxdrop_token', state.token);
-      else localStorage.removeItem('nxdrop_token');
-      $('authBar').classList.add('hidden');
-      refreshActive();
+      probeAuth($('tokenInput').value, true);
     });
 
-    $('refreshBtn').addEventListener('click', refreshActive);
+    $('refreshBtn').addEventListener('click', () => {
+      if (state.auth === 'authenticated') refreshActive();
+      else probeAuth($('tokenInput').value, false);
+    });
 
     document.querySelectorAll('.tab').forEach((btn) => {
       btn.addEventListener('click', () => setTab(btn.dataset.tab));
@@ -926,10 +1018,11 @@
   initEvents();
 
   const initialTab = location.hash.replace(/^#/, '');
-  setTab(VALID_TABS.has(initialTab) ? initialTab : 'dashboard', false);
+  state.tab = VALID_TABS.has(initialTab) ? initialTab : 'dashboard';
+  probeAuth(state.token, false);
 
   setInterval(() => {
-    if (document.hidden) return;
+    if (document.hidden || state.auth !== 'authenticated') return;
     if (state.tab === 'dashboard') refreshDashboard();
     else if (state.tab === 'querylog' && !state.qlPaused) refreshQueryLog();
   }, 5000);
