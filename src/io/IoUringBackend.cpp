@@ -311,7 +311,7 @@ Status uring_submit_read_batch(void *raw_ctx, std::span<const FileReadReq> reqs)
     } else {
       io_uring_prep_read(sqe, static_cast<int>(req.file.slot), dst, req.buf.len, req.offset);
     }
-    io_uring_sqe_set_flags(sqe, IOSQE_FIXED_FILE | IOSQE_ASYNC);
+    io_uring_sqe_set_flags(sqe, IOSQE_FIXED_FILE);
     io_uring_sqe_set_data64(sqe, slot_idx);
   }
 
