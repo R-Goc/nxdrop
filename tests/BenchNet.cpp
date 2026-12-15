@@ -782,6 +782,7 @@ void print_row(std::string_view backend_name, std::string_view scenario, const B
 void run_for_backend(bool prefer_io_uring, const BenchConfig &cfg, std::uint16_t upstream_port,
                      const nxdrop::RuleStore &rule_store, const std::vector<std::vector<std::byte>> &block_queries,
                      const std::vector<std::vector<std::byte>> &cache_queries,
+                     const std::vector<std::vector<std::byte>> &mix20_queries,
                      const std::vector<std::vector<std::byte>> &miss_queries) {
   auto up_ep = nxdrop::parse_upstream_url("udp://127.0.0.1:" + std::to_string(upstream_port));
   if (!up_ep) {
@@ -908,6 +909,11 @@ void run_for_backend(bool prefer_io_uring, const BenchConfig &cfg, std::uint16_t
     warm_udp_cache(udp_port, cache_queries);
     const BenchStats st = run_udp_load(udp_port, cache_queries, false, cfg);
     print_row(active_backend, "udp-cache", st);
+  }
+  if (cfg.scenario == "all" || cfg.scenario == "udp-mix20") {
+    warm_udp_cache(udp_port, cache_queries);
+    const BenchStats st = run_udp_load(udp_port, mix20_queries, false, cfg);
+    print_row(active_backend, "udp-mix20", st);
   }
   if (cfg.scenario == "all" || cfg.scenario == "udp-miss") {
     const BenchStats st = run_udp_load(udp_port, miss_queries, true, cfg);
@@ -1055,8 +1061,8 @@ static int run_main(std::span<char *const> args) {
       }
       cfg.target_doh3 = static_cast<std::uint16_t>(std::stoul(std::string(val)));
     } else if (arg == "--help" || arg == "-h") {
-      std::println(
-          "Usage: nxdrop_bench_net [--backend both|io_uring|epoll] [--scenario all|udp-block|udp-cache|udp-miss|tcp]");
+      std::println("Usage: nxdrop_bench_net [--backend both|io_uring|epoll] [--scenario "
+                   "all|udp-block|udp-cache|udp-mix20|udp-miss|tcp]");
       std::println("                        [--workers N] [--clients N] [--sockets N] [--inflight N] [--batch-size N] "
                    "[--duration-ms N]");
       std::println("                        [--rules <path>] [--query-log]");
@@ -1071,6 +1077,15 @@ static int run_main(std::span<char *const> args) {
   for (int i = 0; i < 64; ++i) {
     block_queries.push_back(build_dns_query(static_cast<std::uint16_t>(i), "ads" + std::to_string(i) + ".bench.test"));
     cache_queries.push_back(build_dns_query(static_cast<std::uint16_t>(i), "ok" + std::to_string(i) + ".bench.test"));
+  }
+  std::vector<std::vector<std::byte>> mix20_queries;
+  mix20_queries.reserve(80);
+  for (std::size_t i = 0; i < 80; ++i) {
+    if (i % 5U == 0U) {
+      mix20_queries.push_back(block_queries[i % block_queries.size()]);
+    } else {
+      mix20_queries.push_back(cache_queries[i % cache_queries.size()]);
+    }
   }
   std::vector<std::vector<std::byte>> miss_queries;
   miss_queries.push_back(build_dns_query(0, "q0000000.miss.bench.test"));
@@ -1087,6 +1102,10 @@ static int run_main(std::span<char *const> args) {
       if (cfg.scenario == "all" || cfg.scenario == "udp-cache") {
         warm_udp_cache(cfg.target_udp, cache_queries);
         print_row(cfg.label, "udp-cache", run_udp_load(cfg.target_udp, cache_queries, false, cfg));
+      }
+      if (cfg.scenario == "all" || cfg.scenario == "udp-mix20") {
+        warm_udp_cache(cfg.target_udp, cache_queries);
+        print_row(cfg.label, "udp-mix20", run_udp_load(cfg.target_udp, mix20_queries, false, cfg));
       }
       if (cfg.scenario == "all" || cfg.scenario == "udp-miss") {
         print_row(cfg.label, "udp-miss", run_udp_load(cfg.target_udp, miss_queries, true, cfg));
@@ -1164,10 +1183,10 @@ static int run_main(std::span<char *const> args) {
                total_rules, cfg.query_log ? "on" : "off");
 
   if (cfg.backend == "both" || cfg.backend == "epoll") {
-    run_for_backend(false, cfg, upstream.port(), rule_store, block_queries, cache_queries, miss_queries);
+    run_for_backend(false, cfg, upstream.port(), rule_store, block_queries, cache_queries, mix20_queries, miss_queries);
   }
   if (cfg.backend == "both" || cfg.backend == "io_uring") {
-    run_for_backend(true, cfg, upstream.port(), rule_store, block_queries, cache_queries, miss_queries);
+    run_for_backend(true, cfg, upstream.port(), rule_store, block_queries, cache_queries, mix20_queries, miss_queries);
   }
 
   upstream.stop();

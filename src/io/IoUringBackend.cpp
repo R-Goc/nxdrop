@@ -19,7 +19,6 @@ namespace {
 inline constexpr std::uint64_t kSkipSendCqeTag = std::numeric_limits<std::uint64_t>::max();
 
 struct SubmittedSend {
-  std::uint64_t slot_idx{0};
   std::uint64_t user_data{0};
   std::int32_t len{0};
 };
@@ -55,6 +54,7 @@ struct IoUringContext {
   UringBufRing *cached_buf_ring{nullptr};
   std::vector<UringPendingOp> op_slots;
   std::vector<std::uint64_t> free_op_slots;
+  std::vector<SocketAddr> send_peers;
   std::vector<SubmittedSend> pending_skip_sends;
   std::vector<Completion> synthetic_completions;
   std::size_t synthetic_head{0};
@@ -62,11 +62,11 @@ struct IoUringContext {
 };
 
 void uring_reclaim_submitted_sends(IoUringContext *ctx) {
+  ctx->send_peers.clear();
   if (ctx->pending_skip_sends.empty()) {
     return;
   }
   for (const SubmittedSend &s : ctx->pending_skip_sends) {
-    ctx->free_op_slots.push_back(s.slot_idx);
     ctx->synthetic_completions.push_back(Completion{
         .user_data = s.user_data,
         .res = s.len,
@@ -436,38 +436,36 @@ Status uring_submit_sendto(void *raw_ctx, FileHandle sock, BufHandle buf, const 
         Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "BufHandle range exceeds iovec"});
   }
 
+  if (ctx->send_peers.size() >= ctx->send_peers.capacity()) {
+    if (const auto en = uring_ensure_enabled(ctx); !en) {
+      return std::unexpected(en.error());
+    }
+    uring_flush_buf_returns(ctx);
+    const int rc = io_uring_submit(&ctx->ring);
+    if (rc < 0) {
+      return std::unexpected(Error{.code = ErrorCode::IoError, .sys_errno = -rc, .message = "io_uring_submit failed"});
+    }
+    ctx->pending_sqes = 0;
+    uring_reclaim_submitted_sends(ctx);
+  }
+
   const auto sqe_res = uring_acquire_sqe(ctx);
   if (!sqe_res) {
     return std::unexpected(sqe_res.error());
   }
 
-  const auto slot_res = uring_alloc_op_slot(ctx);
-  if (!slot_res) {
-    return std::unexpected(slot_res.error());
-  }
-  const std::uint64_t slot_idx = *slot_res;
-  UringPendingOp &op = ctx->op_slots[static_cast<std::size_t>(slot_idx)];
-  op.user_data = user_data;
-  op.is_recvmsg = false;
-  op.is_multishot = false;
-  op.peer_out = nullptr;
-  op.iov.iov_base = static_cast<std::byte *>(reg_iov.iov_base) + buf.offset;
-  op.iov.iov_len = buf.len;
-  const std::size_t peer_bytes = std::min<std::size_t>(peer.len, sizeof(op.peer_copy.storage));
-  std::memcpy(&op.peer_copy.storage, &peer.storage, peer_bytes);
-  op.peer_copy.len = static_cast<socklen_t>(peer_bytes);
-  op.msg = msghdr{};
-  op.msg.msg_iov = &op.iov;
-  op.msg.msg_iovlen = 1;
-  op.msg.msg_name = op.peer_copy.raw();
-  op.msg.msg_namelen = op.peer_copy.len;
+  SocketAddr &peer_slot = ctx->send_peers.emplace_back();
+  const std::size_t peer_bytes = std::min<std::size_t>(peer.len, sizeof(peer_slot.storage));
+  std::memcpy(&peer_slot.storage, &peer.storage, peer_bytes);
+  peer_slot.len = static_cast<socklen_t>(peer_bytes);
 
   io_uring_sqe *sqe = *sqe_res;
-  io_uring_prep_sendmsg(sqe, static_cast<int>(sock.slot), &op.msg, MSG_DONTWAIT);
+  const std::byte *payload_ptr = static_cast<const std::byte *>(reg_iov.iov_base) + buf.offset;
+  io_uring_prep_sendto(sqe, static_cast<int>(sock.slot), payload_ptr, buf.len, MSG_DONTWAIT, peer_slot.raw(),
+                       peer_slot.len);
   io_uring_sqe_set_flags(sqe, IOSQE_FIXED_FILE | IOSQE_CQE_SKIP_SUCCESS);
   io_uring_sqe_set_data64(sqe, kSkipSendCqeTag);
   ctx->pending_skip_sends.push_back(SubmittedSend{
-      .slot_idx = slot_idx,
       .user_data = user_data,
       .len = static_cast<std::int32_t>(buf.len),
   });
@@ -661,6 +659,8 @@ Result<IoBackend> try_create_io_uring_backend(const IoBackendConfig &config) {
   const std::size_t max_op_slots = std::max<std::size_t>(1024U, static_cast<std::size_t>(sq_entries) * 2U);
   ctx->op_slots.resize(max_op_slots);
   ctx->free_op_slots.resize(max_op_slots);
+  ctx->send_peers.reserve(sq_entries);
+  ctx->pending_skip_sends.reserve(sq_entries);
   for (std::size_t i = 0; i < max_op_slots; ++i) {
     ctx->free_op_slots[i] = static_cast<std::uint64_t>(max_op_slots - 1U - i);
   }
