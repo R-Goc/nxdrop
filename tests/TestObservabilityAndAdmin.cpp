@@ -1978,3 +1978,64 @@ query_log_retention_days = 14
   CHECK_FALSE(nxdrop::load_config_from_string("[admin]\nquery_log_retention_days = -1\n").has_value());
   CHECK_FALSE(nxdrop::load_config_from_string("[admin]\nquery_log_retention_days = 3651\n").has_value());
 }
+
+TEST_CASE("RuleAnnotator closes old FileTable fds on swap and resolves concurrently across threads",
+          "[rules][annotator]") {
+  const NXDROP_TU::TempFileGuard f0("ann_rcu_0.txt");
+  const NXDROP_TU::TempFileGuard f1("ann_rcu_1.txt");
+  NXDROP_TU::write_file_contents(f0.path, "||ads-a.example^\n||ads-b.example^\n");
+  NXDROP_TU::write_file_contents(f1.path, "||tracker-x.example^\n");
+
+  auto ann_res = nxdrop::RuleAnnotator::create(nxdrop::RuleAnnotatorConfig{.num_sets = 4});
+  REQUIRE(ann_res.has_value());
+  auto &ann = **ann_res;
+
+  const auto count_open_fds = [] -> std::size_t {
+    std::size_t n = 0;
+    std::error_code ec;
+    for (const auto &entry : std::filesystem::directory_iterator("/proc/self/fd", ec)) {
+      (void)entry;
+      ++n;
+    }
+    return n;
+  };
+
+  REQUIRE(ann.set_list_files({f0.path.string(), f1.path.string()}).has_value());
+  const std::size_t baseline_fds = count_open_fds();
+
+  // Repeated swaps must close old FileTable descriptors with no fd leak.
+  for (int i = 0; i < 20; ++i) {
+    REQUIRE(ann.set_list_files({f0.path.string(), f1.path.string()}).has_value());
+  }
+  CHECK(count_open_fds() == baseline_fds);
+
+  // Concurrent resolve_batch across multiple threads + simultaneous swaps must succeed cleanly.
+  std::atomic<bool> stop{false};
+  std::atomic<std::size_t> resolved_ok{0};
+  std::vector<std::thread> readers;
+  readers.reserve(4);
+  for (int t = 0; t < 4; ++t) {
+    readers.emplace_back([&] {
+      const std::array<nxdrop::RuleLoc, 2> locs = {
+          nxdrop::RuleLoc{.list_idx = 0, .file_offset = 0},
+          nxdrop::RuleLoc{.list_idx = 1, .file_offset = 0},
+      };
+      while (!stop.load(std::memory_order_relaxed)) {
+        const auto res = ann.resolve_batch(locs);
+        if (res.size() == 2 && res[0] == "||ads-a.example^" && res[1] == "||tracker-x.example^") {
+          resolved_ok.fetch_add(1, std::memory_order_relaxed);
+        }
+      }
+    });
+  }
+  for (int i = 0; i < 10; ++i) {
+    REQUIRE(ann.set_list_files({f0.path.string(), f1.path.string()}).has_value());
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  stop.store(true, std::memory_order_relaxed);
+  for (std::thread &th : readers) {
+    th.join();
+  }
+  CHECK(resolved_ok.load() > 0);
+  CHECK(count_open_fds() == baseline_fds);
+}

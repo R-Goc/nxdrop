@@ -1,11 +1,11 @@
 #include <rules/RuleAnnotator.hpp>
 
-#include <algorithm>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <fcntl.h>
 #include <string_view>
+#include <sys/types.h>
 #include <unistd.h>
 #include <unordered_map>
 #include <utility>
@@ -31,120 +31,92 @@ struct RuleLocHash {
   }
 };
 
-[[nodiscard]] std::string extract_trimmed_line(std::span<const std::byte> data) {
+[[nodiscard]] std::string extract_trimmed_line(std::span<const char> data) {
   std::size_t len = 0;
   while (len < data.size()) {
-    const auto c = static_cast<char>(data[len]);
+    const char c = data[len];
     if (c == '\n' || c == '\r' || c == '\0') {
       break;
     }
     ++len;
   }
-  std::string out(len, '\0');
-  for (std::size_t i = 0; i < len; ++i) {
-    out[i] = static_cast<char>(data[i]);
+  return {data.data(), len};
+}
+
+[[nodiscard]] std::string pread_rule_line(int fd, std::uint64_t offset, std::vector<char> &scratch) {
+  ssize_t n = 0;
+  do {
+    n = ::pread(fd, scratch.data(), scratch.size(), static_cast<off_t>(offset));
+  } while (n < 0 && errno == EINTR);
+  if (n <= 0) {
+    return {};
   }
-  return out;
+  return extract_trimmed_line(std::span<const char>(scratch.data(), static_cast<std::size_t>(n)));
 }
 
 } // namespace NXDROP_TU
 } // namespace
 
+RuleAnnotator::FileTable::~FileTable() {
+  for (const int fd : fds) {
+    if (fd >= 0) {
+      ::close(fd);
+    }
+  }
+}
+
 Result<std::unique_ptr<RuleAnnotator>> RuleAnnotator::create(const RuleAnnotatorConfig &config) {
-  if (config.num_sets == 0 || config.max_line_bytes == 0 || config.batch_buffer_count == 0) {
+  if (config.num_sets == 0 || config.max_line_bytes == 0) {
     return std::unexpected(Error{
         .code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "RuleAnnotator config sizes must be non-zero"});
   }
 
-  auto backend_res = select_io_backend(config.io_config);
-  if (!backend_res) {
-    return std::unexpected(backend_res.error());
-  }
-  const IoBackend backend = *backend_res;
-
-  auto pool_res = BufferPool::create(config.batch_buffer_count, config.max_line_bytes);
-  if (!pool_res) {
-    backend.destroy(backend.ctx);
-    return std::unexpected(pool_res.error());
-  }
-
-  if (const auto reg_st = backend.register_buffers(backend.ctx, pool_res->iovecs()); !reg_st) {
-    backend.destroy(backend.ctx);
-    return std::unexpected(reg_st.error());
-  }
-
   auto annotator = std::unique_ptr<RuleAnnotator>(new RuleAnnotator());
   annotator->config_ = config;
-  annotator->backend_ = backend;
-  annotator->pool_ = std::move(*pool_res);
   annotator->sets_.resize(config.num_sets);
+  annotator->files_ = std::make_shared<FileTable>();
   return annotator;
 }
 
-RuleAnnotator::~RuleAnnotator() {
-  {
-    const std::scoped_lock lock(mu_);
-    close_files_locked();
-  }
-  if (backend_.ctx != nullptr && backend_.destroy != nullptr) {
-    backend_.destroy(backend_.ctx);
-    backend_.ctx = nullptr;
-  }
-}
+Status RuleAnnotator::set_list_files(const std::vector<std::string> &paths) {
+  auto next_table = std::make_shared<FileTable>();
+  next_table->fds.reserve(paths.size());
 
-void RuleAnnotator::close_files_locked() noexcept {
-  for (const OpenFile &f : files_) {
-    if (f.handle.valid() && backend_.ctx != nullptr && backend_.unregister_file != nullptr) {
-      (void)backend_.unregister_file(backend_.ctx, f.handle);
-    }
-    if (f.fd >= 0) {
-      ::close(f.fd);
-    }
-  }
-  files_.clear();
-}
-
-Status RuleAnnotator::set_list_files(std::vector<std::string> paths) {
-  const std::scoped_lock lock(mu_);
-  close_files_locked();
-  for (CacheSet &set : sets_) {
-    for (CacheSlot &slot : set.slots) {
-      slot.valid = false;
-      slot.ref_bit = false;
-      slot.line.clear();
-    }
-    set.clock_hand = 0;
-  }
-
-  files_.reserve(paths.size());
-  for (std::string &path : paths) {
+  for (const std::string &path : paths) {
     if (path.empty()) {
-      files_.push_back(OpenFile{.fd = -1, .handle = kInvalidFileHandle, .path = {}});
+      next_table->fds.push_back(-1);
       continue;
     }
-
     const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
       const int err = errno;
-      close_files_locked();
       return std::unexpected(
           Error{.code = ErrorCode::IoError, .sys_errno = err, .message = "failed to open filter list backing file"});
     }
+    next_table->fds.push_back(fd);
+  }
 
-    auto fh_res = backend_.register_file(backend_.ctx, fd);
-    if (!fh_res) {
-      ::close(fd);
-      close_files_locked();
-      return std::unexpected(fh_res.error());
+  // Keep old_table alive until after releasing mu_ so closing old fds happens outside the lock
+  // (or immediately when the last concurrent reader drops its shared_ptr).
+  std::shared_ptr<const FileTable> old_table;
+  {
+    const std::scoped_lock lock(mu_);
+    old_table = std::move(files_);
+    files_ = std::move(next_table);
+    for (CacheSet &set : sets_) {
+      for (CacheSlot &slot : set.slots) {
+        slot.valid = false;
+        slot.ref_bit = false;
+        slot.line.clear();
+      }
+      set.clock_hand = 0;
     }
-
-    files_.push_back(OpenFile{.fd = fd, .handle = *fh_res, .path = std::move(path)});
   }
   return {};
 }
 
 std::size_t RuleAnnotator::set_index(RuleLoc loc) const noexcept {
-  return static_cast<std::size_t>(NXDROP_TU::hash_rule_loc(loc) % sets_.size());
+  return static_cast<std::size_t>(NXDROP_TU::hash_rule_loc(loc)) % sets_.size();
 }
 
 const std::string *RuleAnnotator::cache_lookup_locked(RuleLoc loc) noexcept {
@@ -177,8 +149,7 @@ void RuleAnnotator::cache_insert_locked(RuleLoc loc, std::string line) {
     }
   }
 
-  // 8-way CLOCK eviction: advance hand until a slot with ref_bit == false is found.
-  for (std::size_t scanned = 0; scanned <= kWays; ++scanned) {
+  while (true) {
     CacheSlot &slot = set.slots[set.clock_hand];
     set.clock_hand = static_cast<std::uint8_t>((set.clock_hand + 1U) % kWays);
     if (!slot.ref_bit) {
@@ -192,107 +163,68 @@ void RuleAnnotator::cache_insert_locked(RuleLoc loc, std::string line) {
   }
 }
 
-void RuleAnnotator::resolve_miss_chunk_locked(std::span<const PendingMiss> chunk, std::vector<std::string> &results) {
-  std::vector<FileReadReq> reqs;
-  std::vector<BufHandle> bufs;
-  reqs.reserve(chunk.size());
-  bufs.reserve(chunk.size());
-
-  for (std::size_t j = 0; j < chunk.size(); ++j) {
-    auto buf_res = pool_.acquire();
-    if (!buf_res) {
-      break;
-    }
-    BufHandle bh = *buf_res;
-    bh.len = config_.max_line_bytes;
-    bufs.push_back(bh);
-    const RuleLoc loc = chunk[j].loc;
-    reqs.push_back(FileReadReq{
-        .file = files_[loc.list_idx].handle,
-        .offset = loc.file_offset,
-        .buf = bh,
-        .user_data = static_cast<std::uint64_t>(j),
-    });
-  }
-
-  const auto release_bufs = [&] noexcept {
-    for (const BufHandle &bh : bufs) {
-      [[maybe_unused]] const auto rel = pool_.release(bh);
-    }
-  };
-
-  if (reqs.empty() || !backend_.submit_read_batch(backend_.ctx, reqs)) {
-    release_bufs();
-    return;
-  }
-
-  std::size_t remaining = reqs.size();
-  std::vector<Completion> comps(reqs.size());
-  while (remaining > 0) {
-    const auto polled = backend_.poll_completions(backend_.ctx, comps, 1000);
-    if (!polled || *polled == 0) {
-      break;
-    }
-    for (std::size_t k = 0; k < *polled; ++k) {
-      const Completion &c = comps[k];
-      if (c.user_data < bufs.size()) {
-        const auto j = static_cast<std::size_t>(c.user_data);
-        std::string line;
-        if (c.res > 0) {
-          const auto span = pool_.resolve(bufs[j]).first(static_cast<std::size_t>(c.res));
-          line = NXDROP_TU::extract_trimmed_line(span);
-        }
-        const PendingMiss &pm = chunk[j];
-        for (const std::size_t out_idx : pm.out_indices) {
-          results[out_idx] = line;
-        }
-        cache_insert_locked(pm.loc, std::move(line));
-      }
-      if (remaining > 0) {
-        --remaining;
-      }
-    }
-  }
-
-  release_bufs();
-}
-
 std::vector<std::string> RuleAnnotator::resolve_batch(std::span<const RuleLoc> locs) {
   std::vector<std::string> results(locs.size());
   if (locs.empty()) {
     return results;
   }
 
-  const std::scoped_lock lock(mu_);
+  std::shared_ptr<const FileTable> table;
   std::vector<PendingMiss> misses;
   std::unordered_map<RuleLoc, std::size_t, NXDROP_TU::RuleLocHash> miss_map;
 
-  for (std::size_t i = 0; i < locs.size(); ++i) {
-    const RuleLoc loc = locs[i];
-    if (const std::string *hit = cache_lookup_locked(loc); hit != nullptr) {
-      cache_hits_.fetch_add(1, std::memory_order_relaxed);
-      results[i] = *hit;
-      continue;
-    }
+  {
+    const std::scoped_lock lock(mu_);
+    table = files_;
+    for (std::size_t i = 0; i < locs.size(); ++i) {
+      const RuleLoc loc = locs[i];
+      if (const std::string *hit = cache_lookup_locked(loc); hit != nullptr) {
+        cache_hits_.fetch_add(1, std::memory_order_relaxed);
+        results[i] = *hit;
+        continue;
+      }
 
-    cache_misses_.fetch_add(1, std::memory_order_relaxed);
-    if (loc.list_idx >= files_.size() || !files_[loc.list_idx].handle.valid()) {
-      continue;
-    }
+      cache_misses_.fetch_add(1, std::memory_order_relaxed);
+      if (table == nullptr || loc.list_idx >= table->fds.size() || table->fds[loc.list_idx] < 0) {
+        continue;
+      }
 
-    if (const auto it = miss_map.find(loc); it != miss_map.end()) {
-      misses[it->second].out_indices.push_back(i);
-    } else {
-      miss_map.emplace(loc, misses.size());
-      misses.push_back(PendingMiss{.loc = loc, .out_indices = {i}});
+      if (const auto it = miss_map.find(loc); it != miss_map.end()) {
+        misses[it->second].out_indices.push_back(i);
+      } else {
+        miss_map.emplace(loc, misses.size());
+        misses.push_back(PendingMiss{.loc = loc, .out_indices = {i}});
+      }
     }
   }
 
-  const std::size_t chunk_cap = std::max<std::size_t>(1, pool_.capacity());
-  for (std::size_t base = 0; base < misses.size(); base += chunk_cap) {
-    const std::size_t chunk_len = std::min(chunk_cap, misses.size() - base);
-    resolve_miss_chunk_locked(std::span<const PendingMiss>(misses).subspan(base, chunk_len), results);
+  if (misses.empty()) {
+    return results;
   }
+
+  // Perform all pread() syscalls outside mu_ using the pinned FileTable snapshot.
+  std::vector<char> scratch(config_.max_line_bytes);
+  std::vector<std::string> resolved_lines;
+  resolved_lines.reserve(misses.size());
+  for (const PendingMiss &pm : misses) {
+    const int fd = table->fds[pm.loc.list_idx];
+    std::string line = NXDROP_TU::pread_rule_line(fd, pm.loc.file_offset, scratch);
+    for (const std::size_t out_idx : pm.out_indices) {
+      results[out_idx] = line;
+    }
+    resolved_lines.push_back(std::move(line));
+  }
+
+  // Insert into CLOCK cache only if the FileTable has not been swapped since we read.
+  {
+    const std::scoped_lock lock(mu_);
+    if (files_ == table) {
+      for (std::size_t j = 0; j < misses.size(); ++j) {
+        cache_insert_locked(misses[j].loc, std::move(resolved_lines[j]));
+      }
+    }
+  }
+
   return results;
 }
 
