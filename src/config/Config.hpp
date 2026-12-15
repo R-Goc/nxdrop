@@ -79,6 +79,8 @@ struct AdminConfig {
   bool enabled{true};
   std::string listen{"127.0.0.1:8080"};
   std::string auth_token;
+  std::string query_log_path;
+  std::uint32_t query_log_flush_secs{60};
 
   bool operator==(const AdminConfig &) const = default;
 };

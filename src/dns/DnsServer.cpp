@@ -1,6 +1,7 @@
 #include <dns/DnsServer.hpp>
 
 #include <algorithm>
+#include <arpa/inet.h>
 #include <array>
 #include <bit>
 #include <cerrno>
@@ -51,19 +52,28 @@ void record_query_obs(const DnsServerConfig &cfg, std::chrono::steady_clock::tim
     const auto now_ms =
         std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch())
             .count();
-    cfg.query_log->record(QueryLogEntry{
-        .timestamp_ms = now_ms,
-        .client_ip = client_ctx.ip.valid() ? client_ctx.ip.to_string() : std::string{},
-        .qname = std::string(question.qname()),
-        .qtype = question.qtype,
-        .action = rec.action,
-        .cache_status = rec.cache_status,
-        .latency_us = elapsed_us,
-        .list_idx = rec.list_idx,
-        .file_offset = rec.file_offset,
-        .rule_text = {},
-        .has_rule_loc = rec.has_rule_loc,
-    });
+    std::array<char, 48> ip_buf{};
+    std::string_view client_ip;
+    if (client_ctx.ip.valid()) {
+      const int af = (client_ctx.ip.family == IpFamily::V4) ? AF_INET : AF_INET6;
+      if (::inet_ntop(af, client_ctx.ip.bytes.data(), ip_buf.data(), static_cast<socklen_t>(ip_buf.size())) !=
+          nullptr) {
+        client_ip = std::string_view(ip_buf.data());
+      }
+    }
+    cfg.query_log->record(cfg.worker_id, QueryLogRecordView{
+                                             .timestamp_ms = now_ms,
+                                             .client_ip = client_ip,
+                                             .qname = question.qname(),
+                                             .qtype = question.qtype,
+                                             .action = rec.action,
+                                             .cache_status = rec.cache_status,
+                                             .latency_us = elapsed_us,
+                                             .list_idx = rec.list_idx,
+                                             .file_offset = rec.file_offset,
+                                             .rule_text = {},
+                                             .has_rule_loc = rec.has_rule_loc,
+                                         });
   }
 }
 

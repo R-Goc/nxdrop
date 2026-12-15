@@ -1506,3 +1506,155 @@ TEST_CASE("read_file_to_string reads normal files, reports IoError on missing fi
   CHECK(missing.error().code == nxdrop::ErrorCode::IoError);
   CHECK(missing.error().sys_errno == ENOENT);
 }
+
+TEST_CASE("QueryLog sharded multi-worker recording merges newest-first and preserves 255-byte domain names",
+          "[obs][querylog]") {
+  nxdrop::QueryLog log(16, 4);
+  REQUIRE(log.shard_count() == 4);
+  REQUIRE(log.capacity() == 16);
+  REQUIRE(log.size() == 0);
+
+  const std::string long_qname = std::string(60, 'a') + "." + std::string(60, 'b') + "." + std::string(60, 'c') + "." +
+                                 std::string(60, 'd') + ".example.com";
+  REQUIRE(long_qname.size() == 255);
+
+  log.record(0, nxdrop::QueryLogRecordView{
+                    .timestamp_ms = 2000,
+                    .client_ip = "2001:db8::1",
+                    .qname = "worker0-old.example.com",
+                    .qtype = nxdrop::kDnsTypeA,
+                    .action = nxdrop::MatchAction::Allow,
+                    .cache_status = nxdrop::CacheLookupStatus::Hit,
+                    .latency_us = 12,
+                    .rule_text = {},
+                });
+  log.record(1, nxdrop::QueryLogRecordView{
+                    .timestamp_ms = 2005,
+                    .client_ip = "192.168.1.11",
+                    .qname = long_qname,
+                    .qtype = nxdrop::kDnsTypeAaaa,
+                    .action = nxdrop::MatchAction::Block,
+                    .cache_status = nxdrop::CacheLookupStatus::Miss,
+                    .latency_us = 25,
+                    .list_idx = 2,
+                    .file_offset = 4096,
+                    .rule_text = "||long-domain.example.com^",
+                    .has_rule_loc = true,
+                });
+  log.record(2, nxdrop::QueryLogRecordView{
+                    .timestamp_ms = 2002,
+                    .client_ip = "192.168.1.12",
+                    .qname = "worker2-mid.example.com",
+                    .qtype = nxdrop::kDnsTypeA,
+                    .action = nxdrop::MatchAction::Rewrite,
+                    .cache_status = nxdrop::CacheLookupStatus::StaleHit,
+                    .latency_us = 18,
+                    .rule_text = {},
+                });
+  log.record(3, nxdrop::QueryLogRecordView{
+                    .timestamp_ms = 2009,
+                    .client_ip = "10.0.0.5",
+                    .qname = "worker3-newest.example.com",
+                    .qtype = nxdrop::kDnsTypeA,
+                    .action = nxdrop::MatchAction::Allow,
+                    .cache_status = nxdrop::CacheLookupStatus::Miss,
+                    .latency_us = 30,
+                    .rule_text = {},
+                });
+
+  CHECK(log.size() == 4);
+  const auto all = log.recent(10);
+  REQUIRE(all.size() == 4);
+  CHECK(all[0].qname == "worker3-newest.example.com");
+  CHECK(all[1].qname == long_qname);
+  CHECK(all[1].client_ip == "192.168.1.11");
+  CHECK(all[1].rule_text == "||long-domain.example.com^");
+  CHECK(all[1].has_rule_loc);
+  CHECK(all[2].qname == "worker2-mid.example.com");
+  CHECK(all[3].qname == "worker0-old.example.com");
+  CHECK(all[3].client_ip == "2001:db8::1");
+
+  const auto top2 = log.recent(2);
+  REQUIRE(top2.size() == 2);
+  CHECK(top2[0].qname == "worker3-newest.example.com");
+  CHECK(top2[1].qname == long_qname);
+}
+
+TEST_CASE("QueryLog flush_new_to_file appends only new entries across batches and skips disk when empty",
+          "[obs][querylog]") {
+  const NXDROP_TU::TempFileGuard tmp("querylog_incremental.ndjson");
+  std::error_code ec;
+  std::filesystem::remove(tmp.path, ec);
+
+  nxdrop::QueryLog log(8, 2);
+
+  // No entries yet -> returns 0 without creating the file.
+  const auto empty_flush = log.flush_new_to_file(tmp.path.string());
+  REQUIRE(empty_flush.has_value());
+  CHECK(*empty_flush == 0);
+  CHECK_FALSE(std::filesystem::exists(tmp.path));
+
+  // Batch 1 across two shards.
+  log.record(0, nxdrop::QueryLogRecordView{
+                    .timestamp_ms = 1002, .client_ip = "10.0.0.1", .qname = "b1-second.test", .rule_text = {}});
+  log.record(1, nxdrop::QueryLogRecordView{
+                    .timestamp_ms = 1001, .client_ip = "10.0.0.2", .qname = "b1-first.test", .rule_text = {}});
+
+  const auto f1 = log.flush_new_to_file(tmp.path.string());
+  REQUIRE(f1.has_value());
+  CHECK(*f1 == 2);
+
+  // Repeated flush with no new entries -> returns 0.
+  const auto f_noop = log.flush_new_to_file(tmp.path.string());
+  REQUIRE(f_noop.has_value());
+  CHECK(*f_noop == 0);
+
+  // Batch 2 appends via O_APPEND without duplicating Batch 1.
+  log.record(1, nxdrop::QueryLogRecordView{
+                    .timestamp_ms = 1003, .client_ip = "10.0.0.3", .qname = "b2-third.test", .rule_text = {}});
+
+  const auto f2 = log.flush_new_to_file(tmp.path.string());
+  REQUIRE(f2.has_value());
+  CHECK(*f2 == 1);
+
+  const std::string contents = NXDROP_TU::read_file_contents(tmp.path);
+  std::istringstream iss(contents);
+  std::vector<std::string> lines;
+  std::string line;
+  while (std::getline(iss, line)) {
+    lines.push_back(line);
+  }
+  REQUIRE(lines.size() == 3);
+  CHECK(lines[0].contains("\"qname\":\"b1-first.test\""));
+  CHECK(lines[1].contains("\"qname\":\"b1-second.test\""));
+  CHECK(lines[2].contains("\"qname\":\"b2-third.test\""));
+}
+
+TEST_CASE("Config admin.query_log_path and query_log_flush_secs round-trip through TOML and validate bounds",
+          "[config]") {
+  constexpr std::string_view kToml = R"(
+[admin]
+enabled = true
+listen = "127.0.0.1:8080"
+query_log_path = "/var/log/nxdrop-queries.ndjson"
+query_log_flush_secs = 120
+)";
+
+  const auto cfg = nxdrop::load_config_from_string(kToml);
+  REQUIRE(cfg.has_value());
+  CHECK(cfg->admin.query_log_path == "/var/log/nxdrop-queries.ndjson");
+  CHECK(cfg->admin.query_log_flush_secs == 120);
+
+  const std::string serialized = nxdrop::serialize_config_to_toml(*cfg);
+  const auto roundtrip = nxdrop::load_config_from_string(serialized);
+  REQUIRE(roundtrip.has_value());
+  CHECK(roundtrip->admin.query_log_path == "/var/log/nxdrop-queries.ndjson");
+  CHECK(roundtrip->admin.query_log_flush_secs == 120);
+
+  const std::string json = nxdrop::format_config_json(*cfg, "/etc/nxdrop/config.toml", false);
+  CHECK(json.contains(R"("query_log_path":"/var/log/nxdrop-queries.ndjson")"));
+  CHECK(json.contains(R"("query_log_flush_secs":120)"));
+
+  CHECK_FALSE(nxdrop::load_config_from_string("[admin]\nquery_log_flush_secs = -1\n").has_value());
+  CHECK_FALSE(nxdrop::load_config_from_string("[admin]\nquery_log_flush_secs = 86401\n").has_value());
+}

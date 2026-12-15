@@ -280,6 +280,18 @@ namespace NXDROP_TU {
   if (const auto v = tbl["auth_token"].value<std::string>(); v.has_value()) {
     out.auth_token = *v;
   }
+  if (const auto v = tbl["query_log_path"].value<std::string>(); v.has_value()) {
+    out.query_log_path = *v;
+  }
+  if (const auto v = tbl["query_log_flush_secs"].value<std::int64_t>(); v.has_value()) {
+    constexpr std::int64_t kMaxQueryLogFlushSecs = 86400;
+    if (*v < 0 || *v > kMaxQueryLogFlushSecs) {
+      return std::unexpected(Error{.code = ErrorCode::InvalidArgument,
+                                   .sys_errno = 0,
+                                   .message = "admin.query_log_flush_secs out of range (0..86400)"});
+    }
+    out.query_log_flush_secs = static_cast<std::uint32_t>(*v);
+  }
   return {};
 }
 
@@ -467,6 +479,10 @@ namespace NXDROP_TU {
   if (!redact_auth_token && !cfg.admin.auth_token.empty()) {
     out += std::format("auth_token = {}\n", toml_quote_string(cfg.admin.auth_token));
   }
+  if (!cfg.admin.query_log_path.empty()) {
+    out += std::format("query_log_path = {}\n", toml_quote_string(cfg.admin.query_log_path));
+  }
+  out += std::format("query_log_flush_secs = {}\n", cfg.admin.query_log_flush_secs);
 
   return out;
 }
@@ -739,7 +755,7 @@ std::string format_config_json(const NxdropConfig &cfg, std::string_view config_
   const std::string redacted_toml = NXDROP_TU::serialize_config_to_toml_impl(cfg, true);
 
   return std::format(
-      R"({{"config_path":"{}","writable":{},"server":{{"listen_udp":"{}","workers":{},"reuse_port":{},"block_mode":"{}","tls_cert":"{}","tls_key":"{}","listen_tcp":"{}","listen_dot":"{}","listen_doh":"{}","listen_doq":"{}","listen_doh3":"{}"}},"upstreams":{{"policy":"{}","timeout_ms":{},"servers":{},"conditional":{}}},"cache":{{"shard_count":{},"max_entries_per_shard":{},"stale_grace_secs":{},"stale_reply_ttl_secs":{},"max_ttl_secs":{}}},"rules":{{"update_interval_secs":{},"lists_dir":"{}","dhcp_leases_path":"{}","custom_rules":{},"lists":{}}},"clients":{},"admin":{{"enabled":{},"listen":"{}","auth_token_set":{}}},"toml":"{}"}})",
+      R"({{"config_path":"{}","writable":{},"server":{{"listen_udp":"{}","workers":{},"reuse_port":{},"block_mode":"{}","tls_cert":"{}","tls_key":"{}","listen_tcp":"{}","listen_dot":"{}","listen_doh":"{}","listen_doq":"{}","listen_doh3":"{}"}},"upstreams":{{"policy":"{}","timeout_ms":{},"servers":{},"conditional":{}}},"cache":{{"shard_count":{},"max_entries_per_shard":{},"stale_grace_secs":{},"stale_reply_ttl_secs":{},"max_ttl_secs":{}}},"rules":{{"update_interval_secs":{},"lists_dir":"{}","dhcp_leases_path":"{}","custom_rules":{},"lists":{}}},"clients":{},"admin":{{"enabled":{},"listen":"{}","auth_token_set":{},"query_log_path":"{}","query_log_flush_secs":{}}},"toml":"{}"}})",
       escape_json_string(config_path), writable ? "true" : "false", escape_json_string(cfg.server.listen_udp),
       cfg.server.workers, cfg.server.reuse_port ? "true" : "false", block_mode_name(cfg.server.block_mode),
       escape_json_string(cfg.server.tls_cert), escape_json_string(cfg.server.tls_key),
@@ -751,7 +767,8 @@ std::string format_config_json(const NxdropConfig &cfg, std::string_view config_
       cfg.cache.max_ttl_secs, cfg.rules.update_interval_secs, escape_json_string(cfg.rules.lists_dir),
       escape_json_string(cfg.rules.dhcp_leases_path), NXDROP_TU::format_json_string_array(cfg.rules.custom_rules),
       lists_json, clients_json, cfg.admin.enabled ? "true" : "false", escape_json_string(cfg.admin.listen),
-      !cfg.admin.auth_token.empty() ? "true" : "false", escape_json_string(redacted_toml));
+      !cfg.admin.auth_token.empty() ? "true" : "false", escape_json_string(cfg.admin.query_log_path),
+      cfg.admin.query_log_flush_secs, escape_json_string(redacted_toml));
 }
 
 Status save_config_to_file(const std::string &path, std::string_view toml_text) {

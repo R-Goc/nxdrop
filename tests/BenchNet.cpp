@@ -803,7 +803,7 @@ void run_for_backend(bool prefer_io_uring, const BenchConfig &cfg, std::uint16_t
   auto resolver = std::move(*resolver_res);
 
   nxdrop::Metrics metrics(cfg.workers);
-  nxdrop::QueryLog query_log;
+  nxdrop::QueryLog query_log(nxdrop::QueryLog::kDefaultCapacity, cfg.workers);
 
   const auto loopback = nxdrop::SocketAddr::from_ipv4("127.0.0.1", 0);
   if (!loopback) {
