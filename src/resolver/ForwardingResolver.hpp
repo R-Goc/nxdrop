@@ -59,7 +59,8 @@ public:
   [[nodiscard]] ConnectionPoolStats connection_pool_stats() const noexcept;
   [[nodiscard]] std::vector<UpstreamHealthSnapshot> upstream_health() const;
 
-  [[nodiscard]] Result<DnsResponse> try_resolve_cached(DnsQueryView query);
+  [[nodiscard]] Result<CachedResolveResult> try_resolve_cached(const DnsQuestion &question,
+                                                               std::span<std::byte> out_buf);
   [[nodiscard]] Task<Result<DnsResponse>> resolve(DnsQueryView query);
 
   // Returns a non-owning ResolverBackend referencing this ForwardingResolver.

@@ -67,6 +67,27 @@ void record_query_obs(const DnsServerConfig &cfg, std::chrono::steady_clock::tim
   }
 }
 
+[[nodiscard]] std::optional<MatchResult> find_blocked_cname(const RuleSnapshot *snapshot,
+                                                            std::span<const std::byte> wire,
+                                                            const DnsQuestion &question,
+                                                            const ClientContext &client_ctx) {
+  if (snapshot == nullptr) {
+    return std::nullopt;
+  }
+  std::vector<std::string> cnames;
+  if (!extract_cname_targets(wire, cnames)) {
+    return std::nullopt;
+  }
+  for (const std::string &cname : cnames) {
+    const MatchQuery cname_q{.qname = cname, .qtype = question.qtype, .client = &client_ctx};
+    MatchResult cname_match = snapshot->match(cname_q);
+    if (cname_match.action == MatchAction::Block) {
+      return cname_match;
+    }
+  }
+  return std::nullopt;
+}
+
 [[nodiscard]] CacheLookupStatus classify_cache_status(const DnsResponse &resp) noexcept {
   if (!resp.from_cache) {
     return CacheLookupStatus::Miss;
@@ -201,7 +222,7 @@ Result<std::unique_ptr<DnsServer>> DnsServer::create(const DnsServerConfig &conf
   server->recv_buf_ = *recv_buf_res;
   server->in_flight_sends_.resize(effective_buf_count);
   server->send_slot_active_.assign(effective_buf_count, 0);
-  server->comp_buf_.resize(static_cast<std::size_t>(effective_batch) * 2U);
+  server->comp_buf_.resize(std::max<std::size_t>(512U, static_cast<std::size_t>(effective_batch) * 8U));
 
   if (backend.decode_multishot_recv != nullptr && backend.register_buf_ring != nullptr &&
       backend.submit_recv_multishot != nullptr && backend.return_buf != nullptr) {
@@ -410,18 +431,10 @@ Result<std::size_t> DnsServer::finalize_resolved_response(std::span<const std::b
 
   const CacheLookupStatus cache_status = NXDROP_TU::classify_cache_status(*resp_res);
 
-  if (snapshot != nullptr) {
-    std::vector<std::string> cnames;
-    if (extract_cname_targets(resp_res->wire, cnames)) {
-      for (const std::string &cname : cnames) {
-        const MatchQuery cname_q{.qname = cname, .qtype = question.qtype, .client = &client_ctx};
-        const MatchResult cname_match = snapshot->match(cname_q);
-        if (cname_match.action == MatchAction::Block) {
-          record_obs(MatchAction::Block, cache_status, false, true, cname_match.list_idx, cname_match.file_offset);
-          return build_blocked_response(query_wire, question, config_.block_mode, response_buf);
-        }
-      }
-    }
+  if (const auto blocked_cname = NXDROP_TU::find_blocked_cname(snapshot.get(), resp_res->wire, question, client_ctx);
+      blocked_cname.has_value()) {
+    record_obs(MatchAction::Block, cache_status, false, true, blocked_cname->list_idx, blocked_cname->file_offset);
+    return build_blocked_response(query_wire, question, config_.block_mode, response_buf);
   }
 
   if (resp_res->wire.size() > response_buf.size()) {
@@ -539,16 +552,36 @@ void DnsServer::handle_query(std::span<const std::byte> query_wire, const Socket
     }
   }
 
-  // Fast path: serve cache hits synchronously on the worker loop without thread-pool hop.
+  // Fast path: serve cache hits synchronously on the worker loop with zero heap allocations.
   if (resolver_.try_resolve_cached != nullptr) {
-    const auto cached_res = resolver_.try_resolve_cached(
-        resolver_.ctx, DnsQueryView{.wire = query_wire, .client_port = peer.port(), .is_tcp = false});
-    if (cached_res.has_value()) {
-      if (const auto res =
-              finalize_resolved_response(query_wire, question, client_ctx, snapshot, started_at, cached_res, reply_buf);
-          res.has_value()) {
-        send_reply(std::span<const std::byte>(reply_buf.data(), *res), peer);
+    if (const auto cached_res = resolver_.try_resolve_cached(resolver_.ctx, question, reply_buf);
+        cached_res.has_value()) {
+      const CacheLookupStatus cache_status =
+          cached_res->stale_hit ? CacheLookupStatus::StaleHit : CacheLookupStatus::Hit;
+      const std::span<const std::byte> cached_wire(reply_buf.data(), cached_res->bytes_written);
+      if (const auto blocked_cname = NXDROP_TU::find_blocked_cname(snapshot.get(), cached_wire, question, client_ctx);
+          blocked_cname.has_value()) {
+        NXDROP_TU::record_query_obs(config_, started_at, question, client_ctx,
+                                    NXDROP_TU::QueryObsRecord{.action = MatchAction::Block,
+                                                              .cache_status = cache_status,
+                                                              .upstream_error = false,
+                                                              .has_rule_loc = true,
+                                                              .list_idx = blocked_cname->list_idx,
+                                                              .file_offset = blocked_cname->file_offset});
+        if (const auto res = build_blocked_response(query_wire, question, config_.block_mode, reply_buf);
+            res.has_value()) {
+          send_reply(std::span<const std::byte>(reply_buf.data(), *res), peer);
+        }
+        return;
       }
+      NXDROP_TU::record_query_obs(config_, started_at, question, client_ctx,
+                                  NXDROP_TU::QueryObsRecord{.action = MatchAction::Allow,
+                                                            .cache_status = cache_status,
+                                                            .upstream_error = false,
+                                                            .has_rule_loc = false,
+                                                            .list_idx = 0,
+                                                            .file_offset = 0});
+      send_reply(cached_wire, peer);
       return;
     }
   }

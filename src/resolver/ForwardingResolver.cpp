@@ -317,12 +317,8 @@ std::vector<UpstreamHealthSnapshot> ForwardingResolver::upstream_health() const 
   return out;
 }
 
-Result<DnsResponse> ForwardingResolver::try_resolve_cached(DnsQueryView query) {
-  DnsQuestion question{};
-  if (const auto st = parse_dns_query(query.wire, question); !st) {
-    return std::unexpected(st.error());
-  }
-
+Result<CachedResolveResult> ForwardingResolver::try_resolve_cached(const DnsQuestion &question,
+                                                                   std::span<std::byte> out_buf) {
   const DnsCacheKeyView cache_key{
       .qname = question.qname(),
       .qtype = question.qtype,
@@ -330,15 +326,11 @@ Result<DnsResponse> ForwardingResolver::try_resolve_cached(DnsQueryView query) {
       .dnssec_ok = question.dnssec_ok,
   };
 
-  std::array<std::byte, NXDROP_TU::kMaxCachedDnsPacketSize> cached_buf{};
-  const auto lookup_res = impl_->cache.lookup(cache_key, DnsCache::Clock::now(), cached_buf, question.id);
+  const auto lookup_res = impl_->cache.lookup(cache_key, DnsCache::Clock::now(), out_buf, question.id);
   if (lookup_res && lookup_res->status != CacheLookupStatus::Miss) {
-    std::vector<std::byte> wire(cached_buf.begin(),
-                                cached_buf.begin() + static_cast<std::ptrdiff_t>(lookup_res->bytes_written));
-    return DnsResponse{
-        .wire = std::move(wire),
+    return CachedResolveResult{
+        .bytes_written = lookup_res->bytes_written,
         .ttl = lookup_res->remaining_ttl,
-        .from_cache = true,
         .stale_hit = (lookup_res->status == CacheLookupStatus::StaleHit),
     };
   }
@@ -420,9 +412,10 @@ Task<Result<DnsResponse>> forwarding_resolve_trampoline(void *raw_ctx, DnsQueryV
   return resolver->resolve(query);
 }
 
-Result<DnsResponse> forwarding_try_cached_trampoline(void *raw_ctx, DnsQueryView query) {
+Result<CachedResolveResult> forwarding_try_cached_trampoline(void *raw_ctx, const DnsQuestion &question,
+                                                             std::span<std::byte> out_buf) {
   auto *resolver = static_cast<ForwardingResolver *>(raw_ctx);
-  return resolver->try_resolve_cached(query);
+  return resolver->try_resolve_cached(question, out_buf);
 }
 
 void forwarding_destroy_trampoline(void *raw_ctx) { delete static_cast<ForwardingResolver *>(raw_ctx); }

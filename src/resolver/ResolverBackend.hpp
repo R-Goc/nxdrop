@@ -4,6 +4,7 @@
 #include <coro/Task.hpp>
 #include <cstddef>
 #include <cstdint>
+#include <dns/DnsMessage.hpp>
 #include <span>
 #include <vector>
 
@@ -22,12 +23,19 @@ struct DnsResponse {
   bool stale_hit{false};
 };
 
+struct CachedResolveResult {
+  std::size_t bytes_written{0};
+  std::uint32_t ttl{0};
+  bool stale_hit{false};
+};
+
 struct ResolverBackend {
   Task<Result<DnsResponse>> (*resolve)(void *ctx, DnsQueryView query) = nullptr;
   void (*destroy)(void *ctx) = nullptr;
   void *ctx = nullptr;
   const char *name = nullptr;
-  Result<DnsResponse> (*try_resolve_cached)(void *ctx, DnsQueryView query) = nullptr;
+  Result<CachedResolveResult> (*try_resolve_cached)(void *ctx, const DnsQuestion &question,
+                                                    std::span<std::byte> out_buf) = nullptr;
 };
 
 } // namespace nxdrop

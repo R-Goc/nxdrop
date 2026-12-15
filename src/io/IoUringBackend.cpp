@@ -480,7 +480,7 @@ int uring_flush_and_wait(IoUringContext *ctx, int timeout_ms, io_uring_cqe **cqe
   uring_flush_buf_returns(ctx);
   if (ctx->pending_sqes > 0) {
     if (io_uring_cq_ready(&ctx->ring) > 0 || timeout_ms == 0) {
-      const int submit_rc = io_uring_submit(&ctx->ring);
+      const int submit_rc = io_uring_submit_and_get_events(&ctx->ring);
       ctx->pending_sqes = 0;
       if (submit_rc < 0) {
         return submit_rc;
