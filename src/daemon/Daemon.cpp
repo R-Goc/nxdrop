@@ -119,6 +119,7 @@ start_admin_server(const AdminConfig &admin_cfg, Metrics &metrics, QueryLog &que
       .auth_token = admin_cfg.auth_token,
       .metrics = &metrics,
       .query_log = &query_log,
+      .query_log_path = admin_cfg.query_log_path,
       .annotator = annotator,
       .rule_store = &rule_store,
       .resolver = resolver,

@@ -2039,3 +2039,376 @@ TEST_CASE("RuleAnnotator closes old FileTable fds on swap and resolves concurren
   CHECK(resolved_ok.load() > 0);
   CHECK(count_open_fds() == baseline_fds);
 }
+
+TEST_CASE("QueryLog::search filters in-memory entries by domain, client, action, cache, time, and paginates",
+          "[obs][querylog][search]") {
+  nxdrop::QueryLog log(32, 2);
+
+  log.record(0, nxdrop::QueryLogRecordView{
+                    .timestamp_ms = 1000,
+                    .client_ip = "192.168.1.10",
+                    .qname = "ads.Example.COM",
+                    .qtype = nxdrop::kDnsTypeA,
+                    .action = nxdrop::MatchAction::Block,
+                    .cache_status = nxdrop::CacheLookupStatus::Miss,
+                    .latency_us = 12,
+                    .rule_text = "||ads.example.com^",
+                });
+  log.record(1, nxdrop::QueryLogRecordView{
+                    .timestamp_ms = 2000,
+                    .client_ip = "192.168.1.10",
+                    .qname = "api.example.com",
+                    .qtype = nxdrop::kDnsTypeAaaa,
+                    .action = nxdrop::MatchAction::Allow,
+                    .cache_status = nxdrop::CacheLookupStatus::Hit,
+                    .latency_us = 5,
+                    .rule_text = {},
+                });
+  log.record(0, nxdrop::QueryLogRecordView{
+                    .timestamp_ms = 3000,
+                    .client_ip = "192.168.1.20",
+                    .qname = "tracker.ads.net",
+                    .qtype = nxdrop::kDnsTypeA,
+                    .action = nxdrop::MatchAction::Block,
+                    .cache_status = nxdrop::CacheLookupStatus::Miss,
+                    .latency_us = 20,
+                    .rule_text = "||ads.net^",
+                });
+  log.record(1, nxdrop::QueryLogRecordView{
+                    .timestamp_ms = 4000,
+                    .client_ip = "10.0.0.5",
+                    .qname = "cdn.example.com",
+                    .qtype = 65,
+                    .action = nxdrop::MatchAction::Rewrite,
+                    .cache_status = nxdrop::CacheLookupStatus::StaleHit,
+                    .latency_us = 9,
+                    .rule_text = "||cdn.example.com^$dnsrewrite=1.2.3.4",
+                });
+  log.record(0, nxdrop::QueryLogRecordView{
+                    .timestamp_ms = 5000,
+                    .client_ip = "192.168.1.10",
+                    .qname = "metrics.ads.example.com",
+                    .qtype = nxdrop::kDnsTypeA,
+                    .action = nxdrop::MatchAction::Block,
+                    .cache_status = nxdrop::CacheLookupStatus::Miss,
+                    .latency_us = 14,
+                    .rule_text = "||ads.example.com^",
+                });
+
+  // Case-insensitive domain substring + newest-first order
+  const auto by_domain = log.search(nxdrop::QueryLogSearchFilter{.qname_substr = "ADS"});
+  CHECK_FALSE(by_domain.searched_disk);
+  CHECK(by_domain.total_matched == 3);
+  CHECK_FALSE(by_domain.has_more);
+  REQUIRE(by_domain.entries.size() == 3);
+  CHECK(by_domain.entries[0].timestamp_ms == 5000);
+  CHECK(by_domain.entries[1].timestamp_ms == 3000);
+  CHECK(by_domain.entries[2].timestamp_ms == 1000);
+
+  // Client IP prefix filter
+  const auto by_client = log.search(nxdrop::QueryLogSearchFilter{.client_ip = "192.168.1.10"});
+  CHECK(by_client.total_matched == 3);
+  REQUIRE(by_client.entries.size() == 3);
+  CHECK(by_client.entries[0].qname == "metrics.ads.example.com");
+  CHECK(by_client.entries[2].qname == "ads.Example.COM");
+
+  // Action + cache status filters
+  const auto by_rewrite_stale = log.search(nxdrop::QueryLogSearchFilter{
+      .action = "rewrite",
+      .cache_status = "stale",
+  });
+  CHECK(by_rewrite_stale.total_matched == 1);
+  REQUIRE(by_rewrite_stale.entries.size() == 1);
+  CHECK(by_rewrite_stale.entries[0].qname == "cdn.example.com");
+
+  // Time window filter
+  const auto by_time = log.search(nxdrop::QueryLogSearchFilter{
+      .since_ms = 2000,
+      .until_ms = 4000,
+  });
+  CHECK(by_time.total_matched == 3);
+  REQUIRE(by_time.entries.size() == 3);
+  CHECK(by_time.entries[0].timestamp_ms == 4000);
+  CHECK(by_time.entries[1].timestamp_ms == 3000);
+  CHECK(by_time.entries[2].timestamp_ms == 2000);
+
+  // Pagination (limit + offset + has_more)
+  const auto page1 = log.search(nxdrop::QueryLogSearchFilter{.limit = 2, .offset = 0});
+  CHECK(page1.total_matched == 5);
+  CHECK(page1.has_more);
+  REQUIRE(page1.entries.size() == 2);
+  CHECK(page1.entries[0].timestamp_ms == 5000);
+  CHECK(page1.entries[1].timestamp_ms == 4000);
+
+  const auto page2 = log.search(nxdrop::QueryLogSearchFilter{.limit = 2, .offset = 2});
+  CHECK(page2.total_matched == 5);
+  CHECK(page2.has_more);
+  REQUIRE(page2.entries.size() == 2);
+  CHECK(page2.entries[0].timestamp_ms == 3000);
+  CHECK(page2.entries[1].timestamp_ms == 2000);
+
+  const auto page3 = log.search(nxdrop::QueryLogSearchFilter{.limit = 2, .offset = 4});
+  CHECK(page3.total_matched == 5);
+  CHECK_FALSE(page3.has_more);
+  REQUIRE(page3.entries.size() == 1);
+  CHECK(page3.entries[0].timestamp_ms == 1000);
+}
+
+TEST_CASE("QueryLog::search merges in-memory ring with plain, zstd, and rotated disk logs without duplicates",
+          "[obs][querylog][search][zstd]") {
+  const std::filesystem::path dir =
+      std::filesystem::temp_directory_path() / ("nxdrop_qlog_search_" + std::to_string(::getpid()));
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+  REQUIRE(std::filesystem::create_directories(dir, ec));
+  struct DirCleanup {
+    std::filesystem::path d;
+    ~DirCleanup() {
+      std::error_code rm_ec;
+      std::filesystem::remove_all(d, rm_ec);
+    }
+  };
+  const DirCleanup cleanup{.d = dir};
+
+  const std::filesystem::path base_path = dir / "queries.tsv";
+
+  // Small ring (capacity 3) so older flushed entries are evicted from memory and only exist on disk.
+  nxdrop::QueryLog log(3, 1);
+
+  // Batch 1: plain TSV, rotated immediately because max_bytes is small.
+  const nxdrop::QueryLogFlushOptions plain_opts{
+      .path = base_path.string(),
+      .compress = false,
+      .max_bytes = 50,
+      .retention_days = 0,
+      .annotator = nullptr,
+  };
+  log.record(0, nxdrop::QueryLogRecordView{
+                    .timestamp_ms = 1700000001000LL,
+                    .client_ip = "10.0.0.1",
+                    .qname = "old-plain-1.example.com",
+                    .qtype = nxdrop::kDnsTypeA,
+                    .action = nxdrop::MatchAction::Block,
+                    .cache_status = nxdrop::CacheLookupStatus::Miss,
+                    .latency_us = 11,
+                    .rule_text = "||old-plain-1.example.com^",
+                });
+  log.record(0, nxdrop::QueryLogRecordView{
+                    .timestamp_ms = 1700000002000LL,
+                    .client_ip = "10.0.0.2",
+                    .qname = "old-plain-2.example.com",
+                    .qtype = nxdrop::kDnsTypeAaaa,
+                    .action = nxdrop::MatchAction::Allow,
+                    .cache_status = nxdrop::CacheLookupStatus::Hit,
+                    .latency_us = 4,
+                    .rule_text = {},
+                });
+  REQUIRE(log.flush_new(plain_opts).has_value());
+
+  // Batch 2: zstd compressed active file (.tsv.zst), rotated via max_bytes, plus another zstd batch.
+  const nxdrop::QueryLogFlushOptions zst_opts{
+      .path = base_path.string(),
+      .compress = true,
+      .max_bytes = 50,
+      .retention_days = 0,
+      .annotator = nullptr,
+  };
+  log.record(0, nxdrop::QueryLogRecordView{
+                    .timestamp_ms = 1700000003000LL,
+                    .client_ip = "10.0.0.1",
+                    .qname = "mid-zst-3.example.com",
+                    .qtype = 65,
+                    .action = nxdrop::MatchAction::Block,
+                    .cache_status = nxdrop::CacheLookupStatus::Miss,
+                    .latency_us = 19,
+                    .rule_text = "||mid-zst-3.example.com^",
+                });
+  REQUIRE(log.flush_new(zst_opts).has_value());
+
+  // Batch 3: stays in active .tsv.zst AND remains in memory (tests deduplication!).
+  const nxdrop::QueryLogFlushOptions zst_active_opts{
+      .path = base_path.string(),
+      .compress = true,
+      .max_bytes = 0,
+      .retention_days = 0,
+      .annotator = nullptr,
+  };
+  log.record(0, nxdrop::QueryLogRecordView{
+                    .timestamp_ms = 1700000004000LL,
+                    .client_ip = "10.0.0.1",
+                    .qname = "both-mem-and-disk-4.example.com",
+                    .qtype = nxdrop::kDnsTypeA,
+                    .action = nxdrop::MatchAction::Block,
+                    .cache_status = nxdrop::CacheLookupStatus::Miss,
+                    .latency_us = 15,
+                    .rule_text = "||both-mem-and-disk-4.example.com^",
+                });
+  REQUIRE(log.flush_new(zst_active_opts).has_value());
+
+  // Batch 4: unflushed, exists ONLY in memory.
+  log.record(0, nxdrop::QueryLogRecordView{
+                    .timestamp_ms = 1700000005000LL,
+                    .client_ip = "10.0.0.3",
+                    .qname = "unflushed-mem-5.example.com",
+                    .qtype = nxdrop::kDnsTypeA,
+                    .action = nxdrop::MatchAction::Allow,
+                    .cache_status = nxdrop::CacheLookupStatus::Miss,
+                    .latency_us = 7,
+                    .rule_text = {},
+                });
+
+  // Unfiltered search across memory + all disk files -> exactly 5 unique entries, newest-first.
+  const auto all = log.search(nxdrop::QueryLogSearchFilter{.limit = 10}, base_path.string());
+  CHECK(all.searched_disk);
+  CHECK(all.total_matched == 5);
+  CHECK_FALSE(all.has_more);
+  REQUIRE(all.entries.size() == 5);
+  CHECK(all.entries[0].qname == "unflushed-mem-5.example.com");
+  CHECK(all.entries[1].qname == "both-mem-and-disk-4.example.com");
+  CHECK(all.entries[2].qname == "mid-zst-3.example.com");
+  CHECK(all.entries[2].qtype == 65);
+  CHECK(all.entries[2].rule_text == "||mid-zst-3.example.com^");
+  CHECK(all.entries[3].qname == "old-plain-2.example.com");
+  CHECK(all.entries[4].qname == "old-plain-1.example.com");
+
+  // Filtered + paginated search over disk + memory (only blocked entries for client 10.0.0.1 -> 3 total).
+  const auto blocked_p1 = log.search(
+      nxdrop::QueryLogSearchFilter{
+          .client_ip = "10.0.0.1",
+          .action = "block",
+          .limit = 2,
+          .offset = 0,
+      },
+      base_path.string());
+  CHECK(blocked_p1.searched_disk);
+  CHECK(blocked_p1.total_matched == 3);
+  CHECK(blocked_p1.has_more);
+  REQUIRE(blocked_p1.entries.size() == 2);
+  CHECK(blocked_p1.entries[0].qname == "both-mem-and-disk-4.example.com");
+  CHECK(blocked_p1.entries[1].qname == "mid-zst-3.example.com");
+
+  const auto blocked_p2 = log.search(
+      nxdrop::QueryLogSearchFilter{
+          .client_ip = "10.0.0.1",
+          .action = "block",
+          .limit = 2,
+          .offset = 2,
+      },
+      base_path.string());
+  CHECK(blocked_p2.searched_disk);
+  CHECK(blocked_p2.total_matched == 3);
+  CHECK_FALSE(blocked_p2.has_more);
+  REQUIRE(blocked_p2.entries.size() == 1);
+  CHECK(blocked_p2.entries[0].qname == "old-plain-1.example.com");
+}
+
+TEST_CASE("AdminServer GET /api/querylog supports persistent disk search, filtering, and pagination metadata",
+          "[admin][querylog][search]") {
+  const std::filesystem::path dir =
+      std::filesystem::temp_directory_path() / ("nxdrop_admin_qlog_" + std::to_string(::getpid()));
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+  REQUIRE(std::filesystem::create_directories(dir, ec));
+  struct DirCleanup {
+    std::filesystem::path d;
+    ~DirCleanup() {
+      std::error_code rm_ec;
+      std::filesystem::remove_all(d, rm_ec);
+    }
+  };
+  const DirCleanup cleanup{.d = dir};
+
+  const std::filesystem::path log_path = dir / "admin_queries.tsv";
+  nxdrop::QueryLog query_log(2, 1);
+
+  // Flush 2 entries to compressed disk log, then overwrite ring with 2 newer entries.
+  query_log.record(0, nxdrop::QueryLogRecordView{
+                          .timestamp_ms = 1700001001000LL,
+                          .client_ip = "192.168.50.10",
+                          .qname = "ads-disk-1.example.com",
+                          .qtype = nxdrop::kDnsTypeA,
+                          .action = nxdrop::MatchAction::Block,
+                          .cache_status = nxdrop::CacheLookupStatus::Miss,
+                          .latency_us = 10,
+                          .rule_text = "||ads-disk-1.example.com^",
+                      });
+  query_log.record(0, nxdrop::QueryLogRecordView{
+                          .timestamp_ms = 1700001002000LL,
+                          .client_ip = "192.168.50.20",
+                          .qname = "safe-disk-2.example.com",
+                          .qtype = nxdrop::kDnsTypeA,
+                          .action = nxdrop::MatchAction::Allow,
+                          .cache_status = nxdrop::CacheLookupStatus::Hit,
+                          .latency_us = 3,
+                          .rule_text = {},
+                      });
+  REQUIRE(query_log
+              .flush_new(nxdrop::QueryLogFlushOptions{
+                  .path = log_path.string(),
+                  .compress = true,
+                  .max_bytes = 0,
+                  .retention_days = 0,
+                  .annotator = nullptr,
+              })
+              .has_value());
+
+  query_log.record(0, nxdrop::QueryLogRecordView{
+                          .timestamp_ms = 1700001003000LL,
+                          .client_ip = "192.168.50.10",
+                          .qname = "ads-mem-3.example.com",
+                          .qtype = nxdrop::kDnsTypeA,
+                          .action = nxdrop::MatchAction::Block,
+                          .cache_status = nxdrop::CacheLookupStatus::Miss,
+                          .latency_us = 12,
+                          .rule_text = "||ads-mem-3.example.com^",
+                      });
+  query_log.record(0, nxdrop::QueryLogRecordView{
+                          .timestamp_ms = 1700001004000LL,
+                          .client_ip = "192.168.50.10",
+                          .qname = "ads-mem-4.example.com",
+                          .qtype = nxdrop::kDnsTypeA,
+                          .action = nxdrop::MatchAction::Block,
+                          .cache_status = nxdrop::CacheLookupStatus::Miss,
+                          .latency_us = 15,
+                          .rule_text = "||ads-mem-4.example.com^",
+                      });
+
+  auto admin_res = nxdrop::AdminServer::create(nxdrop::AdminServerConfig{
+      .listen_host = "127.0.0.1",
+      .listen_port = 0,
+      .auth_token = "",
+      .query_log = &query_log,
+      .query_log_path = log_path.string(),
+  });
+  REQUIRE(admin_res.has_value());
+  auto &admin = **admin_res;
+  REQUIRE(admin.start().has_value());
+
+  httplib::Client cli("127.0.0.1", admin.bound_port());
+
+  // Filter with q + action + limit + offset across memory and disk archive.
+  const auto res = cli.Get("/api/querylog?q=ads&action=block&limit=2&offset=0");
+  REQUIRE(res != nullptr);
+  CHECK(res->status == 200);
+  CHECK(res->body.contains(R"("total":3)"));
+  CHECK(res->body.contains(R"("offset":0)"));
+  CHECK(res->body.contains(R"("limit":2)"));
+  CHECK(res->body.contains(R"("has_more":true)"));
+  CHECK(res->body.contains(R"("searched_disk":true)"));
+  CHECK(res->body.contains("ads-mem-4.example.com"));
+  CHECK(res->body.contains("ads-mem-3.example.com"));
+  CHECK_FALSE(res->body.contains("ads-disk-1.example.com"));
+
+  // Second page retrieves the evicted disk entry.
+  const auto page2 = cli.Get("/api/querylog?domain=ads&client=192.168.50.10&action=block&limit=2&offset=2");
+  REQUIRE(page2 != nullptr);
+  CHECK(page2->status == 200);
+  CHECK(page2->body.contains(R"("total":3)"));
+  CHECK(page2->body.contains(R"("offset":2)"));
+  CHECK(page2->body.contains(R"("has_more":false)"));
+  CHECK(page2->body.contains(R"("searched_disk":true)"));
+  CHECK(page2->body.contains("ads-disk-1.example.com"));
+  CHECK_FALSE(page2->body.contains("safe-disk-2.example.com"));
+
+  admin.stop();
+}

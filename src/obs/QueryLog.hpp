@@ -56,6 +56,25 @@ struct QueryLogFlushOptions {
   RuleAnnotator *annotator{nullptr};
 };
 
+struct QueryLogSearchFilter {
+  std::string qname_substr{}; // NOLINT(readability-redundant-member-init)
+  std::string client_ip{};    // NOLINT(readability-redundant-member-init)
+  std::string action{};       // NOLINT(readability-redundant-member-init)
+  std::string cache_status{}; // NOLINT(readability-redundant-member-init)
+  std::int64_t since_ms{0};
+  std::int64_t until_ms{0};
+  std::size_t limit{100};
+  std::size_t offset{0};
+  std::string any_substr{}; // NOLINT(readability-redundant-member-init)
+};
+
+struct QueryLogSearchResult {
+  std::vector<QueryLogEntry> entries;
+  std::size_t total_matched{0};
+  bool has_more{false};
+  bool searched_disk{false};
+};
+
 [[nodiscard]] constexpr std::string_view match_action_name(MatchAction action) noexcept {
   switch (action) {
   case MatchAction::Allow:
@@ -102,6 +121,8 @@ public:
   void set_flush_notifier(std::function<void()> cb);
 
   [[nodiscard]] std::vector<QueryLogEntry> recent(std::size_t limit = 100) const;
+  [[nodiscard]] QueryLogSearchResult search(const QueryLogSearchFilter &filter,
+                                            std::string_view disk_log_path = {}) const;
   [[nodiscard]] Status flush_to_file(const std::string &path) const;
   [[nodiscard]] Result<std::size_t> flush_new(const QueryLogFlushOptions &opts);
   [[nodiscard]] Result<std::size_t> flush_new_to_file(const std::string &path);

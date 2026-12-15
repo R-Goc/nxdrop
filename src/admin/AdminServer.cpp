@@ -756,63 +756,68 @@ struct AdminServer::Impl {
     if (!check_auth(req, res)) {
       return;
     }
-    std::size_t limit = 100;
+
+    QueryLogSearchFilter filter{};
+    filter.limit = 100;
     if (req.has_param("limit")) {
       const std::string param = req.get_param_value("limit");
       std::size_t parsed = 0;
       const auto [ptr, ec] = std::from_chars(param.data(), param.data() + param.size(), parsed);
       if (ec == std::errc{} && ptr == param.data() + param.size()) {
-        limit = std::clamp<std::size_t>(parsed, 1, QueryLog::kDefaultCapacity);
+        filter.limit = std::clamp<std::size_t>(parsed, 1, 1000);
       }
     }
-
-    const std::string q_filter = req.has_param("q") ? std::string(NXDROP_TU::trim_ascii(req.get_param_value("q"))) : "";
-    const std::string action_filter =
-        req.has_param("action") ? std::string(NXDROP_TU::trim_ascii(req.get_param_value("action"))) : "";
-    const std::string cache_filter =
-        req.has_param("cache") ? std::string(NXDROP_TU::trim_ascii(req.get_param_value("cache"))) : "";
-    const bool has_filters = !q_filter.empty() || !action_filter.empty() || !cache_filter.empty();
-
-    std::vector<QueryLogEntry> entries =
-        (config.query_log != nullptr) ? config.query_log->recent(has_filters ? QueryLog::kDefaultCapacity : limit)
-                                      : std::vector<QueryLogEntry>{};
-
-    if (!has_filters) {
-      annotate_entries(entries);
-      res.status = 200;
-      res.set_content(NXDROP_TU::format_query_log_json(entries), "application/json");
-      return;
+    if (req.has_param("offset")) {
+      const std::string param = req.get_param_value("offset");
+      std::size_t parsed = 0;
+      const auto [ptr, ec] = std::from_chars(param.data(), param.data() + param.size(), parsed);
+      if (ec == std::errc{} && ptr == param.data() + param.size()) {
+        filter.offset = parsed;
+      }
+    }
+    if (req.has_param("since_ms")) {
+      const std::string param = req.get_param_value("since_ms");
+      std::int64_t parsed = 0;
+      const auto [ptr, ec] = std::from_chars(param.data(), param.data() + param.size(), parsed);
+      if (ec == std::errc{} && ptr == param.data() + param.size() && parsed > 0) {
+        filter.since_ms = parsed;
+      }
+    }
+    if (req.has_param("until_ms")) {
+      const std::string param = req.get_param_value("until_ms");
+      std::int64_t parsed = 0;
+      const auto [ptr, ec] = std::from_chars(param.data(), param.data() + param.size(), parsed);
+      if (ec == std::errc{} && ptr == param.data() + param.size() && parsed > 0) {
+        filter.until_ms = parsed;
+      }
+    }
+    if (req.has_param("domain")) {
+      filter.qname_substr = std::string(NXDROP_TU::trim_ascii(req.get_param_value("domain")));
+    }
+    if (req.has_param("q")) {
+      filter.any_substr = std::string(NXDROP_TU::trim_ascii(req.get_param_value("q")));
+    }
+    if (req.has_param("client")) {
+      filter.client_ip = std::string(NXDROP_TU::trim_ascii(req.get_param_value("client")));
+    }
+    if (req.has_param("action")) {
+      filter.action = std::string(NXDROP_TU::trim_ascii(req.get_param_value("action")));
+    }
+    if (req.has_param("cache")) {
+      filter.cache_status = std::string(NXDROP_TU::trim_ascii(req.get_param_value("cache")));
     }
 
-    if (!action_filter.empty() || !cache_filter.empty()) {
-      std::erase_if(entries, [&](const QueryLogEntry &e) {
-        if (!action_filter.empty() && !NXDROP_TU::iequals_ascii(match_action_name(e.action), action_filter)) {
-          return true;
-        }
-        if (!cache_filter.empty() && !NXDROP_TU::iequals_ascii(cache_status_name(e.cache_status), cache_filter)) {
-          return true;
-        }
-        return false;
-      });
-    }
+    QueryLogSearchResult result = (config.query_log != nullptr)
+                                      ? config.query_log->search(filter, config.query_log_path)
+                                      : QueryLogSearchResult{};
+    annotate_entries(result.entries);
 
-    if (!q_filter.empty()) {
-      annotate_entries(entries);
-      std::erase_if(entries, [&](const QueryLogEntry &e) {
-        return !NXDROP_TU::icontains_ascii(e.qname, q_filter) && !NXDROP_TU::icontains_ascii(e.client_ip, q_filter) &&
-               !NXDROP_TU::icontains_ascii(e.rule_text, q_filter);
-      });
-    }
-
-    if (entries.size() > limit) {
-      entries.resize(limit);
-    }
-    if (q_filter.empty()) {
-      annotate_entries(entries);
-    }
-
+    const std::string body =
+        std::format(R"({{"entries":{},"total":{},"offset":{},"limit":{},"has_more":{},"searched_disk":{}}})",
+                    NXDROP_TU::format_query_log_json(result.entries), result.total_matched, filter.offset, filter.limit,
+                    result.has_more ? "true" : "false", result.searched_disk ? "true" : "false");
     res.status = 200;
-    res.set_content(NXDROP_TU::format_query_log_json(entries), "application/json");
+    res.set_content(body, "application/json");
   }
 
   void handle_upstream_mode(const httplib::Request &req, httplib::Response &res) const {

@@ -23,6 +23,9 @@
     auth: 'checking',
     token: localStorage.getItem('nxdrop_token') || '',
     qlPaused: false,
+    qlOffset: 0,
+    qlTotal: 0,
+    qlHasMore: false,
     cfgMode: 'form',
     cfgWritable: false,
     cfgLoaded: false,
@@ -416,19 +419,44 @@
 
   // --- Query Log ---
   async function refreshQueryLog() {
+    const limit = Math.max(1, Number($('qlLimit').value || 100));
     const params = new URLSearchParams();
-    params.set('limit', $('qlLimit').value || '100');
-    const q = $('qlSearch').value.trim();
+    params.set('limit', String(limit));
+    params.set('offset', String(state.qlOffset));
+    const domain = $('qlogDomain').value.trim();
+    const client = $('qlogClient').value.trim();
     const action = $('qlAction').value;
     const cache = $('qlCache').value;
-    if (q) params.set('q', q);
+    const rangeMs = Number($('qlogRange').value || 0);
+    if (domain) params.set('domain', domain);
+    if (client) params.set('client', client);
     if (action) params.set('action', action);
     if (cache) params.set('cache', cache);
+    if (rangeMs > 0) params.set('since_ms', String(Math.max(1, Date.now() - rangeMs)));
 
     try {
-      const entries = await apiFetch('/api/querylog?' + params.toString());
-      const rows = (entries || []).map((e) => {
-        const ts = e.timestamp_ms ? new Date(e.timestamp_ms).toLocaleTimeString() : '-';
+      const data = await apiFetch('/api/querylog?' + params.toString());
+      const entries = Array.isArray(data) ? data : (data && Array.isArray(data.entries) ? data.entries : []);
+      const total = Array.isArray(data) ? entries.length : Number((data && data.total) || 0);
+      const offset = Array.isArray(data) ? 0 : Number((data && data.offset) || 0);
+      const hasMore = Array.isArray(data) ? false : Boolean(data && data.has_more);
+      const searchedDisk = Array.isArray(data) ? false : Boolean(data && data.searched_disk);
+
+      state.qlTotal = total;
+      state.qlHasMore = hasMore;
+
+      const summaryEl = $('qlSummary');
+      if (entries.length > 0) {
+        summaryEl.textContent = 'Showing ' + fmtNum(offset + 1) + '–' + fmtNum(offset + entries.length) + ' of ' + fmtNum(total);
+      } else {
+        summaryEl.textContent = 'Showing 0 of ' + fmtNum(total);
+      }
+      $('qlDiskBadge').classList.toggle('hidden', !searchedDisk);
+      $('qlPrevBtn').disabled = offset <= 0;
+      $('qlNextBtn').disabled = !hasMore;
+
+      const rows = entries.map((e) => {
+        const ts = e.timestamp_ms ? new Date(e.timestamp_ms).toLocaleString() : '-';
         const actCls = e.action === 'block' ? 'b-block' : (e.action === 'rewrite' ? 'b-rewrite' : 'b-allow');
         const cacheCls = e.cache_status === 'hit' ? 'b-hit' : (e.cache_status === 'stale' ? 'b-stale' : 'b-miss');
         const ruleHtml = e.rule_text ? '<code>' + esc(e.rule_text) + '</code>' : '<span class="meta-text">-</span>';
@@ -1118,18 +1146,46 @@
     });
 
     // Query log controls
-    $('qlSearch').addEventListener('input', () => {
-      clearTimeout(state.searchTimer);
-      state.searchTimer = setTimeout(refreshQueryLog, 250);
+    const triggerQueryLogSearch = () => {
+      state.qlOffset = 0;
+      refreshQueryLog();
+    };
+    $('qlogFilterForm').addEventListener('submit', (ev) => {
+      ev.preventDefault();
+      triggerQueryLogSearch();
     });
-    ['qlAction', 'qlCache', 'qlLimit'].forEach((id) => {
-      $(id).addEventListener('change', refreshQueryLog);
+    ['qlogDomain', 'qlogClient'].forEach((id) => {
+      $(id).addEventListener('input', () => {
+        clearTimeout(state.searchTimer);
+        state.searchTimer = setTimeout(triggerQueryLogSearch, 250);
+      });
+    });
+    ['qlAction', 'qlCache', 'qlogRange', 'qlLimit'].forEach((id) => {
+      $(id).addEventListener('change', triggerQueryLogSearch);
+    });
+    $('qlClearBtn').addEventListener('click', () => {
+      $('qlogDomain').value = '';
+      $('qlogClient').value = '';
+      $('qlAction').value = '';
+      $('qlCache').value = '';
+      $('qlogRange').value = '';
+      triggerQueryLogSearch();
+    });
+    $('qlPrevBtn').addEventListener('click', () => {
+      const limit = Math.max(1, Number($('qlLimit').value || 100));
+      state.qlOffset = Math.max(0, state.qlOffset - limit);
+      refreshQueryLog();
+    });
+    $('qlNextBtn').addEventListener('click', () => {
+      if (!state.qlHasMore) return;
+      const limit = Math.max(1, Number($('qlLimit').value || 100));
+      state.qlOffset += limit;
+      refreshQueryLog();
     });
     $('qlPauseBtn').addEventListener('click', () => {
       state.qlPaused = !state.qlPaused;
       $('qlPauseBtn').textContent = state.qlPaused ? 'Resume' : 'Pause';
     });
-    $('qlRefreshBtn').addEventListener('click', refreshQueryLog);
 
     // Rules controls
     $('ruleTestForm').addEventListener('submit', async (ev) => {
@@ -1282,6 +1338,6 @@
   setInterval(() => {
     if (document.hidden || state.auth !== 'authenticated') return;
     if (state.tab === 'dashboard') refreshDashboard();
-    else if (state.tab === 'querylog' && !state.qlPaused) refreshQueryLog();
+    else if (state.tab === 'querylog' && !state.qlPaused && state.qlOffset === 0) refreshQueryLog();
   }, 5000);
 })();

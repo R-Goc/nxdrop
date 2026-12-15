@@ -58,6 +58,7 @@ struct AdminServerConfig {
 
   Metrics *metrics{nullptr};
   QueryLog *query_log{nullptr};
+  std::string query_log_path{}; // NOLINT(readability-redundant-member-init)
   RuleAnnotator *annotator{nullptr};
   RuleStore *rule_store{nullptr};
   ForwardingResolver *resolver{nullptr};

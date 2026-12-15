@@ -1,6 +1,7 @@
 #include <obs/QueryLog.hpp>
 
 #include <algorithm>
+#include <cctype>
 #include <cerrno>
 #include <charconv>
 #include <chrono>
@@ -9,12 +10,15 @@
 #include <fcntl.h>
 #include <filesystem>
 #include <format>
+#include <limits>
 #include <optional>
 #include <print>
+#include <queue>
 #include <rules/RuleAnnotator.hpp>
 #include <sys/stat.h>
 #include <tuple>
 #include <unistd.h>
+#include <unordered_map>
 #include <utility>
 #include <zstd.h>
 
@@ -330,6 +334,557 @@ void annotate_batch(std::vector<TaggedEntry> &batch, RuleAnnotator *annotator) {
   return {};
 }
 
+constexpr std::size_t kMinSearchLimit = 1;
+constexpr std::size_t kMaxSearchLimit = 1000;
+constexpr std::size_t kMaxSearchWindow = 100000;
+constexpr std::size_t kReadChunkBytes = std::size_t{64} * 1024U;
+constexpr std::size_t kMaxLineCarryBytes = std::size_t{64} * 1024U;
+
+[[nodiscard]] bool iequals_ascii(std::string_view a, std::string_view b) noexcept {
+  if (a.size() != b.size()) {
+    return false;
+  }
+  for (std::size_t i = 0; i < a.size(); ++i) {
+    if (std::tolower(static_cast<unsigned char>(a[i])) != std::tolower(static_cast<unsigned char>(b[i]))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+[[nodiscard]] bool icontains_ascii(std::string_view haystack, std::string_view needle) noexcept {
+  if (needle.empty()) {
+    return true;
+  }
+  if (needle.size() > haystack.size()) {
+    return false;
+  }
+  for (std::size_t i = 0; i + needle.size() <= haystack.size(); ++i) {
+    bool match = true;
+    for (std::size_t j = 0; j < needle.size(); ++j) {
+      if (std::tolower(static_cast<unsigned char>(haystack[i + j])) !=
+          std::tolower(static_cast<unsigned char>(needle[j]))) {
+        match = false;
+        break;
+      }
+    }
+    if (match) {
+      return true;
+    }
+  }
+  return false;
+}
+
+[[nodiscard]] bool parse_uint_exact(std::string_view sv, std::uint64_t &out) noexcept {
+  if (sv.empty()) {
+    return false;
+  }
+  const auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), out);
+  return ec == std::errc{} && ptr == sv.data() + sv.size();
+}
+
+[[nodiscard]] std::optional<std::int64_t> parse_iso8601_utc(std::string_view sv) noexcept {
+  // Expected: YYYY-MM-DDTHH:MM:SS.mmmZ (24 chars) or YYYY-MM-DDTHH:MM:SSZ (20 chars).
+  if (sv.size() != 24U && sv.size() != 20U) {
+    return std::nullopt;
+  }
+  if (sv[10] != 'T' || sv[13] != ':' || sv[16] != ':' || sv.back() != 'Z') {
+    return std::nullopt;
+  }
+  const auto days = parse_date_days(sv.substr(0, 10));
+  if (!days.has_value()) {
+    return std::nullopt;
+  }
+  std::uint64_t hour = 0;
+  std::uint64_t minute = 0;
+  std::uint64_t second = 0;
+  std::uint64_t ms = 0;
+  if (!parse_uint_exact(sv.substr(11, 2), hour) || !parse_uint_exact(sv.substr(14, 2), minute) ||
+      !parse_uint_exact(sv.substr(17, 2), second)) {
+    return std::nullopt;
+  }
+  if (hour > 23U || minute > 59U || second > 60U) {
+    return std::nullopt;
+  }
+  if (sv.size() == 24U && (sv[19] != '.' || !parse_uint_exact(sv.substr(20, 3), ms) || ms > 999U)) {
+    return std::nullopt;
+  }
+  const std::int64_t total_secs = (*days * 86400LL) + (static_cast<std::int64_t>(hour) * 3600LL) +
+                                  (static_cast<std::int64_t>(minute) * 60LL) + static_cast<std::int64_t>(second);
+  return (total_secs * 1000LL) + static_cast<std::int64_t>(ms);
+}
+
+[[nodiscard]] std::uint16_t parse_dns_qtype_name(std::string_view sv) noexcept {
+  if (sv == "A") {
+    return 1;
+  }
+  if (sv == "NS") {
+    return 2;
+  }
+  if (sv == "CNAME") {
+    return 5;
+  }
+  if (sv == "SOA") {
+    return 6;
+  }
+  if (sv == "PTR") {
+    return 12;
+  }
+  if (sv == "MX") {
+    return 15;
+  }
+  if (sv == "TXT") {
+    return 16;
+  }
+  if (sv == "AAAA") {
+    return 28;
+  }
+  if (sv == "SRV") {
+    return 33;
+  }
+  if (sv == "SVCB") {
+    return 64;
+  }
+  if (sv == "HTTPS") {
+    return 65;
+  }
+  if (sv == "ANY") {
+    return 255;
+  }
+  if (sv.starts_with("TYPE")) {
+    sv.remove_prefix(4);
+  }
+  std::uint64_t num = 0;
+  if (parse_uint_exact(sv, num) && num <= 65535U) {
+    return static_cast<std::uint16_t>(num);
+  }
+  return 0;
+}
+
+[[nodiscard]] std::optional<MatchAction> parse_match_action(std::string_view sv) noexcept {
+  if (iequals_ascii(sv, "allow")) {
+    return MatchAction::Allow;
+  }
+  if (iequals_ascii(sv, "block")) {
+    return MatchAction::Block;
+  }
+  if (iequals_ascii(sv, "rewrite")) {
+    return MatchAction::Rewrite;
+  }
+  return std::nullopt;
+}
+
+[[nodiscard]] std::optional<CacheLookupStatus> parse_cache_status(std::string_view sv) noexcept {
+  if (iequals_ascii(sv, "miss")) {
+    return CacheLookupStatus::Miss;
+  }
+  if (iequals_ascii(sv, "hit")) {
+    return CacheLookupStatus::Hit;
+  }
+  if (iequals_ascii(sv, "stale")) {
+    return CacheLookupStatus::StaleHit;
+  }
+  return std::nullopt;
+}
+
+[[nodiscard]] std::optional<QueryLogEntry> parse_tsv_line(std::string_view line) {
+  if (!line.empty() && line.back() == '\r') {
+    line.remove_suffix(1);
+  }
+  if (line.empty()) {
+    return std::nullopt;
+  }
+
+  std::array<std::string_view, 8> fields{};
+  std::size_t pos = 0;
+  for (std::size_t i = 0; i < 7U; ++i) {
+    const std::size_t tab = line.find('\t', pos);
+    if (tab == std::string_view::npos) {
+      return std::nullopt;
+    }
+    fields[i] = line.substr(pos, tab - pos);
+    pos = tab + 1U;
+  }
+  fields[7] = line.substr(pos);
+
+  const auto ts = parse_iso8601_utc(fields[0]);
+  const auto act = parse_match_action(fields[4]);
+  const auto cache = parse_cache_status(fields[5]);
+  std::uint64_t latency_us = 0;
+  if (!ts.has_value() || !act.has_value() || !cache.has_value() || !parse_uint_exact(fields[6], latency_us)) {
+    return std::nullopt;
+  }
+
+  return QueryLogEntry{
+      .timestamp_ms = *ts,
+      .client_ip = std::string(fields[1]),
+      .qname = std::string(fields[2]),
+      .qtype = parse_dns_qtype_name(fields[3]),
+      .action = *act,
+      .cache_status = *cache,
+      .latency_us = latency_us,
+      .list_idx = 0,
+      .file_offset = 0,
+      .rule_text = std::string(fields[7]),
+      .has_rule_loc = false,
+  };
+}
+
+[[nodiscard]] bool matches_search_filter(const QueryLogEntry &e, const QueryLogSearchFilter &filter) noexcept {
+  if (filter.since_ms > 0 && e.timestamp_ms < filter.since_ms) {
+    return false;
+  }
+  if (filter.until_ms > 0 && e.timestamp_ms > filter.until_ms) {
+    return false;
+  }
+  if (!filter.action.empty() && !iequals_ascii(match_action_name(e.action), filter.action)) {
+    return false;
+  }
+  if (!filter.cache_status.empty() && !iequals_ascii(cache_status_name(e.cache_status), filter.cache_status)) {
+    return false;
+  }
+  if (!filter.qname_substr.empty() && !icontains_ascii(e.qname, filter.qname_substr)) {
+    return false;
+  }
+  if (!filter.client_ip.empty() && !icontains_ascii(e.client_ip, filter.client_ip)) {
+    return false;
+  }
+  if (!filter.any_substr.empty() && !icontains_ascii(e.qname, filter.any_substr) &&
+      !icontains_ascii(e.client_ip, filter.any_substr) && !icontains_ascii(e.rule_text, filter.any_substr)) {
+    return false;
+  }
+  return true;
+}
+
+[[nodiscard]] bool is_matching_rotated_name(std::string_view name, std::string_view base_name,
+                                            std::string_view base_stem, std::string_view base_ext) noexcept {
+  if (name == base_name ||
+      (name.size() == base_name.size() + 4U && name.starts_with(base_name) && name.ends_with(".zst"))) {
+    return true;
+  }
+
+  // QueryLog::flush_new rotated format: <base_name>.YYYY-MM-DD[.<seq>][.zst]
+  if (name.size() >= base_name.size() + 11U && name.starts_with(base_name) && name[base_name.size()] == '.') {
+    const std::string_view suffix = name.substr(base_name.size() + 1U);
+    if (parse_date_days(suffix.substr(0, 10)).has_value() &&
+        (suffix.size() == 10U || suffix[10] == '.' || suffix[10] == '-')) {
+      return true;
+    }
+  }
+
+  // Alternate rotated format: <base_stem>.YYYY-MM-DD*<base_ext>[.zst]
+  if (!base_ext.empty() && name.size() >= base_stem.size() + 11U + base_ext.size() && name.starts_with(base_stem) &&
+      name[base_stem.size()] == '.') {
+    const std::string_view suffix = name.substr(base_stem.size() + 1U);
+    if (parse_date_days(suffix.substr(0, 10)).has_value() &&
+        (suffix.size() > 10U && (suffix[10] == '.' || suffix[10] == '-'))) {
+      std::string_view tail = suffix;
+      if (tail.ends_with(".zst")) {
+        tail.remove_suffix(4U);
+      }
+      if (tail.ends_with(base_ext)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+[[nodiscard]] std::vector<std::filesystem::path> discover_disk_log_files(std::string_view disk_log_path) {
+  if (disk_log_path.empty()) {
+    return {};
+  }
+
+  std::string stem_str(disk_log_path);
+  constexpr std::string_view kZstExt = ".zst";
+  if (stem_str.ends_with(kZstExt)) {
+    stem_str.resize(stem_str.size() - kZstExt.size());
+  }
+
+  const std::filesystem::path stem_fs(stem_str);
+  const std::filesystem::path parent = stem_fs.has_parent_path() ? stem_fs.parent_path() : std::filesystem::path(".");
+  const std::string base_name = stem_fs.filename().string();
+  if (base_name.empty()) {
+    return {};
+  }
+
+  std::string_view base_stem = base_name;
+  std::string_view base_ext;
+  if (const std::size_t dot = base_name.rfind('.'); dot != std::string::npos && dot > 0U) {
+    base_stem = std::string_view(base_name).substr(0, dot);
+    base_ext = std::string_view(base_name).substr(dot);
+  }
+
+  std::vector<std::filesystem::path> files;
+  std::error_code ec;
+  const std::filesystem::directory_iterator it(parent, ec);
+  if (ec) {
+    return {};
+  }
+
+  for (const std::filesystem::directory_entry &entry : it) {
+    std::error_code entry_ec;
+    if (!entry.is_regular_file(entry_ec) || entry_ec) {
+      continue;
+    }
+    const std::string name = entry.path().filename().string();
+    if (is_matching_rotated_name(name, base_name, base_stem, base_ext)) {
+      files.push_back(entry.path());
+    }
+  }
+  std::ranges::sort(files);
+  return files;
+}
+
+class LineSplitter {
+public:
+  template <typename Fn> void feed(std::string_view chunk, Fn &&on_line) {
+    std::size_t start = 0;
+    while (start < chunk.size()) {
+      const std::size_t nl = chunk.find('\n', start);
+      if (nl == std::string_view::npos) {
+        const std::string_view rem = chunk.substr(start);
+        if (!discard_line_) {
+          if (carry_.size() + rem.size() <= kMaxLineCarryBytes) {
+            carry_.append(rem);
+          } else {
+            carry_.clear();
+            discard_line_ = true;
+          }
+        }
+        return;
+      }
+
+      const std::string_view piece = chunk.substr(start, nl - start);
+      if (discard_line_) {
+        discard_line_ = false;
+      } else if (carry_.empty()) {
+        on_line(piece);
+      } else {
+        if (carry_.size() + piece.size() <= kMaxLineCarryBytes) {
+          carry_.append(piece);
+          on_line(carry_);
+        }
+        carry_.clear();
+      }
+      start = nl + 1U;
+    }
+  }
+
+  template <typename Fn> void finish(Fn &&on_line) {
+    if (!discard_line_ && !carry_.empty()) {
+      on_line(carry_);
+    }
+    carry_.clear();
+    discard_line_ = false;
+  }
+
+private:
+  std::string carry_;
+  bool discard_line_{false};
+};
+
+struct FdGuard {
+  int fd{-1};
+  explicit FdGuard(int f) noexcept : fd(f) {}
+  ~FdGuard() {
+    if (fd >= 0) {
+      (void)::close(fd);
+    }
+  }
+  FdGuard(const FdGuard &) = delete;
+  FdGuard &operator=(const FdGuard &) = delete;
+  FdGuard(FdGuard &&) = delete;
+  FdGuard &operator=(FdGuard &&) = delete;
+};
+
+struct ZstdDStreamGuard {
+  ZSTD_DStream *ds{nullptr};
+  explicit ZstdDStreamGuard(ZSTD_DStream *d) noexcept : ds(d) {}
+  ~ZstdDStreamGuard() {
+    if (ds != nullptr) {
+      (void)ZSTD_freeDStream(ds);
+    }
+  }
+  ZstdDStreamGuard(const ZstdDStreamGuard &) = delete;
+  ZstdDStreamGuard &operator=(const ZstdDStreamGuard &) = delete;
+  ZstdDStreamGuard(ZstdDStreamGuard &&) = delete;
+  ZstdDStreamGuard &operator=(ZstdDStreamGuard &&) = delete;
+};
+
+template <typename Fn> void stream_plain_file(int fd, Fn &&on_line) {
+  std::vector<char> buf(kReadChunkBytes);
+  LineSplitter splitter;
+  while (true) {
+    const ssize_t n = ::read(fd, buf.data(), buf.size());
+    if (n < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      return;
+    }
+    if (n == 0) {
+      break;
+    }
+    splitter.feed(std::string_view(buf.data(), static_cast<std::size_t>(n)), on_line);
+  }
+  splitter.finish(on_line);
+}
+
+template <typename Fn> void stream_zstd_file(int fd, Fn &&on_line) {
+  const ZstdDStreamGuard dstream(ZSTD_createDStream());
+  if (dstream.ds == nullptr) {
+    return;
+  }
+
+  std::vector<char> in_chunk(kReadChunkBytes);
+  std::vector<char> out_chunk(kReadChunkBytes);
+  LineSplitter splitter;
+
+  while (true) {
+    const ssize_t n = ::read(fd, in_chunk.data(), in_chunk.size());
+    if (n < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      return;
+    }
+    if (n == 0) {
+      break;
+    }
+
+    ZSTD_inBuffer in_buf{.src = in_chunk.data(), .size = static_cast<std::size_t>(n), .pos = 0};
+    while (in_buf.pos < in_buf.size) {
+      const std::size_t prev_pos = in_buf.pos;
+      ZSTD_outBuffer out_buf{.dst = out_chunk.data(), .size = out_chunk.size(), .pos = 0};
+      const std::size_t rc = ZSTD_decompressStream(dstream.ds, &out_buf, &in_buf);
+      if (ZSTD_isError(rc) != 0U) {
+        return;
+      }
+      if (out_buf.pos > 0U) {
+        splitter.feed(std::string_view(out_chunk.data(), out_buf.pos), on_line);
+      }
+      if (out_buf.pos == 0U && in_buf.pos == prev_pos) {
+        break;
+      }
+    }
+  }
+  splitter.finish(on_line);
+}
+
+template <typename Fn> void stream_log_file(const std::filesystem::path &path, Fn &&on_line) {
+  const FdGuard fd(::open(path.c_str(), O_RDONLY | O_CLOEXEC));
+  if (fd.fd < 0) {
+    return;
+  }
+  const std::string name = path.filename().string();
+  if (name.ends_with(".zst")) {
+    stream_zstd_file(fd.fd, on_line);
+  } else {
+    stream_plain_file(fd.fd, on_line);
+  }
+}
+
+struct EntryDedupKey {
+  std::int64_t timestamp_ms{0};
+  std::uint16_t qtype{0};
+  MatchAction action{MatchAction::Allow};
+  CacheLookupStatus cache_status{CacheLookupStatus::Miss};
+  std::uint64_t latency_us{0};
+  std::string client_ip;
+  std::string qname;
+
+  [[nodiscard]] bool operator==(const EntryDedupKey &) const = default;
+};
+
+struct EntryDedupKeyHash {
+  [[nodiscard]] std::size_t operator()(const EntryDedupKey &k) const noexcept {
+    std::size_t h = std::hash<std::int64_t>{}(k.timestamp_ms);
+    const auto combine = [&h](std::size_t v) noexcept { h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6U) + (h >> 2U); };
+    combine(std::hash<std::uint16_t>{}(k.qtype));
+    combine(std::hash<std::uint8_t>{}(static_cast<std::uint8_t>(k.action)));
+    combine(std::hash<std::uint8_t>{}(static_cast<std::uint8_t>(k.cache_status)));
+    combine(std::hash<std::uint64_t>{}(k.latency_us));
+    combine(std::hash<std::string>{}(k.client_ip));
+    combine(std::hash<std::string>{}(k.qname));
+    return h;
+  }
+};
+
+[[nodiscard]] EntryDedupKey make_dedup_key(const QueryLogEntry &e) {
+  return EntryDedupKey{
+      .timestamp_ms = e.timestamp_ms,
+      .qtype = e.qtype,
+      .action = e.action,
+      .cache_status = e.cache_status,
+      .latency_us = e.latency_us,
+      .client_ip = e.client_ip,
+      .qname = e.qname,
+  };
+}
+
+struct RankedEntry {
+  std::int64_t timestamp_ms{0};
+  std::uint64_t order{0};
+  std::size_t shard_idx{0};
+  QueryLogEntry entry;
+};
+
+// Min-heap comparator: returns true when `a` is NEWER than `b`, so `top()` is the OLDEST kept entry.
+struct NewerBeforeOlder {
+  [[nodiscard]] bool operator()(const RankedEntry &a, const RankedEntry &b) const noexcept {
+    return std::tie(a.timestamp_ms, a.order, a.shard_idx) > std::tie(b.timestamp_ms, b.order, b.shard_idx);
+  }
+};
+
+class TopKCollector {
+public:
+  explicit TopKCollector(std::size_t max_keep) : max_keep_(max_keep) {}
+
+  void push(RankedEntry item) {
+    ++total_matched_;
+    if (max_keep_ == 0U) {
+      return;
+    }
+    if (heap_.size() < max_keep_) {
+      heap_.push(std::move(item));
+      return;
+    }
+    if (NewerBeforeOlder{}(item, heap_.top())) {
+      heap_.pop();
+      heap_.push(std::move(item));
+    }
+  }
+
+  [[nodiscard]] std::size_t total_matched() const noexcept { return total_matched_; }
+
+  [[nodiscard]] std::vector<QueryLogEntry> extract_page(std::size_t offset, std::size_t limit) {
+    std::vector<RankedEntry> items;
+    items.reserve(heap_.size());
+    while (!heap_.empty()) {
+      items.push_back(
+          std::move(const_cast<RankedEntry &>(heap_.top()))); // NOLINT(cppcoreguidelines-pro-type-const-cast)
+      heap_.pop();
+    }
+    std::ranges::sort(items, NewerBeforeOlder{});
+    if (offset >= items.size()) {
+      return {};
+    }
+    const std::size_t end = std::min(items.size(), offset + limit);
+    std::vector<QueryLogEntry> out;
+    out.reserve(end - offset);
+    for (std::size_t i = offset; i < end; ++i) {
+      out.push_back(std::move(items[i].entry));
+    }
+    return out;
+  }
+
+private:
+  std::size_t max_keep_{0};
+  std::size_t total_matched_{0};
+  std::priority_queue<RankedEntry, std::vector<RankedEntry>, NewerBeforeOlder> heap_;
+};
+
 } // namespace NXDROP_TU
 } // namespace
 
@@ -541,6 +1096,90 @@ std::vector<QueryLogEntry> QueryLog::recent(std::size_t limit) const {
     out.push_back(std::move(item.entry));
   }
   return out;
+}
+
+QueryLogSearchResult QueryLog::search(const QueryLogSearchFilter &filter, std::string_view disk_log_path) const {
+  const std::size_t clamped_limit =
+      std::clamp<std::size_t>(filter.limit, NXDROP_TU::kMinSearchLimit, NXDROP_TU::kMaxSearchLimit);
+  const std::size_t offset = filter.offset;
+  const std::size_t desired_window = (offset > std::numeric_limits<std::size_t>::max() - clamped_limit)
+                                         ? NXDROP_TU::kMaxSearchWindow
+                                         : std::min<std::size_t>(offset + clamped_limit, NXDROP_TU::kMaxSearchWindow);
+  const std::size_t max_keep = (offset < NXDROP_TU::kMaxSearchWindow) ? desired_window : 0U;
+
+  // 1. Collect matching in-memory entries across all shards.
+  std::vector<NXDROP_TU::RankedEntry> mem_matches;
+  for (std::size_t s = 0; s < shard_count_; ++s) {
+    const Shard &shard = shards_[s];
+    const std::scoped_lock lock(shard.mu);
+    const std::uint64_t oldest_seq =
+        (shard.total_written > per_shard_capacity_) ? (shard.total_written - per_shard_capacity_) : 0U;
+    for (std::uint64_t seq = oldest_seq; seq < shard.total_written; ++seq) {
+      const InlineSlot &slot = shard.ring[static_cast<std::size_t>(seq % per_shard_capacity_)];
+      QueryLogEntry entry = materialize(slot);
+      if (NXDROP_TU::matches_search_filter(entry, filter)) {
+        mem_matches.push_back(NXDROP_TU::RankedEntry{
+            .timestamp_ms = entry.timestamp_ms,
+            .order = slot.seq,
+            .shard_idx = s,
+            .entry = std::move(entry),
+        });
+      }
+    }
+  }
+
+  NXDROP_TU::TopKCollector collector(max_keep);
+  bool searched_disk = false;
+
+  // 2. Discover and stream matching disk log files (active + rotated, plain + .zst).
+  const std::vector<std::filesystem::path> disk_files = NXDROP_TU::discover_disk_log_files(disk_log_path);
+  if (!disk_files.empty()) {
+    searched_disk = true;
+
+    std::unordered_map<NXDROP_TU::EntryDedupKey, std::vector<std::size_t>, NXDROP_TU::EntryDedupKeyHash> mem_index_map;
+    mem_index_map.reserve(mem_matches.size());
+    for (std::size_t i = 0; i < mem_matches.size(); ++i) {
+      mem_index_map[NXDROP_TU::make_dedup_key(mem_matches[i].entry)].push_back(i);
+    }
+
+    std::uint64_t disk_order = 0;
+    for (const std::filesystem::path &file_path : disk_files) {
+      NXDROP_TU::stream_log_file(file_path, [&](std::string_view line) {
+        auto parsed = NXDROP_TU::parse_tsv_line(line);
+        if (!parsed.has_value() || !NXDROP_TU::matches_search_filter(*parsed, filter)) {
+          return;
+        }
+        const auto it = mem_index_map.find(NXDROP_TU::make_dedup_key(*parsed));
+        if (it != mem_index_map.end() && !it->second.empty()) {
+          const std::size_t idx = it->second.back();
+          it->second.pop_back();
+          if (mem_matches[idx].entry.rule_text.empty() && !parsed->rule_text.empty()) {
+            mem_matches[idx].entry.rule_text = std::move(parsed->rule_text);
+          }
+          return;
+        }
+        const std::int64_t ts = parsed->timestamp_ms;
+        collector.push(NXDROP_TU::RankedEntry{
+            .timestamp_ms = ts,
+            .order = disk_order++,
+            .shard_idx = 0,
+            .entry = std::move(*parsed),
+        });
+      });
+    }
+  }
+
+  // 3. Push in-memory matches into the top-K collector.
+  for (NXDROP_TU::RankedEntry &item : mem_matches) {
+    collector.push(std::move(item));
+  }
+
+  QueryLogSearchResult result;
+  result.total_matched = collector.total_matched();
+  result.entries = collector.extract_page(offset, clamped_limit);
+  result.has_more = (offset + result.entries.size()) < result.total_matched;
+  result.searched_disk = searched_disk;
+  return result;
 }
 
 Status QueryLog::flush_to_file(const std::string &path) const {

@@ -605,9 +605,34 @@ textarea {
 }
 
 .filter-bar { margin-bottom: 12px; }
-.filter-bar input[type="search"], .inline-form input[type="text"], .inline-form input[type="url"] {
+.filter-bar input[type="search"] {
+  flex: 1 1 165px;
+  min-width: 155px;
+}
+.inline-form input[type="text"], .inline-form input[type="url"] {
   flex: 1;
   min-width: 200px;
+}
+
+.qlog-meta-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  margin-bottom: 10px;
+  padding: 7px 10px;
+  border-radius: 6px;
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+}
+
+.qlog-status, .pagination-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-variant-numeric: tabular-nums;
 }
 
 .test-result {
