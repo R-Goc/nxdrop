@@ -553,8 +553,8 @@ TEST_CASE("RuleParser and RuleEngine support non-zero hosts IP rewrites with qty
   const auto parsed_rw = parse_rule_line("192.168.1.50 nas.lan", 2, 100);
   REQUIRE(parsed_rw.size() == 1);
   REQUIRE(parsed_rw[0].kind == RuleKind::ExactDomain);
-  REQUIRE((parsed_rw[0].flags & (kRuleFlagHasRewrite | kRuleFlagHasModifiers)) ==
-          (kRuleFlagHasRewrite | kRuleFlagHasModifiers));
+  const auto expected_rw_flags = static_cast<std::uint16_t>(kRuleFlagHasRewrite | kRuleFlagHasModifiers);
+  REQUIRE((parsed_rw[0].flags & expected_rw_flags) == expected_rw_flags);
   REQUIRE(parsed_rw[0].modifiers.hosts_rewrite);
   REQUIRE(parsed_rw[0].modifiers.dnsrewrite ==
           DnsRewriteSpec{.rcode = kDnsRcodeNoError, .rrtype = kDnsTypeA, .value = "192.168.1.50"});
@@ -636,27 +636,22 @@ TEST_CASE("RuleEngine merges multiple $dnsrewrite rules and supports selective @
 
 TEST_CASE("parse_dnsrewrite_value parses PTR, MX, HTTPS, SVCB, and NODATA specs", "[rules][dnsrewrite]") {
   const auto ptr = parse_dnsrewrite_value("NOERROR;PTR;Host.Example.COM.");
-  REQUIRE(ptr.has_value());
-  REQUIRE(*ptr == DnsRewriteSpec{.rcode = kDnsRcodeNoError, .rrtype = kDnsTypePtr, .value = "host.example.com"});
+  REQUIRE(ptr == DnsRewriteSpec{.rcode = kDnsRcodeNoError, .rrtype = kDnsTypePtr, .value = "host.example.com"});
 
   const auto mx = parse_dnsrewrite_value("NOERROR;MX;10 Mail.Example.COM.");
-  REQUIRE(mx.has_value());
-  REQUIRE(*mx == DnsRewriteSpec{.rcode = kDnsRcodeNoError, .rrtype = kDnsTypeMx, .value = "10 mail.example.com"});
+  REQUIRE(mx == DnsRewriteSpec{.rcode = kDnsRcodeNoError, .rrtype = kDnsTypeMx, .value = "10 mail.example.com"});
   REQUIRE_FALSE(parse_dnsrewrite_value("NOERROR;MX;notanumber mail.example.com").has_value());
   REQUIRE_FALSE(parse_dnsrewrite_value("NOERROR;MX;10").has_value());
 
   const auto https = parse_dnsrewrite_value("NOERROR;HTTPS;1 . alpn=h2,h3 port=8443");
-  REQUIRE(https.has_value());
-  REQUIRE(*https ==
+  REQUIRE(https ==
           DnsRewriteSpec{.rcode = kDnsRcodeNoError, .rrtype = kDnsTypeHttps, .value = "1 . alpn=h2,h3 port=8443"});
 
   const auto svcb = parse_dnsrewrite_value("NOERROR;SVCB;0 Target.Example.Net.");
-  REQUIRE(svcb.has_value());
-  REQUIRE(*svcb == DnsRewriteSpec{.rcode = kDnsRcodeNoError, .rrtype = kDnsTypeSvcb, .value = "0 target.example.net"});
+  REQUIRE(svcb == DnsRewriteSpec{.rcode = kDnsRcodeNoError, .rrtype = kDnsTypeSvcb, .value = "0 target.example.net"});
 
   const auto nodata = parse_dnsrewrite_value("NODATA");
-  REQUIRE(nodata.has_value());
-  REQUIRE(*nodata == DnsRewriteSpec{.rcode = kDnsRcodeNoError, .rrtype = 0, .value = {}});
+  REQUIRE(nodata == DnsRewriteSpec{.rcode = kDnsRcodeNoError, .rrtype = 0, .value = {}});
 }
 
 TEST_CASE("FilterListConfig enabled and whitelist flags round-trip in TOML/JSON and control RuleManager",
@@ -717,8 +712,8 @@ TEST_CASE("FilterListConfig enabled and whitelist flags round-trip in TOML/JSON 
   REQUIRE(rt->rules.lists == cfg_res->rules.lists);
 
   const std::string json = format_config_json(*cfg_res, "/tmp/nxdrop.toml", true);
-  REQUIRE(json.find("\"enabled\":false") != std::string::npos);
-  REQUIRE(json.find("\"whitelist\":true") != std::string::npos);
+  REQUIRE(json.contains("\"enabled\":false"));
+  REQUIRE(json.contains("\"whitelist\":true"));
 
   RuleStore store;
   RuleManager mgr(cfg_res->rules.lists, {}, tmp_dir.string(), 0, &store, nullptr);

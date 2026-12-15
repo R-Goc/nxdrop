@@ -14,6 +14,7 @@ struct DnsQueryView {
   std::span<const std::byte> wire;
   std::uint16_t client_port{0};
   bool is_tcp{false};
+  bool bypass_cache{false};
 };
 
 struct DnsResponse {
@@ -21,12 +22,14 @@ struct DnsResponse {
   std::uint32_t ttl{0};
   bool from_cache{false};
   bool stale_hit{false};
+  bool needs_refresh{false};
 };
 
 struct CachedResolveResult {
   std::size_t bytes_written{0};
   std::uint32_t ttl{0};
   bool stale_hit{false};
+  bool needs_refresh{false};
 };
 
 struct ResolverBackend {

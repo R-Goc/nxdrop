@@ -74,6 +74,7 @@ struct AdminServerConfig {
       on_add_list{};                                                       // NOLINT(readability-redundant-member-init)
   std::function<Result<RulesOverview>(std::string_view)> on_remove_list{}; // NOLINT(readability-redundant-member-init)
   std::function<Result<ListUpdateSummary>()> on_check_updates{};           // NOLINT(readability-redundant-member-init)
+  std::function<std::size_t()> on_clear_cache{};                           // NOLINT(readability-redundant-member-init)
 };
 
 class AdminServer {

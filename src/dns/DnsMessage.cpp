@@ -358,6 +358,81 @@ struct EncodedSvcParam {
   std::array<std::byte, 256> data{};
 };
 
+[[nodiscard]] Result<std::uint16_t> encode_svcb_alpn(std::string_view val_sv, std::span<std::byte> dst) noexcept {
+  std::size_t w = 0;
+  std::size_t pos = 0;
+  while (pos <= val_sv.size()) {
+    const std::size_t comma = val_sv.find(',', pos);
+    const std::size_t end = (comma == std::string_view::npos) ? val_sv.size() : comma;
+    const std::string_view proto = val_sv.substr(pos, end - pos);
+    if (proto.empty() || proto.size() > 255U || w + 1U + proto.size() > dst.size()) {
+      return std::unexpected(
+          Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "invalid SVCB/HTTPS alpn"});
+    }
+    dst[w++] = static_cast<std::byte>(proto.size());
+    std::memcpy(dst.data() + w, proto.data(), proto.size());
+    w += proto.size();
+    if (comma == std::string_view::npos) {
+      break;
+    }
+    pos = comma + 1;
+  }
+  return static_cast<std::uint16_t>(w);
+}
+
+[[nodiscard]] Result<std::uint16_t> encode_svcb_ip_hint(std::string_view val_sv, int family, std::size_t addr_len,
+                                                        std::span<std::byte> dst) noexcept {
+  std::size_t w = 0;
+  std::size_t pos = 0;
+  std::array<char, 64> ip_cstr{};
+  while (pos <= val_sv.size()) {
+    const std::size_t comma = val_sv.find(',', pos);
+    const std::size_t end = (comma == std::string_view::npos) ? val_sv.size() : comma;
+    const std::string_view ip_sv = val_sv.substr(pos, end - pos);
+    if (ip_sv.empty() || ip_sv.size() >= ip_cstr.size() || w + addr_len > dst.size()) {
+      return std::unexpected(
+          Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "invalid SVCB/HTTPS ip hint"});
+    }
+    std::memcpy(ip_cstr.data(), ip_sv.data(), ip_sv.size());
+    ip_cstr[ip_sv.size()] = '\0';
+    if (::inet_pton(family, ip_cstr.data(), dst.data() + w) != 1) {
+      return std::unexpected(
+          Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "invalid SVCB/HTTPS ip hint IP"});
+    }
+    w += addr_len;
+    if (comma == std::string_view::npos) {
+      break;
+    }
+    pos = comma + 1;
+  }
+  return static_cast<std::uint16_t>(w);
+}
+
+[[nodiscard]] Result<std::uint16_t> encode_svcb_mandatory(std::string_view val_sv, std::span<std::byte> dst) noexcept {
+  std::array<std::uint16_t, 16> keys{};
+  std::size_t count = 0;
+  std::size_t pos = 0;
+  while (pos <= val_sv.size()) {
+    const std::size_t comma = val_sv.find(',', pos);
+    const std::size_t end = (comma == std::string_view::npos) ? val_sv.size() : comma;
+    const auto sub_id = svcb_param_key_id(val_sv.substr(pos, end - pos));
+    if (!sub_id.has_value() || count >= keys.size()) {
+      return std::unexpected(
+          Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "invalid SVCB/HTTPS mandatory"});
+    }
+    keys[count++] = *sub_id;
+    if (comma == std::string_view::npos) {
+      break;
+    }
+    pos = comma + 1;
+  }
+  std::sort(keys.begin(), keys.begin() + static_cast<std::ptrdiff_t>(count));
+  for (std::size_t i = 0; i < count; ++i) {
+    write_u16_be(dst, i * 2U, keys[i]);
+  }
+  return static_cast<std::uint16_t>(count * 2U);
+}
+
 [[nodiscard]] Result<EncodedSvcParam> encode_svcb_param(std::string_view token) noexcept {
   const std::size_t eq = token.find('=');
   const std::string_view key_sv = (eq == std::string_view::npos) ? token : token.substr(0, eq);
@@ -401,118 +476,29 @@ struct EncodedSvcParam {
     return param;
   }
 
-  if (*key_id == 1U) { // alpn
-    std::size_t w = 0;
-    std::size_t pos = 0;
-    while (pos <= val_sv.size()) {
-      const std::size_t comma = val_sv.find(',', pos);
-      const std::size_t end = (comma == std::string_view::npos) ? val_sv.size() : comma;
-      const std::string_view proto = val_sv.substr(pos, end - pos);
-      if (proto.empty() || proto.size() > 255U || w + 1U + proto.size() > param.data.size()) {
-        return std::unexpected(
-            Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "invalid SVCB/HTTPS alpn"});
-      }
-      param.data[w++] = static_cast<std::byte>(proto.size());
-      std::memcpy(param.data.data() + w, proto.data(), proto.size());
-      w += proto.size();
-      if (comma == std::string_view::npos) {
-        break;
-      }
-      pos = comma + 1;
+  Result<std::uint16_t> encoded_len = 0U;
+  if (*key_id == 1U) {
+    encoded_len = encode_svcb_alpn(val_sv, param.data);
+  } else if (*key_id == 4U) {
+    encoded_len = encode_svcb_ip_hint(val_sv, AF_INET, 4U, param.data);
+  } else if (*key_id == 6U) {
+    encoded_len = encode_svcb_ip_hint(val_sv, AF_INET6, 16U, param.data);
+  } else if (*key_id == 0U) {
+    encoded_len = encode_svcb_mandatory(val_sv, param.data);
+  } else {
+    if (val_sv.size() > param.data.size()) {
+      return std::unexpected(
+          Error{.code = ErrorCode::ResourceExhausted, .sys_errno = 0, .message = "SVCB/HTTPS param value too large"});
     }
-    param.len = static_cast<std::uint16_t>(w);
+    std::memcpy(param.data.data(), val_sv.data(), val_sv.size());
+    param.len = static_cast<std::uint16_t>(val_sv.size());
     return param;
   }
 
-  if (*key_id == 4U) { // ipv4hint
-    std::size_t w = 0;
-    std::size_t pos = 0;
-    std::array<char, 64> ip_cstr{};
-    while (pos <= val_sv.size()) {
-      const std::size_t comma = val_sv.find(',', pos);
-      const std::size_t end = (comma == std::string_view::npos) ? val_sv.size() : comma;
-      const std::string_view ip_sv = val_sv.substr(pos, end - pos);
-      if (ip_sv.empty() || ip_sv.size() >= ip_cstr.size() || w + 4U > param.data.size()) {
-        return std::unexpected(
-            Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "invalid SVCB/HTTPS ipv4hint"});
-      }
-      std::memcpy(ip_cstr.data(), ip_sv.data(), ip_sv.size());
-      ip_cstr[ip_sv.size()] = '\0';
-      if (::inet_pton(AF_INET, ip_cstr.data(), param.data.data() + w) != 1) {
-        return std::unexpected(
-            Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "invalid SVCB/HTTPS ipv4hint IP"});
-      }
-      w += 4U;
-      if (comma == std::string_view::npos) {
-        break;
-      }
-      pos = comma + 1;
-    }
-    param.len = static_cast<std::uint16_t>(w);
-    return param;
+  if (!encoded_len) {
+    return std::unexpected(encoded_len.error());
   }
-
-  if (*key_id == 6U) { // ipv6hint
-    std::size_t w = 0;
-    std::size_t pos = 0;
-    std::array<char, 64> ip_cstr{};
-    while (pos <= val_sv.size()) {
-      const std::size_t comma = val_sv.find(',', pos);
-      const std::size_t end = (comma == std::string_view::npos) ? val_sv.size() : comma;
-      const std::string_view ip_sv = val_sv.substr(pos, end - pos);
-      if (ip_sv.empty() || ip_sv.size() >= ip_cstr.size() || w + 16U > param.data.size()) {
-        return std::unexpected(
-            Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "invalid SVCB/HTTPS ipv6hint"});
-      }
-      std::memcpy(ip_cstr.data(), ip_sv.data(), ip_sv.size());
-      ip_cstr[ip_sv.size()] = '\0';
-      if (::inet_pton(AF_INET6, ip_cstr.data(), param.data.data() + w) != 1) {
-        return std::unexpected(
-            Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "invalid SVCB/HTTPS ipv6hint IP"});
-      }
-      w += 16U;
-      if (comma == std::string_view::npos) {
-        break;
-      }
-      pos = comma + 1;
-    }
-    param.len = static_cast<std::uint16_t>(w);
-    return param;
-  }
-
-  if (*key_id == 0U) { // mandatory
-    std::array<std::uint16_t, 16> keys{};
-    std::size_t count = 0;
-    std::size_t pos = 0;
-    while (pos <= val_sv.size()) {
-      const std::size_t comma = val_sv.find(',', pos);
-      const std::size_t end = (comma == std::string_view::npos) ? val_sv.size() : comma;
-      const auto sub_id = svcb_param_key_id(val_sv.substr(pos, end - pos));
-      if (!sub_id.has_value() || count >= keys.size()) {
-        return std::unexpected(
-            Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "invalid SVCB/HTTPS mandatory"});
-      }
-      keys[count++] = *sub_id;
-      if (comma == std::string_view::npos) {
-        break;
-      }
-      pos = comma + 1;
-    }
-    std::sort(keys.begin(), keys.begin() + static_cast<std::ptrdiff_t>(count));
-    for (std::size_t i = 0; i < count; ++i) {
-      write_u16_be(param.data, i * 2U, keys[i]);
-    }
-    param.len = static_cast<std::uint16_t>(count * 2U);
-    return param;
-  }
-
-  // Generic keyN / opaque value
-  if (val_sv.size() > param.data.size()) {
-    return std::unexpected(
-        Error{.code = ErrorCode::ResourceExhausted, .sys_errno = 0, .message = "SVCB/HTTPS param value too large"});
-  }
-  std::memcpy(param.data.data(), val_sv.data(), val_sv.size());
-  param.len = static_cast<std::uint16_t>(val_sv.size());
+  param.len = *encoded_len;
   return param;
 }
 

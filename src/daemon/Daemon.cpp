@@ -132,6 +132,7 @@ start_admin_server(const AdminConfig &admin_cfg, Metrics &metrics, QueryLog &que
       .on_add_list = [&rule_manager](const FilterListConfig &fl) { return rule_manager.add_filter_list(fl); },
       .on_remove_list = [&rule_manager](std::string_view name) { return rule_manager.remove_filter_list(name); },
       .on_check_updates = [&rule_manager] { return rule_manager.check_for_updates(); },
+      .on_clear_cache = [resolver] { return (resolver != nullptr) ? resolver->clear_cache() : std::size_t{0}; },
   });
   if (!admin_res) {
     std::println(stderr, "nxdrop: failed to create AdminServer: {}", admin_res.error().message);

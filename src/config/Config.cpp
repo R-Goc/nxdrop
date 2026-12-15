@@ -173,12 +173,35 @@ namespace NXDROP_TU {
     }
     out.stale_reply_ttl_secs = static_cast<std::uint32_t>(*v);
   }
+  if (const auto v = tbl["min_ttl_secs"].value<std::int64_t>(); v.has_value()) {
+    if (*v < 0) {
+      return std::unexpected(Error{
+          .code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "cache.min_ttl_secs must be non-negative"});
+    }
+    out.min_ttl_secs = static_cast<std::uint32_t>(*v);
+  }
   if (const auto v = tbl["max_ttl_secs"].value<std::int64_t>(); v.has_value()) {
     if (*v <= 0) {
       return std::unexpected(
           Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "cache.max_ttl_secs must be positive"});
     }
     out.max_ttl_secs = static_cast<std::uint32_t>(*v);
+  }
+  if (const auto v = tbl["optimistic"].value<bool>(); v.has_value()) {
+    out.optimistic = *v;
+  }
+  if (const auto v = tbl["optimistic_max_age_secs"].value<std::int64_t>(); v.has_value()) {
+    if (*v < 0) {
+      return std::unexpected(Error{.code = ErrorCode::InvalidArgument,
+                                   .sys_errno = 0,
+                                   .message = "cache.optimistic_max_age_secs must be non-negative"});
+    }
+    out.optimistic_max_age_secs = static_cast<std::uint32_t>(*v);
+  }
+  if (out.max_ttl_secs > 0 && out.min_ttl_secs > out.max_ttl_secs) {
+    return std::unexpected(Error{.code = ErrorCode::InvalidArgument,
+                                 .sys_errno = 0,
+                                 .message = "cache.min_ttl_secs must not exceed cache.max_ttl_secs"});
   }
   return {};
 }
@@ -459,7 +482,10 @@ namespace NXDROP_TU {
   out += std::format("max_entries_per_shard = {}\n", cfg.cache.max_entries_per_shard);
   out += std::format("stale_grace_secs = {}\n", cfg.cache.stale_grace_secs);
   out += std::format("stale_reply_ttl_secs = {}\n", cfg.cache.stale_reply_ttl_secs);
+  out += std::format("min_ttl_secs = {}\n", cfg.cache.min_ttl_secs);
   out += std::format("max_ttl_secs = {}\n", cfg.cache.max_ttl_secs);
+  out += std::format("optimistic = {}\n", cfg.cache.optimistic ? "true" : "false");
+  out += std::format("optimistic_max_age_secs = {}\n", cfg.cache.optimistic_max_age_secs);
 
   out += "\n[rules]\n";
   out += std::format("update_interval_secs = {}\n", cfg.rules.update_interval_secs);
@@ -787,7 +813,7 @@ std::string format_config_json(const NxdropConfig &cfg, std::string_view config_
   const std::string redacted_toml = NXDROP_TU::serialize_config_to_toml_impl(cfg, true);
 
   return std::format(
-      R"({{"config_path":"{}","writable":{},"server":{{"listen_udp":"{}","workers":{},"reuse_port":{},"block_mode":"{}","tls_cert":"{}","tls_key":"{}","listen_tcp":"{}","listen_dot":"{}","listen_doh":"{}","listen_doq":"{}","listen_doh3":"{}"}},"upstreams":{{"policy":"{}","timeout_ms":{},"servers":{},"conditional":{}}},"cache":{{"shard_count":{},"max_entries_per_shard":{},"stale_grace_secs":{},"stale_reply_ttl_secs":{},"max_ttl_secs":{}}},"rules":{{"update_interval_secs":{},"lists_dir":"{}","dhcp_leases_path":"{}","custom_rules":{},"lists":{}}},"clients":{},"admin":{{"enabled":{},"listen":"{}","auth_token_set":{},"query_log_path":"{}","query_log_flush_secs":{},"query_log_compress":{},"query_log_max_bytes":{},"query_log_retention_days":{}}},"toml":"{}"}})",
+      R"({{"config_path":"{}","writable":{},"server":{{"listen_udp":"{}","workers":{},"reuse_port":{},"block_mode":"{}","tls_cert":"{}","tls_key":"{}","listen_tcp":"{}","listen_dot":"{}","listen_doh":"{}","listen_doq":"{}","listen_doh3":"{}"}},"upstreams":{{"policy":"{}","timeout_ms":{},"servers":{},"conditional":{}}},"cache":{{"shard_count":{},"max_entries_per_shard":{},"stale_grace_secs":{},"stale_reply_ttl_secs":{},"min_ttl_secs":{},"max_ttl_secs":{},"optimistic":{},"optimistic_max_age_secs":{}}},"rules":{{"update_interval_secs":{},"lists_dir":"{}","dhcp_leases_path":"{}","custom_rules":{},"lists":{}}},"clients":{},"admin":{{"enabled":{},"listen":"{}","auth_token_set":{},"query_log_path":"{}","query_log_flush_secs":{},"query_log_compress":{},"query_log_max_bytes":{},"query_log_retention_days":{}}},"toml":"{}"}})",
       escape_json_string(config_path), writable ? "true" : "false", escape_json_string(cfg.server.listen_udp),
       cfg.server.workers, cfg.server.reuse_port ? "true" : "false", block_mode_name(cfg.server.block_mode),
       escape_json_string(cfg.server.tls_cert), escape_json_string(cfg.server.tls_key),
@@ -796,7 +822,8 @@ std::string format_config_json(const NxdropConfig &cfg, std::string_view config_
       escape_json_string(cfg.server.listen_doh3), upstream_policy_name(cfg.upstreams.policy), cfg.upstreams.timeout_ms,
       NXDROP_TU::format_json_endpoint_array(cfg.upstreams.servers), cond_json, cfg.cache.shard_count,
       cfg.cache.max_entries_per_shard, cfg.cache.stale_grace_secs, cfg.cache.stale_reply_ttl_secs,
-      cfg.cache.max_ttl_secs, cfg.rules.update_interval_secs, escape_json_string(cfg.rules.lists_dir),
+      cfg.cache.min_ttl_secs, cfg.cache.max_ttl_secs, cfg.cache.optimistic ? "true" : "false",
+      cfg.cache.optimistic_max_age_secs, cfg.rules.update_interval_secs, escape_json_string(cfg.rules.lists_dir),
       escape_json_string(cfg.rules.dhcp_leases_path), NXDROP_TU::format_json_string_array(cfg.rules.custom_rules),
       lists_json, clients_json, cfg.admin.enabled ? "true" : "false", escape_json_string(cfg.admin.listen),
       !cfg.admin.auth_token.empty() ? "true" : "false", escape_json_string(cfg.admin.query_log_path),

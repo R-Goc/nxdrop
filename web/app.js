@@ -736,7 +736,13 @@
     lines.push('max_entries_per_shard = ' + Math.max(1, Number(ca.max_entries_per_shard || 1024)));
     lines.push('stale_grace_secs = ' + Math.max(0, Number(ca.stale_grace_secs || 0)));
     lines.push('stale_reply_ttl_secs = ' + Math.max(0, Number(ca.stale_reply_ttl_secs || 0)));
+    lines.push('min_ttl_secs = ' + Math.max(0, Number(ca.min_ttl_secs || 0)));
     lines.push('max_ttl_secs = ' + Math.max(1, Number(ca.max_ttl_secs || 86400)));
+    lines.push('optimistic = ' + (ca.optimistic ? 'true' : 'false'));
+    const optMaxAge = (ca.optimistic_max_age_secs === undefined || ca.optimistic_max_age_secs === null)
+      ? 86400
+      : Math.max(0, Number(ca.optimistic_max_age_secs));
+    lines.push('optimistic_max_age_secs = ' + optMaxAge);
 
     const r = cfg.rules || {};
     lines.push('');
@@ -872,7 +878,10 @@
     $('cfg_cache_entries').value = ca.max_entries_per_shard ?? 1024;
     $('cfg_cache_stale_grace').value = ca.stale_grace_secs ?? 30;
     $('cfg_cache_stale_ttl').value = ca.stale_reply_ttl_secs ?? 5;
+    $('cfg_cache_min_ttl').value = ca.min_ttl_secs ?? 0;
     $('cfg_cache_max_ttl').value = ca.max_ttl_secs ?? 86400;
+    $('cfg_cache_optimistic').checked = Boolean(ca.optimistic);
+    $('cfg_cache_optimistic_max_age').value = ca.optimistic_max_age_secs ?? 86400;
 
     const r = data.rules || {};
     $('cfg_rules_update_interval').value = r.update_interval_secs ?? 3600;
@@ -960,7 +969,12 @@
         max_entries_per_shard: Number($('cfg_cache_entries').value || 1024),
         stale_grace_secs: Number($('cfg_cache_stale_grace').value || 0),
         stale_reply_ttl_secs: Number($('cfg_cache_stale_ttl').value || 0),
-        max_ttl_secs: Number($('cfg_cache_max_ttl').value || 86400)
+        min_ttl_secs: Math.max(0, Number($('cfg_cache_min_ttl').value || 0)),
+        max_ttl_secs: Number($('cfg_cache_max_ttl').value || 86400),
+        optimistic: $('cfg_cache_optimistic').checked,
+        optimistic_max_age_secs: $('cfg_cache_optimistic_max_age').value === ''
+          ? 86400
+          : Math.max(0, Number($('cfg_cache_optimistic_max_age').value))
       },
       rules: {
         update_interval_secs: $('cfg_rules_update_interval').value === ''
@@ -1063,6 +1077,27 @@
     }
   }
 
+  async function clearCache(btn) {
+    const origText = btn ? btn.textContent : '';
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = 'Clearing...';
+    }
+    try {
+      const r = await apiJson('/api/cache/clear', 'POST', {});
+      const removed = Number(r.entries_removed || 0);
+      showToast('Cleared DNS cache (' + fmtNum(removed) + ' entries removed)', 'ok');
+      if (state.tab === 'dashboard') refreshDashboard();
+    } catch (err) {
+      if (err.status !== 401) showToast('Clear cache failed: ' + err.message, 'err');
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = origText;
+      }
+    }
+  }
+
   // --- Event wiring ---
   function initEvents() {
     $('themeToggleBtn').addEventListener('click', toggleTheme);
@@ -1121,6 +1156,9 @@
         if (err.status !== 401) showToast('Failed to set policy: ' + err.message, 'err');
       }
     });
+
+    $('clearCacheBtn').addEventListener('click', () => clearCache($('clearCacheBtn')));
+    $('cfgClearCacheBtn').addEventListener('click', () => clearCache($('cfgClearCacheBtn')));
 
     // Delegated quick block/allow, custom rule delete, and filter list install/remove
     document.addEventListener('click', (ev) => {

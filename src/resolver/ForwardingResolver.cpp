@@ -297,6 +297,14 @@ UpstreamPolicy ForwardingResolver::policy() const noexcept {
 
 ConnectionPoolStats ForwardingResolver::connection_pool_stats() const noexcept { return impl_->conn_pool.stats(); }
 
+std::size_t ForwardingResolver::cache_size() const noexcept { return impl_->cache.size(); }
+
+std::size_t ForwardingResolver::clear_cache() noexcept {
+  const std::size_t before = impl_->cache.size();
+  impl_->cache.clear();
+  return before;
+}
+
 std::vector<UpstreamHealthSnapshot> ForwardingResolver::upstream_health() const {
   const NXDROP_TU::UpstreamPool &pool = *impl_->default_pool;
   std::vector<UpstreamHealthSnapshot> out;
@@ -332,6 +340,7 @@ Result<CachedResolveResult> ForwardingResolver::try_resolve_cached(const DnsQues
         .bytes_written = lookup_res->bytes_written,
         .ttl = lookup_res->remaining_ttl,
         .stale_hit = (lookup_res->status == CacheLookupStatus::StaleHit),
+        .needs_refresh = lookup_res->needs_refresh,
     };
   }
   return std::unexpected(Error{.code = ErrorCode::NotFound, .sys_errno = 0, .message = "cache miss"});
@@ -350,18 +359,21 @@ Task<Result<DnsResponse>> ForwardingResolver::resolve(DnsQueryView query) {
       .dnssec_ok = question.dnssec_ok,
   };
 
-  std::array<std::byte, NXDROP_TU::kMaxCachedDnsPacketSize> cached_buf{};
-  const auto now = DnsCache::Clock::now();
-  const auto lookup_res = impl_->cache.lookup(cache_key, now, cached_buf, question.id);
-  if (lookup_res && lookup_res->status != CacheLookupStatus::Miss) {
-    std::vector<std::byte> wire(cached_buf.begin(),
-                                cached_buf.begin() + static_cast<std::ptrdiff_t>(lookup_res->bytes_written));
-    co_return DnsResponse{
-        .wire = std::move(wire),
-        .ttl = lookup_res->remaining_ttl,
-        .from_cache = true,
-        .stale_hit = (lookup_res->status == CacheLookupStatus::StaleHit),
-    };
+  if (!query.bypass_cache) {
+    std::array<std::byte, NXDROP_TU::kMaxCachedDnsPacketSize> cached_buf{};
+    const auto now = DnsCache::Clock::now();
+    const auto lookup_res = impl_->cache.lookup(cache_key, now, cached_buf, question.id);
+    if (lookup_res && lookup_res->status != CacheLookupStatus::Miss) {
+      std::vector<std::byte> wire(cached_buf.begin(),
+                                  cached_buf.begin() + static_cast<std::ptrdiff_t>(lookup_res->bytes_written));
+      co_return DnsResponse{
+          .wire = std::move(wire),
+          .ttl = lookup_res->remaining_ttl,
+          .from_cache = true,
+          .stale_hit = (lookup_res->status == CacheLookupStatus::StaleHit),
+          .needs_refresh = lookup_res->needs_refresh,
+      };
+    }
   }
 
   NXDROP_TU::UpstreamPool &pool = impl_->select_pool(question.qname());

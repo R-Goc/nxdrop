@@ -2412,3 +2412,86 @@ TEST_CASE("AdminServer GET /api/querylog supports persistent disk search, filter
 
   admin.stop();
 }
+
+TEST_CASE("Config round-trips cache min_ttl_secs, optimistic, and optimistic_max_age_secs and validates bounds",
+          "[config][cache]") {
+  constexpr std::string_view kToml = R"(
+[cache]
+shard_count = 8
+max_entries_per_shard = 256
+stale_grace_secs = 20
+stale_reply_ttl_secs = 3
+min_ttl_secs = 60
+max_ttl_secs = 3600
+optimistic = true
+optimistic_max_age_secs = 43200
+)";
+
+  const auto cfg = nxdrop::load_config_from_string(kToml);
+  REQUIRE(cfg.has_value());
+  CHECK(cfg->cache.min_ttl_secs == 60U);
+  CHECK(cfg->cache.max_ttl_secs == 3600U);
+  CHECK(cfg->cache.optimistic);
+  CHECK(cfg->cache.optimistic_max_age_secs == 43200U);
+
+  const std::string serialized = nxdrop::serialize_config_to_toml(*cfg);
+  const auto roundtrip = nxdrop::load_config_from_string(serialized);
+  REQUIRE(roundtrip.has_value());
+  CHECK(roundtrip->cache == cfg->cache);
+
+  const std::string json = nxdrop::format_config_json(*cfg, "/etc/nxdrop/config.toml", true);
+  CHECK(json.contains(R"("min_ttl_secs":60)"));
+  CHECK(json.contains(R"("optimistic":true)"));
+  CHECK(json.contains(R"("optimistic_max_age_secs":43200)"));
+
+  CHECK_FALSE(nxdrop::load_config_from_string("[cache]\nmin_ttl_secs = -1\n").has_value());
+  CHECK_FALSE(nxdrop::load_config_from_string("[cache]\noptimistic_max_age_secs = -1\n").has_value());
+  CHECK_FALSE(nxdrop::load_config_from_string("[cache]\nmin_ttl_secs = 500\nmax_ttl_secs = 100\n").has_value());
+}
+
+TEST_CASE("AdminServer POST /api/cache/clear clears cache and enforces auth", "[admin][cache]") {
+  std::size_t fake_entries = 42;
+  auto admin_res = nxdrop::AdminServer::create(nxdrop::AdminServerConfig{
+      .listen_host = "127.0.0.1",
+      .listen_port = 0,
+      .auth_token = "cache-tok",
+      .on_clear_cache = [&fake_entries] -> std::size_t {
+        const std::size_t n = fake_entries;
+        fake_entries = 0;
+        return n;
+      },
+  });
+  REQUIRE(admin_res.has_value());
+  auto &admin = **admin_res;
+  REQUIRE(admin.start().has_value());
+
+  httplib::Client cli("127.0.0.1", admin.bound_port());
+  const httplib::Headers auth_hdr{{"Authorization", "Bearer cache-tok"}};
+
+  // Unauthenticated request rejected with 401.
+  const auto unauth = cli.Post("/api/cache/clear", "{}", "application/json");
+  REQUIRE(unauth != nullptr);
+  CHECK(unauth->status == 401);
+  CHECK(fake_entries == 42);
+
+  // Wrong Content-Type rejected with 415.
+  const auto wrong_ct = cli.Post("/api/cache/clear", auth_hdr, "{}", "text/plain");
+  REQUIRE(wrong_ct != nullptr);
+  CHECK(wrong_ct->status == 415);
+  CHECK(fake_entries == 42);
+
+  // Authenticated JSON POST clears cache and reports removed count.
+  const auto cleared1 = cli.Post("/api/cache/clear", auth_hdr, "{}", "application/json");
+  REQUIRE(cleared1 != nullptr);
+  CHECK(cleared1->status == 200);
+  CHECK(cleared1->body == R"({"cleared":true,"entries_removed":42})");
+  CHECK(fake_entries == 0);
+
+  // Second clear reports 0 entries removed.
+  const auto cleared2 = cli.Post("/api/cache/clear", auth_hdr, "{}", "application/json");
+  REQUIRE(cleared2 != nullptr);
+  CHECK(cleared2->status == 200);
+  CHECK(cleared2->body == R"({"cleared":true,"entries_removed":0})");
+
+  admin.stop();
+}
