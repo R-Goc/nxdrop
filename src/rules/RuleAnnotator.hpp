@@ -26,7 +26,7 @@ struct RuleAnnotatorConfig {
   std::size_t num_sets{64};
   std::uint32_t max_line_bytes{512};
   std::uint32_t batch_buffer_count{64};
-  IoBackendConfig io_config{};
+  IoBackendConfig io_config{.sq_entries = 64, .cq_entries = 128};
 };
 
 class RuleAnnotator {

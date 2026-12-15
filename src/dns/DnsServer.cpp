@@ -108,7 +108,8 @@ Result<std::unique_ptr<DnsServer>> DnsServer::create(const DnsServerConfig &conf
 
   const std::uint32_t effective_batch = std::max<std::uint32_t>(16U, config.batch_size);
   IoBackendConfig io_cfg = config.io_config;
-  io_cfg.queue_depth = std::max<std::uint32_t>(io_cfg.queue_depth, effective_batch * 4U);
+  io_cfg.sq_entries = std::max<std::uint32_t>({io_cfg.sq_entries, kDefaultIoSqEntries, effective_batch * 4U});
+  io_cfg.cq_entries = std::max<std::uint32_t>(io_cfg.cq_entries, kDefaultIoCqEntries);
   io_cfg.batch_size = effective_batch;
 
   auto backend_res = select_io_backend(io_cfg);
@@ -119,7 +120,7 @@ Result<std::unique_ptr<DnsServer>> DnsServer::create(const DnsServerConfig &conf
   }
   const IoBackend backend = *backend_res;
 
-  const std::uint32_t effective_buf_count = std::max<std::uint32_t>(config.buffer_count, (effective_batch * 2U) + 16U);
+  const auto effective_buf_count = std::max<std::uint32_t>({config.buffer_count, 512U, (effective_batch * 4U) + 16U});
   auto pool_res = BufferPool::create(effective_buf_count, config.buffer_size);
   if (!pool_res) {
     backend.destroy(backend.ctx);
@@ -204,7 +205,7 @@ Result<std::unique_ptr<DnsServer>> DnsServer::create(const DnsServerConfig &conf
 
   if (backend.decode_multishot_recv != nullptr && backend.register_buf_ring != nullptr &&
       backend.submit_recv_multishot != nullptr && backend.return_buf != nullptr) {
-    const std::uint32_t ring_count = std::bit_ceil(std::max<std::uint32_t>(256U, effective_batch * 4U));
+    const std::uint32_t ring_count = std::bit_ceil(std::max<std::uint32_t>(1024U, effective_batch * 8U));
     constexpr std::uint32_t kRingBufSize = 4096U;
     server->recv_ring_storage_.resize(static_cast<std::size_t>(ring_count) * kRingBufSize);
     if (const auto reg_ring = backend.register_buf_ring(backend.ctx, kRecvBufGroupId, server->recv_ring_storage_,

@@ -3,6 +3,7 @@
 #ifdef NXDROP_HAS_LIBURING
 
 #include <algorithm>
+#include <bit>
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
@@ -617,18 +618,32 @@ void uring_destroy(void *raw_ctx) {
 } // namespace
 
 Result<IoBackend> try_create_io_uring_backend(const IoBackendConfig &config) {
-  const std::uint32_t queue_depth = (config.queue_depth > 0) ? config.queue_depth : kDefaultIoQueueDepth;
+  const std::uint32_t sq_entries =
+      std::bit_ceil(std::max<std::uint32_t>(16U, (config.sq_entries > 0) ? config.sq_entries : kDefaultIoSqEntries));
+  const std::uint32_t cq_entries = std::bit_ceil(
+      std::max<std::uint32_t>(sq_entries * 2U, (config.cq_entries > 0) ? config.cq_entries : kDefaultIoCqEntries));
 
   auto *ctx = new IoUringContext();
   io_uring_params params{};
-  params.flags = IORING_SETUP_R_DISABLED | IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN;
-  int rc = io_uring_queue_init_params(queue_depth, &ctx->ring, &params);
+  params.flags =
+      IORING_SETUP_R_DISABLED | IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_CQSIZE;
+  params.cq_entries = cq_entries;
+  int rc = io_uring_queue_init_params(sq_entries, &ctx->ring, &params);
   if (rc == 0) {
     ctx->ring_disabled = true;
   } else {
-    rc = io_uring_queue_init(queue_depth, &ctx->ring, IORING_SETUP_COOP_TASKRUN);
+    params = {};
+    params.flags = IORING_SETUP_COOP_TASKRUN | IORING_SETUP_CQSIZE;
+    params.cq_entries = cq_entries;
+    rc = io_uring_queue_init_params(sq_entries, &ctx->ring, &params);
     if (rc < 0) {
-      rc = io_uring_queue_init(queue_depth, &ctx->ring, 0);
+      params = {};
+      params.flags = IORING_SETUP_CQSIZE;
+      params.cq_entries = cq_entries;
+      rc = io_uring_queue_init_params(sq_entries, &ctx->ring, &params);
+    }
+    if (rc < 0) {
+      rc = io_uring_queue_init(sq_entries, &ctx->ring, 0);
     }
   }
   if (rc < 0) {
@@ -643,7 +658,7 @@ Result<IoBackend> try_create_io_uring_backend(const IoBackendConfig &config) {
   }
 #endif
 
-  const std::size_t max_op_slots = std::max<std::size_t>(1024U, static_cast<std::size_t>(queue_depth) * 2U);
+  const std::size_t max_op_slots = std::max<std::size_t>(1024U, static_cast<std::size_t>(sq_entries) * 2U);
   ctx->op_slots.resize(max_op_slots);
   ctx->free_op_slots.resize(max_op_slots);
   for (std::size_t i = 0; i < max_op_slots; ++i) {

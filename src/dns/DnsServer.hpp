@@ -28,7 +28,7 @@ struct DnsServerConfig {
   bool reuse_port{true};
   BlockMode block_mode{BlockMode::NullIp};
   IoBackendConfig io_config{};
-  std::uint32_t buffer_count{64};
+  std::uint32_t buffer_count{512};
   std::uint32_t buffer_size{4096};
   std::uint32_t batch_size{64};
   std::vector<EncryptedListenerConfig> encrypted_listeners{}; // NOLINT(readability-redundant-member-init)

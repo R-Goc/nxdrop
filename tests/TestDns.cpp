@@ -469,7 +469,7 @@ TEST_CASE("End-to-end localhost UDP forwarding, caching, DNSSEC AD passthrough, 
           .bind_addr = *lo_zero,
           .reuse_port = true,
           .block_mode = BlockMode::NullIp,
-          .io_config = IoBackendConfig{.queue_depth = 64, .prefer_io_uring = true},
+          .io_config = IoBackendConfig{.sq_entries = 64, .cq_entries = 128, .prefer_io_uring = true},
       },
       *resolver_res, &rule_store);
   REQUIRE(server_res.has_value());
@@ -680,7 +680,7 @@ TEST_CASE("End-to-end UDP DnsServer serves $dnsrewrite rules for A, AAAA, CNAME,
           .bind_addr = *lo_zero,
           .reuse_port = false,
           .block_mode = BlockMode::NullIp,
-          .io_config = IoBackendConfig{.queue_depth = 64, .prefer_io_uring = false},
+          .io_config = IoBackendConfig{.sq_entries = 64, .cq_entries = 128, .prefer_io_uring = false},
       },
       *resolver_res, &rule_store);
   REQUIRE(server_res.has_value());

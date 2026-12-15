@@ -1,5 +1,6 @@
 #pragma once
 
+#include <bit>
 #include <common/Result.hpp>
 #include <compare>
 #include <cstddef>
@@ -48,17 +49,20 @@ struct Completion {
 };
 
 inline constexpr std::uint32_t kIoBackendMaxFiles = 1024;
-inline constexpr std::uint32_t kDefaultIoQueueDepth = 256;
+inline constexpr std::uint32_t kDefaultIoSqEntries = 512;
+inline constexpr std::uint32_t kDefaultIoCqEntries = 4096;
 inline constexpr std::uint32_t kDefaultIoBatchSize = 64;
 inline constexpr std::uint32_t kEpollDiskIoThreads = 2;
 
 static_assert(kIoBackendMaxFiles > 0);
-static_assert(kDefaultIoQueueDepth > 0);
+static_assert(kDefaultIoSqEntries > 0 && std::has_single_bit(kDefaultIoSqEntries));
+static_assert(kDefaultIoCqEntries >= kDefaultIoSqEntries && std::has_single_bit(kDefaultIoCqEntries));
 static_assert(kDefaultIoBatchSize > 0);
 static_assert(kEpollDiskIoThreads > 0);
 
 struct IoBackendConfig {
-  std::uint32_t queue_depth{kDefaultIoQueueDepth};
+  std::uint32_t sq_entries{kDefaultIoSqEntries};
+  std::uint32_t cq_entries{kDefaultIoCqEntries};
   std::uint32_t batch_size{kDefaultIoBatchSize};
   bool prefer_io_uring{true};
 };

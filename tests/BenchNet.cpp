@@ -831,8 +831,9 @@ void run_for_backend(bool prefer_io_uring, const BenchConfig &cfg, std::uint16_t
     scfg.bind_addr = (i == 0) ? *loopback : *nxdrop::SocketAddr::from_ipv4("127.0.0.1", udp_port);
     scfg.reuse_port = true;
     scfg.io_config.prefer_io_uring = prefer_io_uring;
-    scfg.io_config.queue_depth = std::max<std::uint32_t>(512U, cfg.batch_size * 4U);
-    scfg.buffer_count = std::max<std::uint32_t>(256U, (cfg.batch_size * 2U) + 16U);
+    scfg.io_config.sq_entries = std::max<std::uint32_t>(nxdrop::kDefaultIoSqEntries, cfg.batch_size * 4U);
+    scfg.io_config.cq_entries = nxdrop::kDefaultIoCqEntries;
+    scfg.buffer_count = std::max<std::uint32_t>(512U, (cfg.batch_size * 4U) + 16U);
     scfg.batch_size = cfg.batch_size;
     scfg.metrics = &metrics;
     scfg.query_log = cfg.query_log ? &query_log : nullptr;
