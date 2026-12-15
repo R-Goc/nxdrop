@@ -754,3 +754,247 @@ TEST_CASE("End-to-end UDP DnsServer serves $dnsrewrite rules for A, AAAA, CNAME,
   server->stop();
   server_thread.join();
 }
+
+TEST_CASE("build_rewrite_response synthesizes PTR, MX, HTTPS, SVCB, and multi-record A answers", "[dns][rewrite]") {
+  std::array<std::byte, 1024> out{};
+
+  SECTION("PTR rewrite") {
+    const auto qwire = NXDROP_TU::make_query(0x3001, "1.2.0.192.in-addr.arpa", kDnsTypePtr);
+    DnsQuestion q{};
+    REQUIRE(parse_dns_query(qwire, q).has_value());
+
+    const DnsRewriteSpec spec{.rcode = kDnsRcodeNoError, .rrtype = kDnsTypePtr, .value = "host.example.test"};
+    const auto built = build_rewrite_response(qwire, q, spec, out);
+    REQUIRE(built.has_value());
+    const auto resp = std::span<const std::byte>(out.data(), *built);
+
+    DnsHeader hdr{};
+    REQUIRE(parse_dns_header(resp, hdr).has_value());
+    REQUIRE(hdr.ancount == 1);
+    const std::size_t rr_off = q.question_end_offset;
+    REQUIRE(std::to_integer<std::uint8_t>(resp[rr_off + 2]) == 0);
+    REQUIRE(std::to_integer<std::uint8_t>(resp[rr_off + 3]) == kDnsTypePtr);
+    // RDATA begins with label "host" (length 4)
+    REQUIRE(std::to_integer<std::uint8_t>(resp[rr_off + 12]) == 4U);
+  }
+
+  SECTION("MX rewrite") {
+    const auto qwire = NXDROP_TU::make_query(0x3002, "example.test", kDnsTypeMx);
+    DnsQuestion q{};
+    REQUIRE(parse_dns_query(qwire, q).has_value());
+
+    const DnsRewriteSpec spec{.rcode = kDnsRcodeNoError, .rrtype = kDnsTypeMx, .value = "10 mail.example.test"};
+    const auto built = build_rewrite_response(qwire, q, spec, out);
+    REQUIRE(built.has_value());
+    const auto resp = std::span<const std::byte>(out.data(), *built);
+
+    DnsHeader hdr{};
+    REQUIRE(parse_dns_header(resp, hdr).has_value());
+    REQUIRE(hdr.ancount == 1);
+    const std::size_t rdata_off = q.question_end_offset + 12U;
+    // Preference = 10 big-endian
+    REQUIRE(std::to_integer<std::uint8_t>(resp[rdata_off]) == 0);
+    REQUIRE(std::to_integer<std::uint8_t>(resp[rdata_off + 1]) == 10);
+    // Target starts with label "mail" (length 4)
+    REQUIRE(std::to_integer<std::uint8_t>(resp[rdata_off + 2]) == 4U);
+  }
+
+  SECTION("HTTPS rewrite with params") {
+    const auto qwire = NXDROP_TU::make_query(0x3003, "svc.example.test", kDnsTypeHttps);
+    DnsQuestion q{};
+    REQUIRE(parse_dns_query(qwire, q).has_value());
+
+    const DnsRewriteSpec spec{
+        .rcode = kDnsRcodeNoError, .rrtype = kDnsTypeHttps, .value = "1 . port=8443 alpn=h2,h3 ipv4hint=192.0.2.1"};
+    const auto built = build_rewrite_response(qwire, q, spec, out);
+    REQUIRE(built.has_value());
+    const auto resp = std::span<const std::byte>(out.data(), *built);
+
+    DnsHeader hdr{};
+    REQUIRE(parse_dns_header(resp, hdr).has_value());
+    REQUIRE(hdr.ancount == 1);
+    const std::size_t rdata_off = q.question_end_offset + 12U;
+    // SvcPriority = 1, TargetName = "." (0x00)
+    REQUIRE(std::to_integer<std::uint8_t>(resp[rdata_off]) == 0);
+    REQUIRE(std::to_integer<std::uint8_t>(resp[rdata_off + 1]) == 1);
+    REQUIRE(std::to_integer<std::uint8_t>(resp[rdata_off + 2]) == 0);
+    // First sorted SvcParam key must be alpn (1), even though port appeared first in text
+    REQUIRE(std::to_integer<std::uint8_t>(resp[rdata_off + 3]) == 0);
+    REQUIRE(std::to_integer<std::uint8_t>(resp[rdata_off + 4]) == 1);
+  }
+
+  SECTION("SVCB alias mode rewrite") {
+    const auto qwire = NXDROP_TU::make_query(0x3004, "alias.example.test", kDnsTypeSvcb);
+    DnsQuestion q{};
+    REQUIRE(parse_dns_query(qwire, q).has_value());
+
+    const DnsRewriteSpec spec{.rcode = kDnsRcodeNoError, .rrtype = kDnsTypeSvcb, .value = "0 target.example.test"};
+    const auto built = build_rewrite_response(qwire, q, spec, out);
+    REQUIRE(built.has_value());
+    const auto resp = std::span<const std::byte>(out.data(), *built);
+
+    DnsHeader hdr{};
+    REQUIRE(parse_dns_header(resp, hdr).has_value());
+    REQUIRE(hdr.ancount == 1);
+    const std::size_t rdata_off = q.question_end_offset + 12U;
+    REQUIRE(std::to_integer<std::uint8_t>(resp[rdata_off]) == 0);
+    REQUIRE(std::to_integer<std::uint8_t>(resp[rdata_off + 1]) == 0);
+    REQUIRE(std::to_integer<std::uint8_t>(resp[rdata_off + 2]) == 6U); // "target"
+  }
+
+  SECTION("Multi-record A rewrite merges both specs into one response") {
+    const auto qwire = NXDROP_TU::make_query(0x3005, "nas.lan", kDnsTypeA);
+    DnsQuestion q{};
+    REQUIRE(parse_dns_query(qwire, q).has_value());
+
+    const std::array<DnsRewriteSpec, 2> specs = {
+        DnsRewriteSpec{.rcode = kDnsRcodeNoError, .rrtype = kDnsTypeA, .value = "192.168.1.50"},
+        DnsRewriteSpec{.rcode = kDnsRcodeNoError, .rrtype = kDnsTypeA, .value = "192.168.1.51"},
+    };
+    const auto built = build_rewrite_response(qwire, q, specs, out);
+    REQUIRE(built.has_value());
+    const auto resp = std::span<const std::byte>(out.data(), *built);
+
+    DnsHeader hdr{};
+    REQUIRE(parse_dns_header(resp, hdr).has_value());
+    REQUIRE(hdr.ancount == 2);
+
+    std::vector<std::string> ips;
+    REQUIRE(extract_answer_ips(resp, ips).has_value());
+    REQUIRE(ips == std::vector<std::string>{"192.168.1.50", "192.168.1.51"});
+  }
+}
+
+TEST_CASE("extract_answer_ips extracts A and AAAA addresses and rejects truncated packets", "[dns][ip]") {
+  std::array<std::byte, 512> out{};
+
+  const auto qwire_v6 = NXDROP_TU::make_query(0x3101, "v6.test", kDnsTypeAaaa);
+  DnsQuestion q6{};
+  REQUIRE(parse_dns_query(qwire_v6, q6).has_value());
+  const DnsRewriteSpec spec6{.rcode = kDnsRcodeNoError, .rrtype = kDnsTypeAaaa, .value = "2001:db8::42"};
+  const auto built6 = build_rewrite_response(qwire_v6, q6, spec6, out);
+  REQUIRE(built6.has_value());
+
+  std::vector<std::string> ips;
+  REQUIRE(extract_answer_ips(std::span<const std::byte>(out.data(), *built6), ips).has_value());
+  REQUIRE(ips == std::vector<std::string>{"2001:db8::42"});
+
+  // Truncated packet must return error.
+  std::vector<std::string> bad_ips;
+  REQUIRE_FALSE(extract_answer_ips(std::span<const std::byte>(out.data(), *built6 - 4U), bad_ips).has_value());
+}
+
+TEST_CASE("End-to-end UDP DnsServer blocks answer IPs on miss and cache hit and serves multi-rewrite answers",
+          "[dns][ip-block][rewrite][e2e]") {
+  const auto lo_zero = SocketAddr::from_ipv4("127.0.0.1", 0);
+  REQUIRE(lo_zero.has_value());
+  auto upstream_fd_res = create_udp_socket(*lo_zero, false);
+  REQUIRE(upstream_fd_res.has_value());
+  const int upstream_fd = *upstream_fd_res;
+  const auto upstream_addr_res = get_bound_addr(upstream_fd);
+  REQUIRE(upstream_addr_res.has_value());
+  const SocketAddr upstream_addr = *upstream_addr_res;
+
+  std::atomic<bool> upstream_stop{false};
+  std::thread upstream_thread([&] {
+    std::array<std::byte, 4096> buf{};
+    while (!upstream_stop.load(std::memory_order_relaxed)) {
+      pollfd pfd{};
+      pfd.fd = upstream_fd;
+      pfd.events = POLLIN;
+      if (::poll(&pfd, 1, 20) <= 0) {
+        continue;
+      }
+      SocketAddr client{};
+      client.len = sizeof(client.storage);
+      const ssize_t n = ::recvfrom(upstream_fd, buf.data(), buf.size(), 0, client.raw(), &client.len);
+      if (n <= 0) {
+        continue;
+      }
+      DnsQuestion q{};
+      if (!parse_dns_query(std::span<const std::byte>(buf.data(), static_cast<std::size_t>(n)), q)) {
+        continue;
+      }
+      const std::array<std::uint8_t, 4> ip = (q.qname() == "evil-ip.example.test")
+                                                 ? std::array<std::uint8_t, 4>{203, 0, 113, 66}
+                                                 : std::array<std::uint8_t, 4>{198, 51, 100, 7};
+      const auto reply = NXDROP_TU::make_a_response(q.id, q.qname(), 120, ip, false, q.has_edns);
+      (void)::sendto(upstream_fd, reply.data(), reply.size(), 0, client.raw(), client.len);
+    }
+  });
+
+  RuleStore rule_store;
+  RuleCompiler compiler;
+  compiler.add_list("||203.0.113.66^\n"
+                    "||198.51.100.7^\n"
+                    "@@||198.51.100.7^\n"
+                    "192.168.1.50 nas.lan\n"
+                    "192.168.1.51 nas.lan\n",
+                    0);
+  rule_store.publish(compiler.build(1));
+
+  auto resolver_res = create_forwarding_resolver(ForwardingResolverConfig{
+      .upstreams = {upstream_addr},
+      .upstream_timeout_ms = 1000,
+      .cache_config = DnsCacheConfig{},
+  });
+  REQUIRE(resolver_res.has_value());
+
+  auto server_res = DnsServer::create(
+      DnsServerConfig{
+          .bind_addr = *lo_zero,
+          .reuse_port = false,
+          .block_mode = BlockMode::NullIp,
+          .io_config = IoBackendConfig{.sq_entries = 64, .cq_entries = 128, .prefer_io_uring = false},
+      },
+      *resolver_res, &rule_store);
+  REQUIRE(server_res.has_value());
+  auto server = std::move(*server_res);
+  const SocketAddr server_addr = server->bound_addr();
+
+  std::thread server_thread([&] { server->run(); });
+
+  // 1. Upstream response resolving to blocked IP 203.0.113.66 is blocked with 0.0.0.0 on miss.
+  {
+    const auto resp =
+        NXDROP_TU::udp_exchange(server_addr, NXDROP_TU::make_query(0x4001, "evil-ip.example.test", kDnsTypeA));
+    std::vector<std::string> ips;
+    REQUIRE(extract_answer_ips(resp, ips).has_value());
+    REQUIRE(ips == std::vector<std::string>{"0.0.0.0"});
+  }
+
+  // 2. Second query for evil-ip.example.test hits cache and is still blocked by answer-IP rule.
+  {
+    const auto resp =
+        NXDROP_TU::udp_exchange(server_addr, NXDROP_TU::make_query(0x4002, "evil-ip.example.test", kDnsTypeA));
+    std::vector<std::string> ips;
+    REQUIRE(extract_answer_ips(resp, ips).has_value());
+    REQUIRE(ips == std::vector<std::string>{"0.0.0.0"});
+  }
+
+  // 3. Response resolving to exempted IP 198.51.100.7 is allowed.
+  {
+    const auto resp =
+        NXDROP_TU::udp_exchange(server_addr, NXDROP_TU::make_query(0x4003, "good-ip.example.test", kDnsTypeA));
+    std::vector<std::string> ips;
+    REQUIRE(extract_answer_ips(resp, ips).has_value());
+    REQUIRE(ips == std::vector<std::string>{"198.51.100.7"});
+  }
+
+  // 4. Multi-record hosts IP rewrite returns both A records in a single DNS answer.
+  {
+    const auto resp = NXDROP_TU::udp_exchange(server_addr, NXDROP_TU::make_query(0x4004, "nas.lan", kDnsTypeA));
+    DnsHeader hdr{};
+    REQUIRE(parse_dns_header(resp, hdr).has_value());
+    REQUIRE(hdr.ancount == 2);
+    std::vector<std::string> ips;
+    REQUIRE(extract_answer_ips(resp, ips).has_value());
+    REQUIRE(ips == std::vector<std::string>{"192.168.1.50", "192.168.1.51"});
+  }
+
+  server->stop();
+  server_thread.join();
+  upstream_stop.store(true, std::memory_order_relaxed);
+  upstream_thread.join();
+  ::close(upstream_fd);
+}

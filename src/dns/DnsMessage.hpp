@@ -20,9 +20,13 @@ inline constexpr std::uint16_t kDnsTypeNs = 2;
 inline constexpr std::uint16_t kDnsTypeCname = 5;
 inline constexpr std::uint16_t kDnsTypeSoa = 6;
 inline constexpr std::uint16_t kDnsTypePtr = 12;
+inline constexpr std::uint16_t kDnsTypeMx = 15;
 inline constexpr std::uint16_t kDnsTypeTxt = 16;
 inline constexpr std::uint16_t kDnsTypeAaaa = 28;
+inline constexpr std::uint16_t kDnsTypeSrv = 33;
 inline constexpr std::uint16_t kDnsTypeOpt = 41;
+inline constexpr std::uint16_t kDnsTypeSvcb = 64;
+inline constexpr std::uint16_t kDnsTypeHttps = 65;
 
 inline constexpr std::uint16_t kDnsClassIn = 1;
 
@@ -94,6 +98,10 @@ struct DnsQuestion {
 [[nodiscard]] Result<std::size_t> build_rewrite_response(std::span<const std::byte> query_wire, const DnsQuestion &q,
                                                          const DnsRewriteSpec &spec, std::span<std::byte> out) noexcept;
 
+[[nodiscard]] Result<std::size_t> build_rewrite_response(std::span<const std::byte> query_wire, const DnsQuestion &q,
+                                                         std::span<const DnsRewriteSpec> specs,
+                                                         std::span<std::byte> out) noexcept;
+
 [[nodiscard]] Result<std::uint32_t> extract_min_ttl(std::span<const std::byte> response_wire) noexcept;
 
 [[nodiscard]] Status rewrite_response_id_and_ttl(std::span<std::byte> wire, std::uint16_t new_id,
@@ -101,5 +109,7 @@ struct DnsQuestion {
                                                  std::optional<std::uint32_t> override_ttl = std::nullopt) noexcept;
 
 [[nodiscard]] Status extract_cname_targets(std::span<const std::byte> response_wire, std::vector<std::string> &out);
+
+[[nodiscard]] Status extract_answer_ips(std::span<const std::byte> response_wire, std::vector<std::string> &out);
 
 } // namespace nxdrop

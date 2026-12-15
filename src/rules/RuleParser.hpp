@@ -44,6 +44,7 @@ struct RuleModifiers {
   std::vector<CtagEntry> ctags;
   std::vector<std::string> denyallow;
   std::optional<DnsRewriteSpec> dnsrewrite;
+  bool hosts_rewrite{false};
 
   [[nodiscard]] bool empty() const noexcept {
     return dnstypes.empty() && clients.empty() && ctags.empty() && denyallow.empty() && !dnsrewrite.has_value();
