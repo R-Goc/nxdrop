@@ -1,18 +1,24 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <common/Result.hpp>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <dns/DnsCache.hpp>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <rules/RuleEngine.hpp>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace nxdrop {
+
+class RuleAnnotator;
 
 struct QueryLogEntry {
   std::int64_t timestamp_ms{0};
@@ -42,6 +48,14 @@ struct QueryLogRecordView {
   bool has_rule_loc{false};
 };
 
+struct QueryLogFlushOptions {
+  std::string path;
+  bool compress{true};
+  std::uint64_t max_bytes{0};
+  std::uint32_t retention_days{30};
+  RuleAnnotator *annotator{nullptr};
+};
+
 [[nodiscard]] constexpr std::string_view match_action_name(MatchAction action) noexcept {
   switch (action) {
   case MatchAction::Allow:
@@ -67,6 +81,8 @@ struct QueryLogRecordView {
 }
 
 [[nodiscard]] std::string escape_json_string(std::string_view input);
+[[nodiscard]] std::string format_iso8601_utc(std::int64_t timestamp_ms);
+[[nodiscard]] std::string dns_qtype_name(std::uint16_t qtype);
 
 class QueryLog {
 public:
@@ -83,13 +99,19 @@ public:
   void record(std::size_t worker_idx, const QueryLogRecordView &entry);
   void record(const QueryLogEntry &entry);
 
+  void set_flush_notifier(std::function<void()> cb);
+
   [[nodiscard]] std::vector<QueryLogEntry> recent(std::size_t limit = 100) const;
   [[nodiscard]] Status flush_to_file(const std::string &path) const;
+  [[nodiscard]] Result<std::size_t> flush_new(const QueryLogFlushOptions &opts);
   [[nodiscard]] Result<std::size_t> flush_new_to_file(const std::string &path);
 
   [[nodiscard]] std::size_t size() const noexcept;
   [[nodiscard]] std::size_t capacity() const noexcept { return capacity_; }
   [[nodiscard]] std::size_t shard_count() const noexcept { return shard_count_; }
+  [[nodiscard]] std::uint64_t dropped_on_flush() const noexcept {
+    return dropped_on_flush_.load(std::memory_order_relaxed);
+  }
 
 private:
   struct InlineSlot {
@@ -115,6 +137,7 @@ private:
     std::vector<InlineSlot> ring;
     std::uint64_t total_written{0};
     std::uint64_t flushed_seq{0};
+    bool high_watermark_notified{false};
   };
 
   [[nodiscard]] static QueryLogEntry materialize(const InlineSlot &slot);
@@ -123,6 +146,44 @@ private:
   std::size_t per_shard_capacity_{kDefaultCapacity};
   std::size_t capacity_{kDefaultCapacity};
   std::unique_ptr<Shard[]> shards_; // NOLINT(modernize-avoid-c-arrays)
+
+  std::atomic<bool> has_notifier_{false};
+  std::mutex notifier_mu_;
+  std::function<void()> flush_notifier_;
+
+  std::atomic<std::uint64_t> dropped_on_flush_{0};
+  std::mutex flush_mu_;
+  std::string active_utc_date_;
+  std::string last_prune_date_;
+};
+
+class QueryLogFlusher {
+public:
+  QueryLogFlusher(QueryLog &log, QueryLogFlushOptions options, std::uint32_t flush_interval_secs);
+  ~QueryLogFlusher();
+
+  QueryLogFlusher(const QueryLogFlusher &) = delete;
+  QueryLogFlusher &operator=(const QueryLogFlusher &) = delete;
+  QueryLogFlusher(QueryLogFlusher &&) = delete;
+  QueryLogFlusher &operator=(QueryLogFlusher &&) = delete;
+
+  void start();
+  void stop();
+  void notify_flush();
+
+private:
+  void run();
+
+  QueryLog &log_;
+  QueryLogFlushOptions options_;
+  std::uint32_t flush_interval_secs_{60};
+
+  std::mutex mu_;
+  std::condition_variable cv_;
+  bool running_{false};
+  bool stop_requested_{false};
+  bool wake_requested_{false};
+  std::thread thread_;
 };
 
 } // namespace nxdrop

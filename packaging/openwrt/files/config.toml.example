@@ -73,4 +73,7 @@ enabled = true
 listen = "127.0.0.1:8080"
 auth_token = ""
 # query_log_path = "/var/log/nxdrop-queries.ndjson"
-query_log_flush_secs = 60  # 0 = flush only on shutdown, default 60, max 86400
+query_log_flush_secs = 60     # 0 = flush on high-watermark & shutdown only, default 60, max 86400
+query_log_compress = true     # true = zstd-compressed NDJSON frames (.zst appended automatically)
+query_log_max_bytes = 0       # 0 = unlimited (daily UTC rotation only), >0 = also rotate at size cap
+query_log_retention_days = 30 # 0 = keep forever, default 30, max 3650

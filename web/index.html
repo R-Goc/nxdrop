@@ -434,6 +434,11 @@
               <label>New Auth Token <span class="meta-text" id="cfgTokenHint"></span>
                 <input id="cfg_admin_token" type="password" autocomplete="new-password" placeholder="Leave blank to keep existing token">
               </label>
+              <label>Query Log Path<input id="cfg_admin_qlog_path" type="text" placeholder="/var/log/nxdrop-queries.ndjson (optional)"></label>
+              <label>Query Log Flush (secs)<input id="cfg_admin_qlog_flush_secs" type="number" min="0" max="86400" placeholder="60"></label>
+              <label class="check-label"><input id="cfg_admin_qlog_compress" type="checkbox"><span>Compress Query Log (.zst)</span></label>
+              <label>Query Log Max Bytes<input id="cfg_admin_qlog_max_bytes" type="number" min="0" placeholder="0 (unlimited)"></label>
+              <label>Query Log Retention (days)<input id="cfg_admin_qlog_retention_days" type="number" min="0" max="3650" placeholder="30 (0 = forever)"></label>
             </div>
           </fieldset>
         </div>

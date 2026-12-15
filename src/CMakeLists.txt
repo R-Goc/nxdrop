@@ -57,6 +57,7 @@ target_link_libraries(nxdrop_core PUBLIC
     OpenSSL::SSL
     OpenSSL::Crypto
     Pcre2::Pcre2
+    Zstd::Zstd
     Nghttp2::Nghttp2
     Nghttp3::Nghttp3
     Ngtcp2::Ngtcp2

@@ -2,6 +2,7 @@
 #include <array>
 #include <catch2/catch_test_macros.hpp>
 #include <cerrno>
+#include <chrono>
 #include <common/FileUtil.hpp>
 #include <config/Config.hpp>
 #include <cstddef>
@@ -21,8 +22,10 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unistd.h>
 #include <vector>
+#include <zstd.h>
 
 namespace {
 namespace NXDROP_TU {
@@ -1657,4 +1660,324 @@ query_log_flush_secs = 120
 
   CHECK_FALSE(nxdrop::load_config_from_string("[admin]\nquery_log_flush_secs = -1\n").has_value());
   CHECK_FALSE(nxdrop::load_config_from_string("[admin]\nquery_log_flush_secs = 86401\n").has_value());
+}
+
+TEST_CASE("QueryLog clean NDJSON disk format resolves rules via RuleAnnotator and omits empty rule",
+          "[obs][querylog]") {
+  CHECK(nxdrop::format_iso8601_utc(0) == "1970-01-01T00:00:00.000Z");
+  CHECK(nxdrop::format_iso8601_utc(1797325954123LL) == "2026-12-15T09:12:34.123Z");
+  CHECK(nxdrop::dns_qtype_name(1) == "A");
+  CHECK(nxdrop::dns_qtype_name(28) == "AAAA");
+  CHECK(nxdrop::dns_qtype_name(65) == "HTTPS");
+  CHECK(nxdrop::dns_qtype_name(99) == "TYPE99");
+
+  const NXDROP_TU::TempFileGuard list_file("qlog_fmt_list.txt");
+  const std::string list_text = "! header\n||ads.example.com^\n";
+  NXDROP_TU::write_file_contents(list_file.path, list_text);
+  const std::uint64_t rule_off = list_text.find("||ads.example.com^");
+
+  auto ann_res = nxdrop::RuleAnnotator::create();
+  REQUIRE(ann_res.has_value());
+  auto &annotator = **ann_res;
+  REQUIRE(annotator.set_list_files({list_file.path.string()}).has_value());
+
+  nxdrop::QueryLog log(16, 1);
+  log.record(0, nxdrop::QueryLogRecordView{
+                    .timestamp_ms = 1797325954123LL,
+                    .client_ip = "192.168.1.10",
+                    .qname = "ads.example.com",
+                    .qtype = nxdrop::kDnsTypeA,
+                    .action = nxdrop::MatchAction::Block,
+                    .cache_status = nxdrop::CacheLookupStatus::Miss,
+                    .latency_us = 15,
+                    .list_idx = 0,
+                    .file_offset = rule_off,
+                    .rule_text = {},
+                    .has_rule_loc = true,
+                });
+  log.record(0, nxdrop::QueryLogRecordView{
+                    .timestamp_ms = 1797325954456LL,
+                    .client_ip = "2001:db8::1",
+                    .qname = "ok.example.com",
+                    .qtype = 65,
+                    .action = nxdrop::MatchAction::Allow,
+                    .cache_status = nxdrop::CacheLookupStatus::Hit,
+                    .latency_us = 4,
+                    .rule_text = {},
+                    .has_rule_loc = false,
+                });
+
+  const NXDROP_TU::TempFileGuard out_file("qlog_clean.ndjson");
+  std::error_code ec;
+  std::filesystem::remove(out_file.path, ec);
+
+  const auto flushed = log.flush_new(nxdrop::QueryLogFlushOptions{
+      .path = out_file.path.string(),
+      .compress = false,
+      .max_bytes = 0,
+      .retention_days = 0,
+      .annotator = &annotator,
+  });
+  REQUIRE(flushed.has_value());
+  CHECK(*flushed == 2);
+
+  const std::string contents = NXDROP_TU::read_file_contents(out_file.path);
+  std::istringstream iss(contents);
+  std::vector<std::string> lines;
+  std::string line;
+  while (std::getline(iss, line)) {
+    lines.push_back(line);
+  }
+  REQUIRE(lines.size() == 2);
+
+  CHECK(lines[0] == R"({"ts":"2026-12-15T09:12:34.123Z","client":"192.168.1.10","qname":"ads.example.com",)"
+                    R"("qtype":"A","action":"block","cache":"miss","latency_us":15,"rule":"||ads.example.com^"})");
+  CHECK(lines[1] == R"({"ts":"2026-12-15T09:12:34.456Z","client":"2001:db8::1","qname":"ok.example.com",)"
+                    R"("qtype":"HTTPS","action":"allow","cache":"hit","latency_us":4})");
+  CHECK_FALSE(contents.contains("list_idx"));
+  CHECK_FALSE(contents.contains("file_offset"));
+  CHECK_FALSE(lines[1].contains("\"rule\""));
+}
+
+TEST_CASE("QueryLog zstd compression appends concatenated frames readable by ZSTD_decompressStream",
+          "[obs][querylog][zstd]") {
+  const NXDROP_TU::TempFileGuard base_file("qlog_zstd.ndjson");
+  const std::filesystem::path zst_path(base_file.path.string() + ".zst");
+  std::error_code ec;
+  std::filesystem::remove(base_file.path, ec);
+  std::filesystem::remove(zst_path, ec);
+
+  struct ZstCleanup {
+    std::filesystem::path p;
+    ~ZstCleanup() {
+      std::error_code rm_ec;
+      std::filesystem::remove(p, rm_ec);
+    }
+  };
+  const ZstCleanup cleanup{.p = zst_path};
+
+  nxdrop::QueryLog log(16, 2);
+  log.record(0, nxdrop::QueryLogRecordView{
+                    .timestamp_ms = 1001,
+                    .client_ip = "10.0.0.1",
+                    .qname = "frame1-a.example",
+                    .qtype = nxdrop::kDnsTypeA,
+                    .rule_text = {},
+                });
+  log.record(1, nxdrop::QueryLogRecordView{
+                    .timestamp_ms = 1002,
+                    .client_ip = "10.0.0.2",
+                    .qname = "frame1-b.example",
+                    .qtype = nxdrop::kDnsTypeAaaa,
+                    .rule_text = {},
+                });
+
+  const nxdrop::QueryLogFlushOptions opts{
+      .path = base_file.path.string(),
+      .compress = true,
+      .max_bytes = 0,
+      .retention_days = 0,
+      .annotator = nullptr,
+  };
+  const auto f1 = log.flush_new(opts);
+  REQUIRE(f1.has_value());
+  CHECK(*f1 == 2);
+  CHECK_FALSE(std::filesystem::exists(base_file.path));
+  REQUIRE(std::filesystem::exists(zst_path));
+
+  log.record(0, nxdrop::QueryLogRecordView{
+                    .timestamp_ms = 1003,
+                    .client_ip = "10.0.0.3",
+                    .qname = "frame2-c.example",
+                    .qtype = 65,
+                    .rule_text = {},
+                });
+  const auto f2 = log.flush_new(opts);
+  REQUIRE(f2.has_value());
+  CHECK(*f2 == 1);
+
+  const std::string compressed = NXDROP_TU::read_file_contents(zst_path);
+  REQUIRE(!compressed.empty());
+
+  ZSTD_DStream *dstream = ZSTD_createDStream();
+  REQUIRE(dstream != nullptr);
+  struct DStreamGuard {
+    ZSTD_DStream *ds;
+    ~DStreamGuard() { ZSTD_freeDStream(ds); }
+  };
+  const DStreamGuard ds_guard{.ds = dstream};
+
+  ZSTD_inBuffer in{.src = compressed.data(), .size = compressed.size(), .pos = 0};
+  std::string decompressed;
+  std::array<char, 4096> out_chunk{};
+  while (in.pos < in.size) {
+    ZSTD_outBuffer out{.dst = out_chunk.data(), .size = out_chunk.size(), .pos = 0};
+    const std::size_t rc = ZSTD_decompressStream(dstream, &out, &in);
+    REQUIRE(ZSTD_isError(rc) == 0U);
+    decompressed.append(out_chunk.data(), out.pos);
+  }
+
+  std::istringstream iss(decompressed);
+  std::vector<std::string> lines;
+  std::string line;
+  while (std::getline(iss, line)) {
+    lines.push_back(line);
+  }
+  REQUIRE(lines.size() == 3);
+  CHECK(lines[0].contains("\"qname\":\"frame1-a.example\""));
+  CHECK(lines[1].contains("\"qname\":\"frame1-b.example\""));
+  CHECK(lines[2].contains("\"qname\":\"frame2-c.example\""));
+}
+
+TEST_CASE("QueryLog rotates on max_bytes and prunes rotated files older than retention_days", "[obs][querylog]") {
+  const std::filesystem::path dir =
+      std::filesystem::temp_directory_path() / ("nxdrop_qlog_rot_" + std::to_string(::getpid()));
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+  REQUIRE(std::filesystem::create_directories(dir, ec));
+  struct DirCleanup {
+    std::filesystem::path d;
+    ~DirCleanup() {
+      std::error_code rm_ec;
+      std::filesystem::remove_all(d, rm_ec);
+    }
+  };
+  const DirCleanup cleanup{.d = dir};
+
+  const std::filesystem::path base_path = dir / "queries.ndjson";
+  const std::filesystem::path old_rotated = dir / "queries.ndjson.2020-01-01";
+  const std::filesystem::path unrelated = dir / "other.log.2020-01-01";
+  NXDROP_TU::write_file_contents(old_rotated, "stale\n");
+  NXDROP_TU::write_file_contents(unrelated, "keep\n");
+
+  nxdrop::QueryLog log(16, 1);
+  const nxdrop::QueryLogFlushOptions opts{
+      .path = base_path.string(),
+      .compress = false,
+      .max_bytes = 50,
+      .retention_days = 30,
+      .annotator = nullptr,
+  };
+
+  log.record(
+      0, nxdrop::QueryLogRecordView{
+             .timestamp_ms = 1001, .client_ip = "10.0.0.1", .qname = "rotate-batch-1.example.com", .rule_text = {}});
+  REQUIRE(log.flush_new(opts).has_value());
+
+  log.record(
+      0, nxdrop::QueryLogRecordView{
+             .timestamp_ms = 1002, .client_ip = "10.0.0.2", .qname = "rotate-batch-2.example.com", .rule_text = {}});
+  REQUIRE(log.flush_new(opts).has_value());
+
+  CHECK_FALSE(std::filesystem::exists(old_rotated));
+  CHECK(std::filesystem::exists(unrelated));
+
+  std::size_t rotated_count = 0;
+  for (const auto &entry : std::filesystem::directory_iterator(dir)) {
+    const std::string name = entry.path().filename().string();
+    if (name.starts_with("queries.ndjson.")) {
+      ++rotated_count;
+    }
+  }
+  CHECK(rotated_count == 2);
+}
+
+TEST_CASE("QueryLogFlusher wakes on high-watermark and QueryLog tracks dropped_on_flush", "[obs][querylog]") {
+  const NXDROP_TU::TempFileGuard tmp("qlog_hwm.ndjson");
+  std::error_code ec;
+  std::filesystem::remove(tmp.path, ec);
+
+  nxdrop::QueryLog log(8, 1);
+  nxdrop::QueryLogFlusher flusher(log,
+                                  nxdrop::QueryLogFlushOptions{
+                                      .path = tmp.path.string(),
+                                      .compress = false,
+                                      .max_bytes = 0,
+                                      .retention_days = 0,
+                                      .annotator = nullptr,
+                                  },
+                                  0);
+  flusher.start();
+
+  // 6 entries reaches 75% of capacity 8, triggering high-watermark flush even with flush_interval_secs == 0.
+  for (int i = 0; i < 6; ++i) {
+    log.record(0, nxdrop::QueryLogRecordView{
+                      .timestamp_ms = 5000 + i,
+                      .client_ip = "10.0.0.9",
+                      .qname = "hwm" + std::to_string(i) + ".example",
+                      .rule_text = {},
+                  });
+  }
+
+  bool flushed_before_stop = false;
+  for (int attempt = 0; attempt < 200; ++attempt) {
+    if (std::filesystem::exists(tmp.path) && std::filesystem::file_size(tmp.path, ec) > 0) {
+      flushed_before_stop = true;
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  CHECK(flushed_before_stop);
+
+  log.record(0, nxdrop::QueryLogRecordView{
+                    .timestamp_ms = 6000,
+                    .client_ip = "10.0.0.9",
+                    .qname = "final-on-stop.example",
+                    .rule_text = {},
+                });
+  flusher.stop();
+
+  const std::string written = NXDROP_TU::read_file_contents(tmp.path);
+  CHECK(written.contains("\"qname\":\"hwm0.example\""));
+  CHECK(written.contains("\"qname\":\"final-on-stop.example\""));
+
+  // Dropped accounting when ring buffer overwrites before flush.
+  nxdrop::QueryLog small_log(4, 1);
+  for (int i = 0; i < 7; ++i) {
+    small_log.record(0, nxdrop::QueryLogRecordView{
+                            .timestamp_ms = 7000 + i,
+                            .client_ip = "10.0.0.1",
+                            .qname = "drop" + std::to_string(i) + ".example",
+                            .rule_text = {},
+                        });
+  }
+  const NXDROP_TU::TempFileGuard drop_tmp("qlog_drop.ndjson");
+  std::filesystem::remove(drop_tmp.path, ec);
+  const auto res = small_log.flush_new_to_file(drop_tmp.path.string());
+  REQUIRE(res.has_value());
+  CHECK(*res == 4);
+  CHECK(small_log.dropped_on_flush() == 3);
+}
+
+TEST_CASE("Config admin query_log_compress, max_bytes, and retention_days round-trip and validate", "[config]") {
+  constexpr std::string_view kToml = R"(
+[admin]
+enabled = true
+listen = "127.0.0.1:8080"
+query_log_path = "/var/log/nxdrop-queries.ndjson"
+query_log_flush_secs = 45
+query_log_compress = false
+query_log_max_bytes = 10485760
+query_log_retention_days = 14
+)";
+
+  const auto cfg = nxdrop::load_config_from_string(kToml);
+  REQUIRE(cfg.has_value());
+  CHECK_FALSE(cfg->admin.query_log_compress);
+  CHECK(cfg->admin.query_log_max_bytes == 10485760U);
+  CHECK(cfg->admin.query_log_retention_days == 14U);
+
+  const std::string serialized = nxdrop::serialize_config_to_toml(*cfg);
+  const auto roundtrip = nxdrop::load_config_from_string(serialized);
+  REQUIRE(roundtrip.has_value());
+  CHECK(roundtrip->admin == cfg->admin);
+
+  const std::string json = nxdrop::format_config_json(*cfg, "/etc/nxdrop/config.toml", false);
+  CHECK(json.contains(R"("query_log_compress":false)"));
+  CHECK(json.contains(R"("query_log_max_bytes":10485760)"));
+  CHECK(json.contains(R"("query_log_retention_days":14)"));
+
+  CHECK_FALSE(nxdrop::load_config_from_string("[admin]\nquery_log_max_bytes = -1\n").has_value());
+  CHECK_FALSE(nxdrop::load_config_from_string("[admin]\nquery_log_retention_days = -1\n").has_value());
+  CHECK_FALSE(nxdrop::load_config_from_string("[admin]\nquery_log_retention_days = 3651\n").has_value());
 }

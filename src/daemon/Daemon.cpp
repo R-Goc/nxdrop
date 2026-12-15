@@ -144,10 +144,8 @@ start_admin_server(const AdminConfig &admin_cfg, Metrics &metrics, QueryLog &que
 }
 
 void run_signal_and_dhcp_loop(DaemonSignals signals, ClientRegistry &client_registry, const std::string &dhcp_path,
-                              RuleManager &rule_manager, const RuleStore &rule_store, QueryLog &query_log,
-                              const std::string &query_log_path, std::uint32_t query_log_flush_secs) {
+                              RuleManager &rule_manager, const RuleStore &rule_store) {
   auto last_dhcp_check = std::chrono::steady_clock::now();
-  auto last_query_log_flush = last_dhcp_check;
   while (signals.stop_requested == nullptr || *signals.stop_requested == 0) {
     if (signals.reload_requested != nullptr && *signals.reload_requested != 0) {
       *signals.reload_requested = 0;
@@ -163,13 +161,6 @@ void run_signal_and_dhcp_loop(DaemonSignals signals, ClientRegistry &client_regi
     if (now - last_dhcp_check >= std::chrono::seconds(1)) {
       last_dhcp_check = now;
       maybe_reload_dhcp_leases(client_registry, dhcp_path);
-    }
-    if (!query_log_path.empty() && query_log_flush_secs > 0 &&
-        now - last_query_log_flush >= std::chrono::seconds(query_log_flush_secs)) {
-      last_query_log_flush = now;
-      if (const auto flushed = query_log.flush_new_to_file(query_log_path); !flushed) {
-        std::println(stderr, "nxdrop: query log flush failed: {}", flushed.error().message);
-      }
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
   }
@@ -298,13 +289,23 @@ int run_daemon(const NxdropConfig &cfg, const std::string &config_path, DaemonSi
     worker_threads.emplace_back([ptr = w.get()] { ptr->run(); });
   }
 
+  QueryLogFlusher query_log_flusher(query_log,
+                                    QueryLogFlushOptions{
+                                        .path = cfg.admin.query_log_path,
+                                        .compress = cfg.admin.query_log_compress,
+                                        .max_bytes = cfg.admin.query_log_max_bytes,
+                                        .retention_days = cfg.admin.query_log_retention_days,
+                                        .annotator = annotator.get(),
+                                    },
+                                    cfg.admin.query_log_flush_secs);
+
   list_scheduler.start();
+  query_log_flusher.start();
 
   std::println("nxdrop running (workers={}, udp={}, io_backend={}, rules={})", worker_count, cfg.server.listen_udp,
                workers.front()->io_backend_name(), rule_store.load()->rule_count);
 
-  NXDROP_TU::run_signal_and_dhcp_loop(signals, client_registry, cfg.rules.dhcp_leases_path, rule_manager, rule_store,
-                                      query_log, cfg.admin.query_log_path, cfg.admin.query_log_flush_secs);
+  NXDROP_TU::run_signal_and_dhcp_loop(signals, client_registry, cfg.rules.dhcp_leases_path, rule_manager, rule_store);
 
   list_scheduler.stop();
   if (admin_server) {
@@ -318,11 +319,7 @@ int run_daemon(const NxdropConfig &cfg, const std::string &config_path, DaemonSi
       t.join();
     }
   }
-  if (!cfg.admin.query_log_path.empty()) {
-    if (const auto flushed = query_log.flush_new_to_file(cfg.admin.query_log_path); !flushed) {
-      std::println(stderr, "nxdrop: final query log flush failed: {}", flushed.error().message);
-    }
-  }
+  query_log_flusher.stop();
   return 0;
 }
 

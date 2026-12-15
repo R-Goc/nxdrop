@@ -747,6 +747,19 @@
     if (a.auth_token) {
       lines.push('auth_token = ' + tomlQuote(a.auth_token));
     }
+    if (a.query_log_path) {
+      lines.push('query_log_path = ' + tomlQuote(a.query_log_path));
+    }
+    const flushSecs = (a.query_log_flush_secs === undefined || a.query_log_flush_secs === null)
+      ? 60
+      : Math.max(0, Number(a.query_log_flush_secs));
+    lines.push('query_log_flush_secs = ' + flushSecs);
+    lines.push('query_log_compress = ' + (a.query_log_compress === false ? 'false' : 'true'));
+    lines.push('query_log_max_bytes = ' + Math.max(0, Number(a.query_log_max_bytes || 0)));
+    const retentionDays = (a.query_log_retention_days === undefined || a.query_log_retention_days === null)
+      ? 30
+      : Math.max(0, Number(a.query_log_retention_days));
+    lines.push('query_log_retention_days = ' + retentionDays);
     return lines.join('\n') + '\n';
   }
 
@@ -848,6 +861,11 @@
     $('cfg_admin_enabled').checked = Boolean(a.enabled);
     $('cfg_admin_listen').value = a.listen || '';
     $('cfg_admin_token').value = '';
+    $('cfg_admin_qlog_path').value = a.query_log_path || '';
+    $('cfg_admin_qlog_flush_secs').value = a.query_log_flush_secs ?? 60;
+    $('cfg_admin_qlog_compress').checked = a.query_log_compress !== false;
+    $('cfg_admin_qlog_max_bytes').value = a.query_log_max_bytes ?? 0;
+    $('cfg_admin_qlog_retention_days').value = a.query_log_retention_days ?? 30;
     state.cfgAuthTokenSet = Boolean(a.auth_token_set);
     $('cfgTokenHint').textContent = state.cfgAuthTokenSet ? '(currently set)' : '(not set)';
 
@@ -929,7 +947,16 @@
       admin: {
         enabled: $('cfg_admin_enabled').checked,
         listen: $('cfg_admin_listen').value.trim(),
-        auth_token: $('cfg_admin_token').value
+        auth_token: $('cfg_admin_token').value,
+        query_log_path: $('cfg_admin_qlog_path').value.trim(),
+        query_log_flush_secs: $('cfg_admin_qlog_flush_secs').value === ''
+          ? 60
+          : Math.max(0, Number($('cfg_admin_qlog_flush_secs').value)),
+        query_log_compress: $('cfg_admin_qlog_compress').checked,
+        query_log_max_bytes: Math.max(0, Number($('cfg_admin_qlog_max_bytes').value || 0)),
+        query_log_retention_days: $('cfg_admin_qlog_retention_days').value === ''
+          ? 30
+          : Math.max(0, Number($('cfg_admin_qlog_retention_days').value))
       }
     };
   }
