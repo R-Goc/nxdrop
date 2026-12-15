@@ -510,3 +510,29 @@ TEST_CASE("RuleEngine frequency-scored shortcuts avoid mega-buckets and preserve
   REQUIRE(snap->match("ok.t3blocked.example.io").action == MatchAction::Allow);
   REQUIRE(snap->match("yes.t3blocked.example.io").action == MatchAction::Allow);
 }
+
+TEST_CASE("RuleCompiler::build_and_release produces identical snapshots and releases input buffers",
+          "[rules][compiler]") {
+  constexpr std::string_view kList = "||ads.example.com^\n"
+                                     "||removed.example.com^\n"
+                                     "||removed.example.com^$badfilter\n"
+                                     "||track-*.metrics.example.net^\n"
+                                     "/^(bad|evil)\\.regex\\.example\\.org$/\n"
+                                     "@@||ok.ads.example.com^\n";
+  RuleCompiler compiler;
+  compiler.add_list(kList, 0);
+  const auto snap = compiler.build_and_release(42);
+  REQUIRE(snap->generation == 42);
+  REQUIRE(snap->rule_count == 4);
+  REQUIRE(snap->match("ads.example.com").action == MatchAction::Block);
+  REQUIRE(snap->match("ok.ads.example.com").action == MatchAction::Allow);
+  REQUIRE(snap->match("removed.example.com").action == MatchAction::Allow);
+  REQUIRE(snap->match("track-7.metrics.example.net").action == MatchAction::Block);
+  REQUIRE(snap->match("evil.regex.example.org").action == MatchAction::Block);
+
+  // Subsequent build on the released compiler yields an empty snapshot.
+  const auto empty = compiler.build(43);
+  REQUIRE(empty->generation == 43);
+  REQUIRE(empty->rule_count == 0);
+  REQUIRE(empty->match("ads.example.com").action == MatchAction::Allow);
+}

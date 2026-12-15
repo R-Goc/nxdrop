@@ -11,6 +11,10 @@
 #include <rules/ListFetcher.hpp>
 #include <utility>
 
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
+
 namespace nxdrop {
 namespace {
 namespace NXDROP_TU {
@@ -288,38 +292,44 @@ RulesOverview RuleManager::overview_locked() const {
 }
 
 Status RuleManager::compile_and_publish_locked() {
-  RuleCompiler compiler;
+  std::shared_ptr<const RuleSnapshot> snapshot;
   std::vector<std::string> annotator_paths;
-  annotator_paths.reserve(lists_.size());
+  {
+    RuleCompiler compiler;
+    annotator_paths.reserve(lists_.size());
 
-  std::uint16_t list_idx = 0;
-  for (const FilterListConfig &fl : lists_) {
-    auto contents = read_file_to_string(fl.path);
-    if (!contents) {
-      std::println(stderr, "nxdrop: warning: failed to read filter list '{}': {}", fl.path, contents.error().message);
-      annotator_paths.emplace_back();
+    std::uint16_t list_idx = 0;
+    for (const FilterListConfig &fl : lists_) {
+      auto contents = read_file_to_string(fl.path);
+      if (!contents) {
+        std::println(stderr, "nxdrop: warning: failed to read filter list '{}': {}", fl.path, contents.error().message);
+        annotator_paths.emplace_back();
+        ++list_idx;
+        continue;
+      }
+      compiler.add_list(*contents, list_idx);
+      annotator_paths.push_back(fl.path);
       ++list_idx;
-      continue;
     }
-    compiler.add_list(*contents, list_idx);
-    annotator_paths.push_back(fl.path);
-    ++list_idx;
-  }
 
-  const std::uint16_t custom_list_idx = list_idx;
-  for (const std::string &rule : custom_rules_) {
-    compiler.add_list(rule, custom_list_idx);
-  }
+    const std::uint16_t custom_list_idx = list_idx;
+    for (const std::string &rule : custom_rules_) {
+      compiler.add_list(rule, custom_list_idx);
+    }
 
-  const std::uint64_t next_gen = ++generation_;
-  auto snapshot = compiler.build(next_gen);
+    const std::uint64_t next_gen = ++generation_;
+    snapshot = compiler.build_and_release(next_gen);
+  }
   store_->publish(std::move(snapshot));
 
   if (annotator_ != nullptr) {
-    if (const auto st = annotator_->set_list_files(std::move(annotator_paths)); !st) {
+    if (const auto st = annotator_->set_list_files(annotator_paths); !st) {
       std::println(stderr, "nxdrop: warning: failed to update rule annotator files: {}", st.error().message);
     }
   }
+#ifdef __GLIBC__
+  ::malloc_trim(0);
+#endif
   return {};
 }
 

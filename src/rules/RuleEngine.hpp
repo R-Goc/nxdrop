@@ -297,6 +297,7 @@ public:
   void add_list(std::string_view contents, std::uint16_t list_idx = 0);
 
   [[nodiscard]] std::shared_ptr<const RuleSnapshot> build(std::uint64_t generation = 1) const;
+  [[nodiscard]] std::shared_ptr<const RuleSnapshot> build_and_release(std::uint64_t generation = 1);
 
 private:
   struct CompactRule {
@@ -308,6 +309,11 @@ private:
     std::uint16_t flags{kRuleFlagNone};
     RuleKind kind{RuleKind::ExactDomain};
   };
+
+  [[nodiscard]] static std::shared_ptr<const RuleSnapshot> build_impl(std::uint64_t generation, bool jit_enabled,
+                                                                      const std::vector<CompactRule> &rules,
+                                                                      const std::vector<RuleModifiers> &modifiers,
+                                                                      RuleCompiler *release_owner);
 
   BumpArena arena_;
   std::vector<CompactRule> rules_;

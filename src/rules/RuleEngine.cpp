@@ -1079,19 +1079,30 @@ void RuleCompiler::add_list(std::string_view contents, std::uint16_t list_idx) {
 }
 
 std::shared_ptr<const RuleSnapshot> RuleCompiler::build(std::uint64_t generation) const {
+  return build_impl(generation, jit_enabled_, rules_, modifiers_, nullptr);
+}
+
+std::shared_ptr<const RuleSnapshot> RuleCompiler::build_and_release(std::uint64_t generation) {
+  return build_impl(generation, jit_enabled_, rules_, modifiers_, this);
+}
+
+std::shared_ptr<const RuleSnapshot> RuleCompiler::build_impl(std::uint64_t generation, bool jit_enabled,
+                                                             const std::vector<CompactRule> &rules,
+                                                             const std::vector<RuleModifiers> &modifiers,
+                                                             RuleCompiler *release_owner) {
   NXDROP_TRACE_SCOPE_N("RuleCompiler::build");
   auto snap = std::make_shared<RuleSnapshot>();
   snap->generation = generation;
 
   std::unordered_set<std::string_view> badfilter_keys;
-  for (const CompactRule &r : rules_) {
+  for (const CompactRule &r : rules) {
     if ((r.flags & kRuleFlagBadfilter) != 0U && !r.canonical_key.empty()) {
       badfilter_keys.insert(r.canonical_key);
     }
   }
 
   std::vector<SimpleDomainIndex::EntryInput> tier1_inputs;
-  tier1_inputs.reserve(rules_.size());
+  tier1_inputs.reserve(rules.size());
   std::vector<NXDROP_TU::PendingShortcutRule> pending_tier2;
   std::vector<std::uint64_t> all_candidates;
   std::vector<std::uint64_t> rule_candidates;
@@ -1101,7 +1112,7 @@ std::shared_ptr<const RuleSnapshot> RuleCompiler::build(std::uint64_t generation
   std::uint32_t active_rules = 0;
 
   std::array<char, kMaxDnsNameLen + 16> canon_buf{};
-  for (const CompactRule &r : rules_) {
+  for (const CompactRule &r : rules) {
     if ((r.flags & kRuleFlagBadfilter) != 0U) {
       continue;
     }
@@ -1117,7 +1128,7 @@ std::shared_ptr<const RuleSnapshot> RuleCompiler::build(std::uint64_t generation
     std::uint32_t mod_idx = kNoModifierIdx;
     if (r.modifier_idx != kNoModifierIdx) {
       mod_idx = static_cast<std::uint32_t>(snap->modifiers.size());
-      snap->modifiers.push_back(modifiers_[r.modifier_idx]);
+      snap->modifiers.push_back(modifiers[r.modifier_idx]);
     }
 
     if (r.kind == RuleKind::ExactDomain || r.kind == RuleKind::PureDomain) {
@@ -1146,7 +1157,7 @@ std::shared_ptr<const RuleSnapshot> RuleCompiler::build(std::uint64_t generation
       NXDROP_TU::extract_regex_shortcut_candidates(r.pattern, rule_candidates);
     }
 
-    auto compiled = Pcre2Pattern::compile(regex_src, true, jit_enabled_);
+    auto compiled = Pcre2Pattern::compile(regex_src, true, jit_enabled);
     if (!compiled.has_value()) {
       continue;
     }
@@ -1186,15 +1197,31 @@ std::shared_ptr<const RuleSnapshot> RuleCompiler::build(std::uint64_t generation
     }
   }
 
+  badfilter_keys.clear();
+  badfilter_keys.rehash(0);
+
   std::vector<ShortcutIndex::PairInput> tier2_pairs;
   std::vector<ShortcutIndex::PairInput> tier2_override_pairs;
   NXDROP_TU::select_rarest_shortcuts(pending_tier2, all_candidates, key_freq, tier2_pairs, tier2_override_pairs);
+  std::vector<NXDROP_TU::PendingShortcutRule>{}.swap(pending_tier2);
+  std::vector<std::uint64_t>{}.swap(all_candidates);
+  std::vector<std::uint64_t>{}.swap(rule_candidates);
+  key_freq.clear();
+  key_freq.rehash(0);
+
+  if (release_owner != nullptr) {
+    std::vector<CompactRule>{}.swap(release_owner->rules_);
+    std::vector<RuleModifiers>{}.swap(release_owner->modifiers_);
+  }
 
   snap->tier1_domains.build(std::move(tier1_inputs));
+  if (release_owner != nullptr) {
+    release_owner->arena_.release();
+  }
   snap->tier2_shortcuts.build(std::move(tier2_pairs));
   snap->tier2_override_shortcuts.build(std::move(tier2_override_pairs));
-  snap->tier3_all_prefilter = NXDROP_TU::build_tier3_prefilter(tier3_all_sources, jit_enabled_);
-  snap->tier3_override_prefilter = NXDROP_TU::build_tier3_prefilter(tier3_override_sources, jit_enabled_);
+  snap->tier3_all_prefilter = NXDROP_TU::build_tier3_prefilter(tier3_all_sources, jit_enabled);
+  snap->tier3_override_prefilter = NXDROP_TU::build_tier3_prefilter(tier3_override_sources, jit_enabled);
   snap->rule_count = active_rules;
   return snap;
 }
