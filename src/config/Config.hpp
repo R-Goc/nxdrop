@@ -28,6 +28,8 @@ struct ServerConfig {
   std::string listen_doh;
   std::string listen_doq;
   std::string listen_doh3;
+
+  bool operator==(const ServerConfig &) const = default;
 };
 
 struct UpstreamsConfig {
@@ -41,6 +43,8 @@ struct FilterListConfig {
   std::string name;
   std::string path;
   std::string url;
+
+  bool operator==(const FilterListConfig &) const = default;
 };
 
 struct RulesConfig {
@@ -67,12 +71,16 @@ struct StaticClientConfig {
   std::vector<std::string> ips;
   std::vector<std::string> cidrs;
   std::vector<std::string> tags;
+
+  bool operator==(const StaticClientConfig &) const = default;
 };
 
 struct AdminConfig {
   bool enabled{true};
   std::string listen{"127.0.0.1:8080"};
   std::string auth_token;
+
+  bool operator==(const AdminConfig &) const = default;
 };
 
 struct NxdropConfig {

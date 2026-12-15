@@ -1,6 +1,8 @@
 #include <admin/AdminServer.hpp>
 #include <array>
 #include <catch2/catch_test_macros.hpp>
+#include <cerrno>
+#include <common/FileUtil.hpp>
 #include <config/Config.hpp>
 #include <cstddef>
 #include <cstdint>
@@ -1472,4 +1474,35 @@ TEST_CASE("AdminServer list catalog, add/remove lists, and ETag-aware check-upda
 
   admin.stop();
   std::filesystem::remove(feed_meta);
+}
+
+TEST_CASE("read_file_to_string reads normal files, reports IoError on missing files, and enforces max_bytes",
+          "[common][fileutil]") {
+  const NXDROP_TU::TempFileGuard tmp("fileutil_sample.txt");
+  const std::string payload = "hello nxdrop\nline2\n";
+  NXDROP_TU::write_file_contents(tmp.path, payload);
+
+  const auto ok = nxdrop::read_file_to_string(tmp.path.string());
+  REQUIRE(ok.has_value());
+  CHECK(*ok == payload);
+
+  const auto exact = nxdrop::read_file_to_string(tmp.path.string(), payload.size());
+  REQUIRE(exact.has_value());
+  CHECK(*exact == payload);
+
+  const auto too_big = nxdrop::read_file_to_string(tmp.path.string(), payload.size() - 1U);
+  REQUIRE_FALSE(too_big.has_value());
+  CHECK(too_big.error().code == nxdrop::ErrorCode::ResourceExhausted);
+
+  const NXDROP_TU::TempFileGuard empty_tmp("fileutil_empty.txt");
+  NXDROP_TU::write_file_contents(empty_tmp.path, "");
+  const auto empty_res = nxdrop::read_file_to_string(empty_tmp.path.string(), 0U);
+  REQUIRE(empty_res.has_value());
+  CHECK(empty_res->empty());
+
+  const std::string missing_path = tmp.path.string() + ".does_not_exist";
+  const auto missing = nxdrop::read_file_to_string(missing_path);
+  REQUIRE_FALSE(missing.has_value());
+  CHECK(missing.error().code == nxdrop::ErrorCode::IoError);
+  CHECK(missing.error().sys_errno == ENOENT);
 }

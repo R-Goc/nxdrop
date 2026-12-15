@@ -48,6 +48,8 @@ struct DnsCacheConfig {
   std::uint32_t stale_grace_secs{30};
   std::uint32_t stale_reply_ttl_secs{5};
   std::uint32_t max_ttl_secs{86400};
+
+  bool operator==(const DnsCacheConfig &) const = default;
 };
 
 class DnsCache {

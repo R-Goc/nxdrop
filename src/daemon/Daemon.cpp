@@ -1,0 +1,314 @@
+#include <daemon/Daemon.hpp>
+
+#include <admin/AdminServer.hpp>
+#include <algorithm>
+#include <chrono>
+#include <config/ConfigManager.hpp>
+#include <cstdio>
+#include <dns/DnsServer.hpp>
+#include <memory>
+#include <obs/Metrics.hpp>
+#include <obs/QueryLog.hpp>
+#include <print>
+#include <resolver/ForwardingResolver.hpp>
+#include <rules/ClientMatcher.hpp>
+#include <rules/RuleAnnotator.hpp>
+#include <rules/RuleEngine.hpp>
+#include <rules/RuleManager.hpp>
+#include <string_view>
+#include <thread>
+#include <transport/EncryptedListener.hpp>
+#include <utility>
+#include <vector>
+
+namespace nxdrop {
+namespace {
+namespace NXDROP_TU {
+
+void maybe_reload_dhcp_leases(ClientRegistry &registry, const std::string &path) {
+  if (!path.empty()) {
+    [[maybe_unused]] const auto res = registry.reload_dhcp_leases_if_changed(path);
+  }
+}
+
+[[nodiscard]] Status populate_clients(const NxdropConfig &cfg, ClientRegistry &registry) {
+  for (const StaticClientConfig &sc : cfg.clients) {
+    ClientDefinition def;
+    def.name = sc.name;
+    def.tags = sc.tags;
+    for (const std::string &ip_str : sc.ips) {
+      auto ip = IpAddr::parse(ip_str);
+      if (!ip) {
+        return std::unexpected(ip.error());
+      }
+      def.ips.push_back(*ip);
+    }
+    for (const std::string &cidr_str : sc.cidrs) {
+      auto cidr = CidrPrefix::parse(cidr_str);
+      if (!cidr) {
+        return std::unexpected(cidr.error());
+      }
+      def.cidrs.push_back(*cidr);
+    }
+    registry.add_client(std::move(def));
+  }
+  maybe_reload_dhcp_leases(registry, cfg.rules.dhcp_leases_path);
+  return {};
+}
+
+[[nodiscard]] Result<std::vector<EncryptedListenerConfig>> build_encrypted_listeners(const ServerConfig &sc) {
+  std::vector<EncryptedListenerConfig> out;
+  TlsCredentials tls{};
+  tls.cert_pem_file = sc.tls_cert;
+  tls.key_pem_file = sc.tls_key;
+
+  const auto add_listener = [&](const std::string &addr_str, TransportProto proto, bool needs_tls) -> Status {
+    if (addr_str.empty()) {
+      return {};
+    }
+    if (needs_tls && !tls.configured()) {
+      return std::unexpected(Error{.code = ErrorCode::InvalidArgument,
+                                   .sys_errno = 0,
+                                   .message = "TLS listener configured without server.tls_cert and tls_key"});
+    }
+    auto addr = parse_host_port(addr_str, default_transport_port(proto));
+    if (!addr) {
+      return std::unexpected(addr.error());
+    }
+    out.push_back(EncryptedListenerConfig{
+        .proto = proto,
+        .bind_addr = *addr,
+        .reuse_port = sc.reuse_port,
+        .tls = needs_tls ? tls : TlsCredentials{},
+        .doh_path = "/dns-query",
+        .io_timeout_ms = 2000,
+    });
+    return {};
+  };
+
+  if (const auto st = add_listener(sc.listen_tcp, TransportProto::Tcp, false); !st) {
+    return std::unexpected(st.error());
+  }
+  if (const auto st = add_listener(sc.listen_dot, TransportProto::DoT, true); !st) {
+    return std::unexpected(st.error());
+  }
+  if (const auto st = add_listener(sc.listen_doh, TransportProto::DoH, true); !st) {
+    return std::unexpected(st.error());
+  }
+  if (const auto st = add_listener(sc.listen_doq, TransportProto::DoQ, true); !st) {
+    return std::unexpected(st.error());
+  }
+  if (const auto st = add_listener(sc.listen_doh3, TransportProto::DoH3, true); !st) {
+    return std::unexpected(st.error());
+  }
+  return out;
+}
+
+[[nodiscard]] Result<std::unique_ptr<AdminServer>>
+start_admin_server(const AdminConfig &admin_cfg, Metrics &metrics, QueryLog &query_log, RuleAnnotator *annotator,
+                   RuleStore &rule_store, ForwardingResolver *resolver, RuleManager &rule_manager,
+                   ConfigManager &config_manager) {
+  auto hp = split_host_port(admin_cfg.listen, 8080);
+  if (!hp) {
+    std::println(stderr, "nxdrop: invalid admin.listen: {}", hp.error().message);
+    return std::unexpected(hp.error());
+  }
+  auto admin_res = AdminServer::create(AdminServerConfig{
+      .listen_host = hp->first,
+      .listen_port = hp->second,
+      .auth_token = admin_cfg.auth_token,
+      .metrics = &metrics,
+      .query_log = &query_log,
+      .annotator = annotator,
+      .rule_store = &rule_store,
+      .resolver = resolver,
+      .on_reload = [&rule_manager] { return rule_manager.reload(); },
+      .on_add_rule = [&rule_manager](std::string_view rule) { return rule_manager.add_custom_rule(rule); },
+      .on_get_config = [&config_manager] { return config_manager.snapshot(); },
+      .on_save_config = [&config_manager](std::string_view toml_text) { return config_manager.save(toml_text); },
+      .on_get_rules = [&rule_manager] { return rule_manager.overview(); },
+      .on_remove_rule = [&rule_manager](std::string_view rule) { return rule_manager.remove_custom_rule(rule); },
+      .on_add_list = [&rule_manager](const FilterListConfig &fl) { return rule_manager.add_filter_list(fl); },
+      .on_remove_list = [&rule_manager](std::string_view name) { return rule_manager.remove_filter_list(name); },
+      .on_check_updates = [&rule_manager] { return rule_manager.check_for_updates(); },
+  });
+  if (!admin_res) {
+    std::println(stderr, "nxdrop: failed to create AdminServer: {}", admin_res.error().message);
+    return std::unexpected(admin_res.error());
+  }
+  if (const auto st = (*admin_res)->start(); !st) {
+    std::println(stderr, "nxdrop: failed to start AdminServer: {}", st.error().message);
+    return std::unexpected(st.error());
+  }
+  return std::move(*admin_res);
+}
+
+void run_signal_and_dhcp_loop(DaemonSignals signals, ClientRegistry &client_registry, const std::string &dhcp_path,
+                              RuleManager &rule_manager, const RuleStore &rule_store) {
+  auto last_dhcp_check = std::chrono::steady_clock::now();
+  while (signals.stop_requested == nullptr || *signals.stop_requested == 0) {
+    if (signals.reload_requested != nullptr && *signals.reload_requested != 0) {
+      *signals.reload_requested = 0;
+      maybe_reload_dhcp_leases(client_registry, dhcp_path);
+      if (const auto st = rule_manager.reload(); !st) {
+        std::println(stderr, "nxdrop: SIGHUP reload failed: {}", st.error().message);
+      } else {
+        const auto snap = rule_store.load();
+        std::println("nxdrop: reloaded rules (generation={}, rules={})", snap->generation, snap->rule_count);
+      }
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (now - last_dhcp_check >= std::chrono::seconds(1)) {
+      last_dhcp_check = now;
+      maybe_reload_dhcp_leases(client_registry, dhcp_path);
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  }
+}
+
+} // namespace NXDROP_TU
+} // namespace
+
+Status validate_daemon_config(const NxdropConfig &cfg) {
+  if (cfg.upstreams.servers.empty()) {
+    return std::unexpected(
+        Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "upstreams.servers must not be empty"});
+  }
+  ClientRegistry test_reg;
+  if (const auto st = NXDROP_TU::populate_clients(cfg, test_reg); !st) {
+    return std::unexpected(st.error());
+  }
+  if (const auto enc = NXDROP_TU::build_encrypted_listeners(cfg.server); !enc) {
+    return std::unexpected(enc.error());
+  }
+  return {};
+}
+
+int run_daemon(const NxdropConfig &cfg, const std::string &config_path, DaemonSignals signals) {
+  if (cfg.upstreams.servers.empty()) {
+    std::println(stderr, "nxdrop: at least one upstream server must be configured in [upstreams].servers");
+    return 1;
+  }
+
+  auto udp_addr = parse_host_port(cfg.server.listen_udp, 53);
+  if (!udp_addr) {
+    std::println(stderr, "nxdrop: invalid server.listen_udp: {}", udp_addr.error().message);
+    return 1;
+  }
+
+  auto enc_listeners = NXDROP_TU::build_encrypted_listeners(cfg.server);
+  if (!enc_listeners) {
+    std::println(stderr, "nxdrop: invalid encrypted listener config: {}", enc_listeners.error().message);
+    return 1;
+  }
+
+  ClientRegistry client_registry;
+  if (const auto st = NXDROP_TU::populate_clients(cfg, client_registry); !st) {
+    std::println(stderr, "nxdrop: invalid client config: {}", st.error().message);
+    return 1;
+  }
+
+  const ForwardingResolverConfig resolver_cfg{
+      .upstreams = cfg.upstreams.servers,
+      .upstream_timeout_ms = cfg.upstreams.timeout_ms,
+      .cache_config = cfg.cache,
+      .policy = cfg.upstreams.policy,
+      .conditional_rules = cfg.upstreams.conditional,
+  };
+  auto resolver_res = ForwardingResolver::create(resolver_cfg);
+  if (!resolver_res) {
+    std::println(stderr, "nxdrop: failed to create ForwardingResolver: {}", resolver_res.error().message);
+    return 1;
+  }
+  std::unique_ptr<ForwardingResolver> resolver = std::move(*resolver_res);
+
+  auto annotator_res = RuleAnnotator::create();
+  if (!annotator_res) {
+    std::println(stderr, "nxdrop: failed to create RuleAnnotator: {}", annotator_res.error().message);
+    return 1;
+  }
+  const std::unique_ptr<RuleAnnotator> annotator = std::move(*annotator_res);
+
+  RuleStore rule_store;
+  const std::string lists_dir = resolve_lists_dir(cfg.rules.lists_dir, config_path);
+  RuleManager rule_manager(cfg.rules.lists, cfg.rules.custom_rules, lists_dir, cfg.rules.update_interval_secs,
+                           &rule_store, annotator.get());
+  if (const auto st = rule_manager.reload(); !st) {
+    std::println(stderr, "nxdrop: failed to load initial rules: {}", st.error().message);
+    return 1;
+  }
+
+  ListUpdateScheduler list_scheduler(&rule_manager, cfg.rules.update_interval_secs);
+
+  const std::uint32_t worker_count =
+      (cfg.server.workers > 0) ? cfg.server.workers : std::max<std::uint32_t>(1U, std::thread::hardware_concurrency());
+
+  Metrics metrics(worker_count);
+  QueryLog query_log;
+  ConfigManager config_manager(cfg, config_path, resolver.get(), &rule_manager, &rule_store, &list_scheduler,
+                               &validate_daemon_config);
+  rule_manager.set_persist_callback([&config_manager] { config_manager.persist_rules_snapshot(); });
+
+  std::unique_ptr<AdminServer> admin_server;
+  if (cfg.admin.enabled) {
+    auto admin_res = NXDROP_TU::start_admin_server(cfg.admin, metrics, query_log, annotator.get(), rule_store,
+                                                   resolver.get(), rule_manager, config_manager);
+    if (!admin_res) {
+      return 1;
+    }
+    admin_server = std::move(*admin_res);
+  }
+
+  std::vector<std::unique_ptr<DnsServer>> workers;
+  workers.reserve(worker_count);
+  for (std::uint32_t i = 0; i < worker_count; ++i) {
+    DnsServerConfig scfg{};
+    scfg.bind_addr = *udp_addr;
+    scfg.reuse_port = cfg.server.reuse_port || worker_count > 1U;
+    scfg.block_mode = cfg.server.block_mode;
+    scfg.metrics = &metrics;
+    scfg.query_log = &query_log;
+    scfg.worker_id = i;
+    if (i == 0) {
+      scfg.encrypted_listeners = *enc_listeners;
+    }
+    auto srv = DnsServer::create(scfg, resolver->backend(), &rule_store, &client_registry);
+    if (!srv) {
+      std::println(stderr, "nxdrop: failed to create DNS worker {}: {}", i, srv.error().message);
+      if (admin_server) {
+        admin_server->stop();
+      }
+      return 1;
+    }
+    workers.push_back(std::move(*srv));
+  }
+
+  std::vector<std::thread> worker_threads;
+  worker_threads.reserve(workers.size());
+  for (const auto &w : workers) {
+    worker_threads.emplace_back([ptr = w.get()] { ptr->run(); });
+  }
+
+  list_scheduler.start();
+
+  std::println("nxdrop running (workers={}, udp={}, io_backend={}, rules={})", worker_count, cfg.server.listen_udp,
+               workers.front()->io_backend_name(), rule_store.load()->rule_count);
+
+  NXDROP_TU::run_signal_and_dhcp_loop(signals, client_registry, cfg.rules.dhcp_leases_path, rule_manager, rule_store);
+
+  list_scheduler.stop();
+  if (admin_server) {
+    admin_server->stop();
+  }
+  for (const auto &w : workers) {
+    w->stop();
+  }
+  for (std::thread &t : worker_threads) {
+    if (t.joinable()) {
+      t.join();
+    }
+  }
+  return 0;
+}
+
+} // namespace nxdrop

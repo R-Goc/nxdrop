@@ -18,7 +18,10 @@ add_custom_command(
 add_library(nxdrop_core STATIC
     "${WEB_UI_GENERATED_HEADER}"
     admin/AdminServer.cpp
+    common/FileUtil.cpp
     config/Config.cpp
+    config/ConfigManager.cpp
+    daemon/Daemon.cpp
     dns/DnsCache.cpp
     dns/DnsMessage.cpp
     dns/DnsServer.cpp
@@ -35,6 +38,7 @@ add_library(nxdrop_core STATIC
     rules/ListFetcher.cpp
     rules/RuleAnnotator.cpp
     rules/RuleEngine.cpp
+    rules/RuleManager.cpp
     rules/RuleParser.cpp
     transport/ConnectionPool.cpp
     transport/DnsTransport.cpp

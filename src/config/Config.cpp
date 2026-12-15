@@ -5,13 +5,13 @@
 #include <cctype>
 #include <cerrno>
 #include <charconv>
+#include <common/FileUtil.hpp>
 #include <cstdio>
 #include <filesystem>
 #include <format>
 #include <fstream>
 #include <obs/QueryLog.hpp>
 #include <span>
-#include <sstream>
 #include <toml++/toml.hpp>
 #include <unistd.h>
 
@@ -689,18 +689,11 @@ Result<NxdropConfig> load_config_from_string(std::string_view toml_text) {
 }
 
 Result<NxdropConfig> load_config_from_file(const std::string &path) {
-  std::ifstream ifs(path, std::ios::binary);
-  if (!ifs.is_open()) {
-    return std::unexpected(
-        Error{.code = ErrorCode::IoError, .sys_errno = errno, .message = "failed to open configuration file"});
+  auto contents = read_file_to_string(path);
+  if (!contents) {
+    return std::unexpected(contents.error());
   }
-  std::ostringstream ss;
-  ss << ifs.rdbuf();
-  if (ifs.bad()) {
-    return std::unexpected(
-        Error{.code = ErrorCode::IoError, .sys_errno = errno, .message = "failed to read configuration file"});
-  }
-  return load_config_from_string(ss.str());
+  return load_config_from_string(*contents);
 }
 
 std::string serialize_config_to_toml(const NxdropConfig &cfg) {
