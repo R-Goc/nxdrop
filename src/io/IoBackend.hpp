@@ -47,11 +47,19 @@ struct Completion {
   std::uint16_t buf_id{0};
 };
 
+inline constexpr std::uint32_t kIoBackendMaxFiles = 1024;
+inline constexpr std::uint32_t kDefaultIoQueueDepth = 256;
+inline constexpr std::uint32_t kDefaultIoBatchSize = 64;
+inline constexpr std::uint32_t kEpollDiskIoThreads = 2;
+
+static_assert(kIoBackendMaxFiles > 0);
+static_assert(kDefaultIoQueueDepth > 0);
+static_assert(kDefaultIoBatchSize > 0);
+static_assert(kEpollDiskIoThreads > 0);
+
 struct IoBackendConfig {
-  std::uint32_t max_files{1024};
-  std::uint32_t queue_depth{256};
-  std::uint32_t disk_io_threads{2};
-  std::uint32_t batch_size{64};
+  std::uint32_t queue_depth{kDefaultIoQueueDepth};
+  std::uint32_t batch_size{kDefaultIoBatchSize};
   bool prefer_io_uring{true};
 };
 

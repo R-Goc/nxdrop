@@ -195,9 +195,7 @@ TEST_CASE("select_io_backend executes out-of-order read_batch against a real fil
   REQUIRE(std::cmp_equal(written, payload.size()));
 
   auto backend_res = select_io_backend(IoBackendConfig{
-      .max_files = 16,
       .queue_depth = 32,
-      .disk_io_threads = 2,
       .prefer_io_uring = true,
   });
   REQUIRE(backend_res.has_value());
@@ -344,9 +342,7 @@ TEST_CASE("IoBackend submit_recv_multishot receives UDP datagrams into provided 
   REQUIRE(tx_fd >= 0);
 
   auto backend_res = select_io_backend(IoBackendConfig{
-      .max_files = 16,
       .queue_depth = 32,
-      .disk_io_threads = 1,
       .prefer_io_uring = false,
   });
   REQUIRE(backend_res.has_value());

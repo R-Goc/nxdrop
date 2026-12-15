@@ -378,7 +378,7 @@ TEST_CASE("DnsServer hosts inbound encrypted listeners with RuleStore blocking",
       .bind_addr = *lo_zero,
       .reuse_port = true,
       .block_mode = BlockMode::NullIp,
-      .io_config = IoBackendConfig{.max_files = 32, .queue_depth = 64, .disk_io_threads = 1, .prefer_io_uring = false},
+      .io_config = IoBackendConfig{.queue_depth = 64, .prefer_io_uring = false},
       .encrypted_listeners =
           {
               EncryptedListenerConfig{.proto = TransportProto::DoT, .bind_addr = *lo_zero, .tls = creds},
@@ -643,8 +643,7 @@ TEST_CASE("DnsServer dispatches UDP cache misses asynchronously without blocking
           .bind_addr = *lo_zero,
           .reuse_port = true,
           .block_mode = BlockMode::NullIp,
-          .io_config =
-              IoBackendConfig{.max_files = 32, .queue_depth = 64, .disk_io_threads = 1, .prefer_io_uring = false},
+          .io_config = IoBackendConfig{.queue_depth = 64, .prefer_io_uring = false},
           .async_workers = 4,
       },
       *resolver_res, &rule_store);

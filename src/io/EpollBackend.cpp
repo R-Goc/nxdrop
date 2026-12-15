@@ -709,11 +709,6 @@ void epoll_destroy(void *raw_ctx) {
 } // namespace
 
 Result<IoBackend> create_epoll_backend(const IoBackendConfig &config) {
-  if (config.max_files == 0) {
-    return std::unexpected(
-        Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "max_files must be non-zero"});
-  }
-
   const int epoll_fd = ::epoll_create1(EPOLL_CLOEXEC);
   if (epoll_fd < 0) {
     return std::unexpected(Error{.code = ErrorCode::IoError, .sys_errno = errno, .message = "epoll_create1 failed"});
@@ -747,15 +742,14 @@ Result<IoBackend> create_epoll_backend(const IoBackendConfig &config) {
   ctx->tx_batch.reserve(ctx->batch_size);
   ctx->tx_msgs.resize(ctx->batch_size);
   ctx->tx_iovs.resize(ctx->batch_size);
-  ctx->file_slots.assign(config.max_files, -1);
-  ctx->free_file_slots.resize(config.max_files);
-  for (std::uint32_t i = 0; i < config.max_files; ++i) {
-    ctx->free_file_slots[i] = config.max_files - 1 - i;
+  ctx->file_slots.assign(kIoBackendMaxFiles, -1);
+  ctx->free_file_slots.resize(kIoBackendMaxFiles);
+  for (std::uint32_t i = 0; i < kIoBackendMaxFiles; ++i) {
+    ctx->free_file_slots[i] = kIoBackendMaxFiles - 1 - i;
   }
 
-  const std::uint32_t thread_count = std::max<std::uint32_t>(1, config.disk_io_threads);
-  ctx->disk_workers.reserve(thread_count);
-  for (std::uint32_t i = 0; i < thread_count; ++i) {
+  ctx->disk_workers.reserve(kEpollDiskIoThreads);
+  for (std::uint32_t i = 0; i < kEpollDiskIoThreads; ++i) {
     ctx->disk_workers.emplace_back(&EpollContext::worker_loop, ctx);
   }
 

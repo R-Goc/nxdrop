@@ -617,21 +617,18 @@ void uring_destroy(void *raw_ctx) {
 } // namespace
 
 Result<IoBackend> try_create_io_uring_backend(const IoBackendConfig &config) {
-  if (config.max_files == 0 || config.queue_depth == 0) {
-    return std::unexpected(Error{
-        .code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "max_files and queue_depth must be non-zero"});
-  }
+  const std::uint32_t queue_depth = (config.queue_depth > 0) ? config.queue_depth : kDefaultIoQueueDepth;
 
   auto *ctx = new IoUringContext();
   io_uring_params params{};
   params.flags = IORING_SETUP_R_DISABLED | IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN;
-  int rc = io_uring_queue_init_params(config.queue_depth, &ctx->ring, &params);
+  int rc = io_uring_queue_init_params(queue_depth, &ctx->ring, &params);
   if (rc == 0) {
     ctx->ring_disabled = true;
   } else {
-    rc = io_uring_queue_init(config.queue_depth, &ctx->ring, IORING_SETUP_COOP_TASKRUN);
+    rc = io_uring_queue_init(queue_depth, &ctx->ring, IORING_SETUP_COOP_TASKRUN);
     if (rc < 0) {
-      rc = io_uring_queue_init(config.queue_depth, &ctx->ring, 0);
+      rc = io_uring_queue_init(queue_depth, &ctx->ring, 0);
     }
   }
   if (rc < 0) {
@@ -646,14 +643,14 @@ Result<IoBackend> try_create_io_uring_backend(const IoBackendConfig &config) {
   }
 #endif
 
-  const std::size_t max_op_slots = std::max<std::size_t>(1024U, static_cast<std::size_t>(config.queue_depth) * 2U);
+  const std::size_t max_op_slots = std::max<std::size_t>(1024U, static_cast<std::size_t>(queue_depth) * 2U);
   ctx->op_slots.resize(max_op_slots);
   ctx->free_op_slots.resize(max_op_slots);
   for (std::size_t i = 0; i < max_op_slots; ++i) {
     ctx->free_op_slots[i] = static_cast<std::uint64_t>(max_op_slots - 1U - i);
   }
 
-  const int reg_rc = io_uring_register_files_sparse(&ctx->ring, config.max_files);
+  const int reg_rc = io_uring_register_files_sparse(&ctx->ring, kIoBackendMaxFiles);
   if (reg_rc < 0) {
     io_uring_queue_exit(&ctx->ring);
     delete ctx;
@@ -661,10 +658,10 @@ Result<IoBackend> try_create_io_uring_backend(const IoBackendConfig &config) {
         .code = ErrorCode::NotSupported, .sys_errno = -reg_rc, .message = "io_uring_register_files_sparse failed"});
   }
 
-  ctx->file_slots.assign(config.max_files, -1);
-  ctx->free_file_slots.resize(config.max_files);
-  for (std::uint32_t i = 0; i < config.max_files; ++i) {
-    ctx->free_file_slots[i] = config.max_files - 1 - i;
+  ctx->file_slots.assign(kIoBackendMaxFiles, -1);
+  ctx->free_file_slots.resize(kIoBackendMaxFiles);
+  for (std::uint32_t i = 0; i < kIoBackendMaxFiles; ++i) {
+    ctx->free_file_slots[i] = kIoBackendMaxFiles - 1 - i;
   }
 
   return IoBackend{
