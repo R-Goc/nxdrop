@@ -29,21 +29,33 @@ template <std::size_t N>
   return src.copy(dst.data(), N);
 }
 
-void append_ndjson_line(std::string &out, const QueryLogEntry &e) {
-  if (e.rule_text.empty()) {
-    out += std::format(
-        R"({{"ts":"{}","client":"{}","qname":"{}","qtype":"{}","action":"{}","cache":"{}","latency_us":{}}})"
-        "\n",
-        format_iso8601_utc(e.timestamp_ms), escape_json_string(e.client_ip), escape_json_string(e.qname),
-        dns_qtype_name(e.qtype), match_action_name(e.action), cache_status_name(e.cache_status), e.latency_us);
-  } else {
-    out += std::format(
-        R"({{"ts":"{}","client":"{}","qname":"{}","qtype":"{}","action":"{}","cache":"{}","latency_us":{},"rule":"{}"}})"
-        "\n",
-        format_iso8601_utc(e.timestamp_ms), escape_json_string(e.client_ip), escape_json_string(e.qname),
-        dns_qtype_name(e.qtype), match_action_name(e.action), cache_status_name(e.cache_status), e.latency_us,
-        escape_json_string(e.rule_text));
+void append_tsv_field(std::string &out, std::string_view sv) {
+  for (const char ch : sv) {
+    if (ch == '\t' || ch == '\r' || ch == '\n') {
+      out.push_back(' ');
+    } else {
+      out.push_back(ch);
+    }
   }
+}
+
+void append_tsv_line(std::string &out, const QueryLogEntry &e) {
+  out += format_iso8601_utc(e.timestamp_ms);
+  out.push_back('\t');
+  append_tsv_field(out, e.client_ip);
+  out.push_back('\t');
+  append_tsv_field(out, e.qname);
+  out.push_back('\t');
+  out += dns_qtype_name(e.qtype);
+  out.push_back('\t');
+  out += match_action_name(e.action);
+  out.push_back('\t');
+  out += cache_status_name(e.cache_status);
+  out.push_back('\t');
+  out += std::to_string(e.latency_us);
+  out.push_back('\t');
+  append_tsv_field(out, e.rule_text);
+  out.push_back('\n');
 }
 
 struct TaggedEntry {
@@ -564,7 +576,7 @@ Status QueryLog::flush_to_file(const std::string &path) const {
   std::string buf;
   buf.reserve(snapshot.size() * 192U);
   for (const NXDROP_TU::TaggedEntry &item : snapshot) {
-    NXDROP_TU::append_ndjson_line(buf, item.entry);
+    NXDROP_TU::append_tsv_line(buf, item.entry);
   }
 
   if (!buf.empty() && std::fwrite(buf.data(), 1, buf.size(), fp) != buf.size()) {
@@ -629,7 +641,7 @@ Result<std::size_t> QueryLog::flush_new(const QueryLogFlushOptions &opts) {
   std::string ndjson;
   ndjson.reserve(batch.size() * 192U);
   for (const NXDROP_TU::TaggedEntry &item : batch) {
-    NXDROP_TU::append_ndjson_line(ndjson, item.entry);
+    NXDROP_TU::append_tsv_line(ndjson, item.entry);
   }
 
   std::string compressed;

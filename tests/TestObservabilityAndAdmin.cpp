@@ -174,10 +174,10 @@ TEST_CASE("QueryLog ring buffer wraps around, orders newest-first, and flushes t
   REQUIRE(st.has_value());
 
   const std::string written = NXDROP_TU::read_file_contents(tmp.path);
-  CHECK(written.contains("\"qname\":\"q3.example.com\""));
-  CHECK(written.contains("\"qname\":\"q4.example.com\""));
-  CHECK(written.contains("\"qname\":\"q5.example.com\""));
-  CHECK_FALSE(written.contains("\"qname\":\"q1.example.com\""));
+  CHECK(written.contains("\tq3.example.com\t"));
+  CHECK(written.contains("\tq4.example.com\t"));
+  CHECK(written.contains("\tq5.example.com\t"));
+  CHECK_FALSE(written.contains("\tq1.example.com\t"));
 }
 
 TEST_CASE("RuleAnnotator resolves rule lines via IoBackend batch pread with 8-way CLOCK cache", "[rules][annotator]") {
@@ -1628,9 +1628,9 @@ TEST_CASE("QueryLog flush_new_to_file appends only new entries across batches an
     lines.push_back(line);
   }
   REQUIRE(lines.size() == 3);
-  CHECK(lines[0].contains("\"qname\":\"b1-first.test\""));
-  CHECK(lines[1].contains("\"qname\":\"b1-second.test\""));
-  CHECK(lines[2].contains("\"qname\":\"b2-third.test\""));
+  CHECK(lines[0].contains("\tb1-first.test\t"));
+  CHECK(lines[1].contains("\tb1-second.test\t"));
+  CHECK(lines[2].contains("\tb2-third.test\t"));
 }
 
 TEST_CASE("Config admin.query_log_path and query_log_flush_secs round-trip through TOML and validate bounds",
@@ -1730,13 +1730,10 @@ TEST_CASE("QueryLog clean NDJSON disk format resolves rules via RuleAnnotator an
   }
   REQUIRE(lines.size() == 2);
 
-  CHECK(lines[0] == R"({"ts":"2026-12-15T09:12:34.123Z","client":"192.168.1.10","qname":"ads.example.com",)"
-                    R"("qtype":"A","action":"block","cache":"miss","latency_us":15,"rule":"||ads.example.com^"})");
-  CHECK(lines[1] == R"({"ts":"2026-12-15T09:12:34.456Z","client":"2001:db8::1","qname":"ok.example.com",)"
-                    R"("qtype":"HTTPS","action":"allow","cache":"hit","latency_us":4})");
+  CHECK(lines[0] == "2026-12-15T09:12:34.123Z\t192.168.1.10\tads.example.com\tA\tblock\tmiss\t15\t||ads.example.com^");
+  CHECK(lines[1] == "2026-12-15T09:12:34.456Z\t2001:db8::1\tok.example.com\tHTTPS\tallow\thit\t4\t");
   CHECK_FALSE(contents.contains("list_idx"));
   CHECK_FALSE(contents.contains("file_offset"));
-  CHECK_FALSE(lines[1].contains("\"rule\""));
 }
 
 TEST_CASE("QueryLog zstd compression appends concatenated frames readable by ZSTD_decompressStream",
@@ -1824,9 +1821,9 @@ TEST_CASE("QueryLog zstd compression appends concatenated frames readable by ZST
     lines.push_back(line);
   }
   REQUIRE(lines.size() == 3);
-  CHECK(lines[0].contains("\"qname\":\"frame1-a.example\""));
-  CHECK(lines[1].contains("\"qname\":\"frame1-b.example\""));
-  CHECK(lines[2].contains("\"qname\":\"frame2-c.example\""));
+  CHECK(lines[0].contains("\tframe1-a.example\t"));
+  CHECK(lines[1].contains("\tframe1-b.example\t"));
+  CHECK(lines[2].contains("\tframe2-c.example\t"));
 }
 
 TEST_CASE("QueryLog rotates on max_bytes and prunes rotated files older than retention_days", "[obs][querylog]") {
@@ -1928,8 +1925,8 @@ TEST_CASE("QueryLogFlusher wakes on high-watermark and QueryLog tracks dropped_o
   flusher.stop();
 
   const std::string written = NXDROP_TU::read_file_contents(tmp.path);
-  CHECK(written.contains("\"qname\":\"hwm0.example\""));
-  CHECK(written.contains("\"qname\":\"final-on-stop.example\""));
+  CHECK(written.contains("\thwm0.example\t"));
+  CHECK(written.contains("\tfinal-on-stop.example\t"));
 
   // Dropped accounting when ring buffer overwrites before flush.
   nxdrop::QueryLog small_log(4, 1);
