@@ -836,6 +836,24 @@ struct AdminServer::Impl {
     res.set_content(std::format(R"({{"status":"ok","mode":"{}"}})", upstream_policy_name(*policy)), "application/json");
   }
 
+  void handle_clear_cache(const httplib::Request &req, httplib::Response &res) const {
+    if (!check_auth(req, res) || !check_json_content_type(req, res)) {
+      return;
+    }
+    std::size_t entries_removed = 0;
+    if (config.on_clear_cache) {
+      entries_removed = config.on_clear_cache();
+    } else if (config.resolver != nullptr) {
+      entries_removed = config.resolver->clear_cache();
+    } else {
+      res.status = 501;
+      res.set_content(R"({"error":"clear cache handler not configured"})", "application/json");
+      return;
+    }
+    res.status = 200;
+    res.set_content(std::format(R"({{"cleared":true,"entries_removed":{}}})", entries_removed), "application/json");
+  }
+
   void respond_rule_status(httplib::Response &res) const {
     std::uint64_t generation = 0;
     std::uint32_t rule_count = 0;
@@ -1234,6 +1252,8 @@ struct AdminServer::Impl {
                [this](const httplib::Request &req, httplib::Response &res) { handle_querylog(req, res); });
     server.Post("/api/upstream-mode",
                 [this](const httplib::Request &req, httplib::Response &res) { handle_upstream_mode(req, res); });
+    server.Post("/api/cache/clear",
+                [this](const httplib::Request &req, httplib::Response &res) { handle_clear_cache(req, res); });
     server.Post("/api/reload",
                 [this](const httplib::Request &req, httplib::Response &res) { handle_reload(req, res); });
     server.Get("/api/rules",

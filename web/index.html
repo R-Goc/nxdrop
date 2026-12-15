@@ -116,6 +116,7 @@
               <option value="round_robin">round_robin</option>
             </select>
             <button type="button" class="btn btn-pri btn-sm" id="applyPolicyBtn">Apply</button>
+            <button type="button" class="btn btn-sec btn-sm" id="clearCacheBtn">Clear Cache</button>
           </div>
         </div>
         <div class="pool-strip" id="poolStrip">
@@ -387,7 +388,16 @@
               <label>Max Entries / Shard<input id="cfg_cache_entries" type="number" min="1"></label>
               <label>Stale Grace (secs)<input id="cfg_cache_stale_grace" type="number" min="0"></label>
               <label>Stale Reply TTL (secs)<input id="cfg_cache_stale_ttl" type="number" min="0"></label>
+              <label>Min TTL (secs)<input id="cfg_cache_min_ttl" type="number" min="0" placeholder="0 (disabled)"></label>
               <label>Max TTL (secs)<input id="cfg_cache_max_ttl" type="number" min="1"></label>
+              <label class="check-label"><input id="cfg_cache_optimistic" type="checkbox"><span>Optimistic Caching</span></label>
+              <label>Optimistic Max Age (secs)<input id="cfg_cache_optimistic_max_age" type="number" min="0" placeholder="86400"></label>
+            </div>
+            <div class="dyn-block">
+              <div class="dyn-head">
+                <span>Cache Maintenance</span>
+                <button type="button" class="btn btn-sec btn-sm" id="cfgClearCacheBtn">Clear Cache</button>
+              </div>
             </div>
           </fieldset>
 

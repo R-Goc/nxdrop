@@ -754,3 +754,203 @@ TEST_CASE("End-to-end UDP DnsServer serves $dnsrewrite rules for A, AAAA, CNAME,
   server->stop();
   server_thread.join();
 }
+
+TEST_CASE("DnsCache clamps min_ttl_secs, deduplicates optimistic refreshes, and clears cleanly",
+          "[dns][cache][optimistic]") {
+  DnsCache cache(DnsCacheConfig{
+      .shard_count = 4,
+      .max_entries_per_shard = 16,
+      .stale_grace_secs = 10,
+      .stale_reply_ttl_secs = 5,
+      .min_ttl_secs = 60,
+      .max_ttl_secs = 300,
+      .optimistic = true,
+      .optimistic_max_age_secs = 3600,
+  });
+
+  const auto t0 = DnsCache::Clock::now();
+  std::array<std::byte, 512> out{};
+
+  // 1. min_ttl_secs clamping (10s -> 60s) and max_ttl_secs clamping (600s -> 300s).
+  const DnsCacheKeyView key_min{.qname = "min.example", .qtype = kDnsTypeA, .qclass = kDnsClassIn, .dnssec_ok = false};
+  const auto resp_short = NXDROP_TU::make_a_response(0x1001, "min.example", 10, {10, 0, 0, 1}, false, false);
+  cache.insert(key_min, resp_short, 10, t0);
+
+  auto hit_min = cache.lookup(key_min, t0 + std::chrono::seconds(15), out, 0x2001);
+  REQUIRE(hit_min.has_value());
+  REQUIRE(hit_min->status == CacheLookupStatus::Hit);
+  REQUIRE(hit_min->remaining_ttl == 45);
+  REQUIRE_FALSE(hit_min->needs_refresh);
+  const auto wire_ttl = extract_min_ttl(std::span<const std::byte>(out.data(), hit_min->bytes_written));
+  REQUIRE(wire_ttl.has_value());
+  REQUIRE(*wire_ttl == 45);
+
+  // Near-expiry optimistic prefetch (<= 10% of original_ttl=60 -> remaining <= 6s).
+  auto prefetch1 = cache.lookup(key_min, t0 + std::chrono::seconds(55), out, 0x2002);
+  REQUIRE(prefetch1.has_value());
+  REQUIRE(prefetch1->status == CacheLookupStatus::Hit);
+  REQUIRE(prefetch1->remaining_ttl == 5);
+  REQUIRE(prefetch1->needs_refresh);
+
+  // Deduplicated on subsequent hit within refresh window.
+  auto prefetch2 = cache.lookup(key_min, t0 + std::chrono::seconds(56), out, 0x2003);
+  REQUIRE(prefetch2.has_value());
+  REQUIRE(prefetch2->status == CacheLookupStatus::Hit);
+  REQUIRE_FALSE(prefetch2->needs_refresh);
+
+  // 2. Optimistic stale hit beyond stale_grace_secs (10s) up to optimistic_max_age_secs (3600s).
+  const DnsCacheKeyView key_opt{.qname = "opt.example", .qtype = kDnsTypeA, .qclass = kDnsClassIn, .dnssec_ok = false};
+  const auto resp_opt = NXDROP_TU::make_a_response(0x3001, "opt.example", 100, {10, 0, 0, 2}, false, false);
+  cache.insert(key_opt, resp_opt, 100, t0);
+
+  auto stale1 = cache.lookup(key_opt, t0 + std::chrono::seconds(500), out, 0x3002);
+  REQUIRE(stale1.has_value());
+  REQUIRE(stale1->status == CacheLookupStatus::StaleHit);
+  REQUIRE(stale1->remaining_ttl == 5);
+  REQUIRE(stale1->needs_refresh);
+
+  // Deduplicated immediately after.
+  auto stale2 = cache.lookup(key_opt, t0 + std::chrono::seconds(501), out, 0x3003);
+  REQUIRE(stale2.has_value());
+  REQUIRE(stale2->status == CacheLookupStatus::StaleHit);
+  REQUIRE_FALSE(stale2->needs_refresh);
+
+  // Allowed again after refresh cooldown window (5s).
+  auto stale3 = cache.lookup(key_opt, t0 + std::chrono::seconds(506), out, 0x3004);
+  REQUIRE(stale3.has_value());
+  REQUIRE(stale3->status == CacheLookupStatus::StaleHit);
+  REQUIRE(stale3->needs_refresh);
+
+  // Expired beyond optimistic_max_age_secs (100 + 3600 = 3700s).
+  auto expired = cache.lookup(key_opt, t0 + std::chrono::seconds(3701), out, 0x3005);
+  REQUIRE(expired.has_value());
+  REQUIRE(expired->status == CacheLookupStatus::Miss);
+
+  // 3. clear() empties all shards.
+  const DnsCacheKeyView key_c1{.qname = "c1.example", .qtype = kDnsTypeA, .qclass = kDnsClassIn, .dnssec_ok = false};
+  const DnsCacheKeyView key_c2{.qname = "c2.example", .qtype = kDnsTypeA, .qclass = kDnsClassIn, .dnssec_ok = false};
+  cache.insert(key_c1, resp_opt, 100, t0);
+  cache.insert(key_c2, resp_opt, 100, t0);
+  REQUIRE(cache.size() >= 2);
+  cache.clear();
+  REQUIRE(cache.size() == 0);
+  REQUIRE(cache.lookup(key_c1, t0, out, 0x4001)->status == CacheLookupStatus::Miss);
+  REQUIRE(cache.lookup(key_c2, t0, out, 0x4002)->status == CacheLookupStatus::Miss);
+}
+
+TEST_CASE("End-to-end DnsServer optimistic background refresh serves stale instantly and refreshes cache",
+          "[dns][e2e][optimistic]") {
+  const auto lo_zero = SocketAddr::from_ipv4("127.0.0.1", 0);
+  REQUIRE(lo_zero.has_value());
+
+  const auto upstream_fd_res = create_udp_socket(*lo_zero, false);
+  REQUIRE(upstream_fd_res.has_value());
+  const int upstream_fd = *upstream_fd_res;
+
+  const auto upstream_addr_res = get_bound_addr(upstream_fd);
+  REQUIRE(upstream_addr_res.has_value());
+  const SocketAddr upstream_addr = *upstream_addr_res;
+
+  std::atomic<bool> upstream_stop{false};
+  std::atomic<int> upstream_hits{0};
+  std::thread upstream_thread([&] {
+    std::array<std::byte, 4096> buf{};
+    while (!upstream_stop.load(std::memory_order_relaxed)) {
+      pollfd pfd{};
+      pfd.fd = upstream_fd;
+      pfd.events = POLLIN;
+      if (::poll(&pfd, 1, 20) <= 0) {
+        continue;
+      }
+      SocketAddr client{};
+      client.len = sizeof(client.storage);
+      const ssize_t n = ::recvfrom(upstream_fd, buf.data(), buf.size(), 0, client.raw(), &client.len);
+      if (n <= 0) {
+        continue;
+      }
+      DnsQuestion q{};
+      if (!parse_dns_query(std::span<const std::byte>(buf.data(), static_cast<std::size_t>(n)), q)) {
+        continue;
+      }
+      const int hit = upstream_hits.fetch_add(1, std::memory_order_relaxed) + 1;
+      const std::uint32_t ttl = (hit == 1) ? 1U : 120U;
+      const std::array<std::uint8_t, 4> ip =
+          (hit == 1) ? std::array<std::uint8_t, 4>{198, 51, 100, 1} : std::array<std::uint8_t, 4>{198, 51, 100, 2};
+      const auto reply = NXDROP_TU::make_a_response(q.id, q.qname(), ttl, ip, false, q.has_edns);
+      (void)::sendto(upstream_fd, reply.data(), reply.size(), 0, client.raw(), client.len);
+    }
+  });
+
+  auto resolver_res = create_forwarding_resolver(ForwardingResolverConfig{
+      .upstreams = {upstream_addr},
+      .upstream_timeout_ms = 1000,
+      .cache_config =
+          DnsCacheConfig{
+              .stale_grace_secs = 0,
+              .stale_reply_ttl_secs = 5,
+              .optimistic = true,
+              .optimistic_max_age_secs = 3600,
+          },
+  });
+  REQUIRE(resolver_res.has_value());
+
+  auto server_res = DnsServer::create(
+      DnsServerConfig{
+          .bind_addr = *lo_zero,
+          .reuse_port = false,
+          .block_mode = BlockMode::NullIp,
+          .io_config = IoBackendConfig{.sq_entries = 64, .cq_entries = 128, .prefer_io_uring = false},
+      },
+      *resolver_res, nullptr);
+  REQUIRE(server_res.has_value());
+  auto server = std::move(*server_res);
+  const SocketAddr server_addr = server->bound_addr();
+
+  std::thread server_thread([&] { server->run(); });
+
+  // 1. Cold cache miss -> 198.51.100.1 with TTL=1s.
+  const auto r1 = NXDROP_TU::udp_exchange(server_addr, NXDROP_TU::make_query(0x5001, "opt-e2e.example", kDnsTypeA));
+  REQUIRE(r1.size() >= 4);
+  REQUIRE(r1[r1.size() - 1] == std::byte{1});
+  REQUIRE(upstream_hits.load() == 1);
+
+  // Wait for 1s TTL to expire (stale_grace_secs=0, so only optimistic keeps it servable).
+  std::this_thread::sleep_for(std::chrono::milliseconds(1150));
+
+  // 2. Client gets instant stale reply (198.51.100.1, TTL=5s) and triggers async background refresh.
+  const auto r2 = NXDROP_TU::udp_exchange(server_addr, NXDROP_TU::make_query(0x5002, "opt-e2e.example", kDnsTypeA));
+  REQUIRE(r2.size() >= 4);
+  REQUIRE(r2[r2.size() - 1] == std::byte{1});
+  const auto r2_ttl = extract_min_ttl(r2);
+  REQUIRE(r2_ttl.has_value());
+  REQUIRE(*r2_ttl == 5);
+
+  // Wait for background refresh to complete against upstream.
+  for (int i = 0; i < 100 && upstream_hits.load() < 2; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  REQUIRE(upstream_hits.load() == 2);
+
+  // Small pause so ForwardingResolver::resolve finishes inserting into cache after upstream sends reply.
+  bool saw_refreshed = false;
+  for (int i = 0; i < 50; ++i) {
+    const auto r3 = NXDROP_TU::udp_exchange(server_addr, NXDROP_TU::make_query(0x5003, "opt-e2e.example", kDnsTypeA));
+    REQUIRE(r3.size() >= 4);
+    if (r3[r3.size() - 1] == std::byte{2}) {
+      const auto r3_ttl = extract_min_ttl(r3);
+      REQUIRE(r3_ttl.has_value());
+      REQUIRE(*r3_ttl >= 100);
+      saw_refreshed = true;
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  REQUIRE(saw_refreshed);
+  REQUIRE(upstream_hits.load() == 2);
+
+  server->stop();
+  server_thread.join();
+  upstream_stop.store(true, std::memory_order_relaxed);
+  upstream_thread.join();
+  ::close(upstream_fd);
+}

@@ -46,7 +46,10 @@ shard_count = 16
 max_entries_per_shard = 1024
 stale_grace_secs = 30
 stale_reply_ttl_secs = 5
+min_ttl_secs = 0               # 0 = disabled; clamp positive TTLs up to this floor
 max_ttl_secs = 86400
+optimistic = false             # serve stale entries immediately and refresh in background
+optimistic_max_age_secs = 86400 # max stale age (secs) when optimistic caching is enabled
 
 [rules]
 update_interval_secs = 3600    # 0 = disabled, default 3600 (1 hour), max 2592000 (30 days)

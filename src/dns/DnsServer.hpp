@@ -75,6 +75,7 @@ private:
     DnsQuestion question{};
     ClientContext client_ctx{};
     std::shared_ptr<const RuleSnapshot> snapshot;
+    bool background_refresh{false};
   };
 
   struct CompletedUdpReply {
@@ -89,6 +90,9 @@ private:
   [[nodiscard]] Status post_wakeup_recv();
   void notify_wakeup() const noexcept;
   void drain_completed_replies();
+  void enqueue_background_refresh(std::span<const std::byte> query_wire, const SocketAddr &peer,
+                                  const DnsQuestion &question, const ClientContext &client_ctx,
+                                  std::shared_ptr<const RuleSnapshot> snapshot);
   void async_worker_loop();
   [[nodiscard]] Result<std::size_t>
   finalize_resolved_response(std::span<const std::byte> query_wire, const DnsQuestion &question,

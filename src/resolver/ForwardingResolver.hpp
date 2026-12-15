@@ -58,6 +58,8 @@ public:
   [[nodiscard]] UpstreamPolicy policy() const noexcept;
   [[nodiscard]] ConnectionPoolStats connection_pool_stats() const noexcept;
   [[nodiscard]] std::vector<UpstreamHealthSnapshot> upstream_health() const;
+  [[nodiscard]] std::size_t cache_size() const noexcept;
+  std::size_t clear_cache() noexcept;
 
   [[nodiscard]] Result<CachedResolveResult> try_resolve_cached(const DnsQuestion &question,
                                                                std::span<std::byte> out_buf);

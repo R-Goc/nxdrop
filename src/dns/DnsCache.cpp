@@ -86,6 +86,20 @@ Result<CacheLookupResult> DnsCache::lookup(const DnsCacheKeyView &key, Clock::ti
   std::memcpy(out_buf.data(), entry_it->wire.data(), nbytes);
   const auto out_slice = out_buf.first(nbytes);
 
+  const auto should_trigger_refresh = [&](Entry &entry) noexcept -> bool {
+    if (!entry.refreshing) {
+      entry.refreshing = true;
+      entry.last_refresh_at = now;
+      return true;
+    }
+    const auto refresh_window = std::chrono::seconds(std::max<std::uint32_t>(5U, config_.stale_reply_ttl_secs));
+    if (now >= entry.last_refresh_at && (now - entry.last_refresh_at) >= refresh_window) {
+      entry.last_refresh_at = now;
+      return true;
+    }
+    return false;
+  };
+
   if (now < entry_it->expires_at) {
     const auto elapsed =
         now > entry_it->inserted_at
@@ -97,14 +111,29 @@ Result<CacheLookupResult> DnsCache::lookup(const DnsCacheKeyView &key, Clock::ti
     }
     const auto remaining = static_cast<std::uint32_t>(
         std::chrono::duration_cast<std::chrono::seconds>(entry_it->expires_at - now).count());
-    return CacheLookupResult{.status = CacheLookupStatus::Hit, .bytes_written = nbytes, .remaining_ttl = remaining};
+    bool needs_refresh = false;
+    if (config_.optimistic && entry_it->original_ttl > 0 &&
+        static_cast<std::uint64_t>(remaining) * 10ULL <= static_cast<std::uint64_t>(entry_it->original_ttl)) {
+      needs_refresh = should_trigger_refresh(*entry_it);
+    }
+    return CacheLookupResult{
+        .status = CacheLookupStatus::Hit,
+        .bytes_written = nbytes,
+        .remaining_ttl = remaining,
+        .needs_refresh = needs_refresh,
+    };
   }
 
   if (const auto st = rewrite_response_id_and_ttl(out_slice, new_txid, 0, config_.stale_reply_ttl_secs); !st) {
     return std::unexpected(st.error());
   }
+  const bool needs_refresh = should_trigger_refresh(*entry_it);
   return CacheLookupResult{
-      .status = CacheLookupStatus::StaleHit, .bytes_written = nbytes, .remaining_ttl = config_.stale_reply_ttl_secs};
+      .status = CacheLookupStatus::StaleHit,
+      .bytes_written = nbytes,
+      .remaining_ttl = config_.stale_reply_ttl_secs,
+      .needs_refresh = needs_refresh,
+  };
 }
 
 void DnsCache::insert(const DnsCacheKeyView &key, std::span<const std::byte> response_wire, std::uint32_t ttl_secs,
@@ -114,20 +143,39 @@ void DnsCache::insert(const DnsCacheKeyView &key, std::span<const std::byte> res
     return;
   }
 
-  const std::uint32_t clamped_ttl = std::min(ttl_secs, config_.max_ttl_secs);
+  std::uint32_t clamped_ttl = ttl_secs;
+  if (config_.min_ttl_secs > 0) {
+    clamped_ttl = std::max(clamped_ttl, config_.min_ttl_secs);
+  }
+  clamped_ttl = std::min(clamped_ttl, config_.max_ttl_secs);
+
+  std::vector<std::byte> stored_wire(response_wire.begin(), response_wire.end());
+  if (clamped_ttl != ttl_secs) {
+    DnsHeader hdr{};
+    if (parse_dns_header(stored_wire, hdr).has_value() &&
+        !rewrite_response_id_and_ttl(stored_wire, hdr.id, 0, clamped_ttl).has_value()) {
+      return;
+    }
+  }
+
   const auto expires_at = now + std::chrono::seconds(clamped_ttl);
-  const auto stale_until = expires_at + std::chrono::seconds(config_.stale_grace_secs);
+  const std::uint32_t effective_grace = config_.optimistic
+                                            ? std::max(config_.stale_grace_secs, config_.optimistic_max_age_secs)
+                                            : config_.stale_grace_secs;
+  const auto stale_until = expires_at + std::chrono::seconds(effective_grace);
 
   Shard &shard = shards_[shard_index(key)];
   const std::scoped_lock lock(shard.mu);
 
   if (const auto it = shard.index.find(key); it != shard.index.end()) {
     const auto entry_it = it->second;
-    entry_it->wire.assign(response_wire.begin(), response_wire.end());
+    entry_it->wire = std::move(stored_wire);
     entry_it->inserted_at = now;
     entry_it->expires_at = expires_at;
     entry_it->stale_until = stale_until;
     entry_it->original_ttl = clamped_ttl;
+    entry_it->refreshing = false;
+    entry_it->last_refresh_at = Clock::time_point{};
     shard.lru.splice(shard.lru.begin(), shard.lru, entry_it);
     return;
   }
@@ -147,13 +195,23 @@ void DnsCache::insert(const DnsCacheKeyView &key, std::span<const std::byte> res
 
   shard.lru.push_front(Entry{
       .key = owned_key,
-      .wire = std::vector<std::byte>(response_wire.begin(), response_wire.end()),
+      .wire = std::move(stored_wire),
       .inserted_at = now,
       .expires_at = expires_at,
       .stale_until = stale_until,
       .original_ttl = clamped_ttl,
+      .refreshing = false,
+      .last_refresh_at = Clock::time_point{},
   });
   shard.index.emplace(std::move(owned_key), shard.lru.begin());
+}
+
+void DnsCache::clear() noexcept {
+  for (Shard &shard : shards_) {
+    const std::scoped_lock lock(shard.mu);
+    shard.index.clear();
+    shard.lru.clear();
+  }
 }
 
 std::size_t DnsCache::size() const noexcept {

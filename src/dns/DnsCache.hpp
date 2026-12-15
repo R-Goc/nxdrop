@@ -40,6 +40,7 @@ struct CacheLookupResult {
   CacheLookupStatus status{CacheLookupStatus::Miss};
   std::size_t bytes_written{0};
   std::uint32_t remaining_ttl{0};
+  bool needs_refresh{false};
 };
 
 struct DnsCacheConfig {
@@ -47,7 +48,10 @@ struct DnsCacheConfig {
   std::size_t max_entries_per_shard{1024};
   std::uint32_t stale_grace_secs{30};
   std::uint32_t stale_reply_ttl_secs{5};
+  std::uint32_t min_ttl_secs{0};
   std::uint32_t max_ttl_secs{86400};
+  bool optimistic{false};
+  std::uint32_t optimistic_max_age_secs{86400};
 
   bool operator==(const DnsCacheConfig &) const = default;
 };
@@ -70,6 +74,8 @@ public:
   void insert(const DnsCacheKeyView &key, std::span<const std::byte> response_wire, std::uint32_t ttl_secs,
               Clock::time_point now);
 
+  void clear() noexcept;
+
   [[nodiscard]] std::size_t size() const noexcept;
   [[nodiscard]] std::size_t shard_count() const noexcept { return shards_.size(); }
 
@@ -81,6 +87,8 @@ private:
     Clock::time_point expires_at;
     Clock::time_point stale_until;
     std::uint32_t original_ttl{0};
+    bool refreshing{false};
+    Clock::time_point last_refresh_at{};
   };
 
   struct KeyHash {

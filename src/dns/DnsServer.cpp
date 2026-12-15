@@ -357,6 +357,27 @@ void DnsServer::drain_completed_replies() {
   }
 }
 
+void DnsServer::enqueue_background_refresh(std::span<const std::byte> query_wire, const SocketAddr &peer,
+                                           const DnsQuestion &question, const ClientContext &client_ctx,
+                                           std::shared_ptr<const RuleSnapshot> snapshot) {
+  {
+    const std::scoped_lock lock(job_mu_);
+    if (workers_stopping_) {
+      return;
+    }
+    pending_jobs_.push_back(PendingQueryJob{
+        .query_wire = std::vector<std::byte>(query_wire.begin(), query_wire.end()),
+        .peer = peer,
+        .started_at = std::chrono::steady_clock::now(),
+        .question = question,
+        .client_ctx = client_ctx,
+        .snapshot = std::move(snapshot),
+        .background_refresh = true,
+    });
+  }
+  job_cv_.notify_one();
+}
+
 void DnsServer::async_worker_loop() {
   std::vector<std::byte> reply_buf(4096);
   while (true) {
@@ -369,6 +390,19 @@ void DnsServer::async_worker_loop() {
       }
       job = std::move(pending_jobs_.front());
       pending_jobs_.pop_front();
+    }
+
+    if (job.background_refresh) {
+      const auto refresh_res = resolver_
+                                   .resolve(resolver_.ctx, DnsQueryView{.wire = job.query_wire,
+                                                                        .client_port = job.peer.port(),
+                                                                        .is_tcp = false,
+                                                                        .bypass_cache = true})
+                                   .sync_wait();
+      if (!refresh_res && config_.metrics != nullptr) {
+        config_.metrics->inc_upstream_errors(config_.worker_id);
+      }
+      continue;
     }
 
     const auto resp_res =
@@ -503,7 +537,12 @@ Result<std::size_t> DnsServer::process_query(std::span<const std::byte> query_wi
   const auto resp_res =
       resolver_.resolve(resolver_.ctx, DnsQueryView{.wire = query_wire, .client_port = peer.port(), .is_tcp = is_tcp})
           .sync_wait();
-  return finalize_resolved_response(query_wire, question, client_ctx, snapshot, started_at, resp_res, response_buf);
+  const auto finalized =
+      finalize_resolved_response(query_wire, question, client_ctx, snapshot, started_at, resp_res, response_buf);
+  if (resp_res && resp_res->from_cache && resp_res->needs_refresh) {
+    enqueue_background_refresh(query_wire, peer, question, client_ctx, std::move(snapshot));
+  }
+  return finalized;
 }
 
 Result<std::size_t> DnsServer::query_handler_trampoline(void *ctx, std::span<const std::byte> query_wire,
@@ -592,6 +631,9 @@ void DnsServer::handle_query(std::span<const std::byte> query_wire, const Socket
                                                             .list_idx = 0,
                                                             .file_offset = 0});
       send_reply(cached_wire, peer);
+      if (cached_res->needs_refresh) {
+        enqueue_background_refresh(query_wire, peer, question, client_ctx, std::move(snapshot));
+      }
       return;
     }
   }
