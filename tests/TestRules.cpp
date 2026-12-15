@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <common/BumpArena.hpp>
+#include <config/Config.hpp>
 #include <cstdint>
 #include <cstring>
 #include <dns/DnsMessage.hpp>
@@ -11,6 +12,7 @@
 #include <rules/BinaryFuseFilter.hpp>
 #include <rules/ClientMatcher.hpp>
 #include <rules/RuleEngine.hpp>
+#include <rules/RuleManager.hpp>
 #include <rules/RuleParser.hpp>
 #include <string>
 #include <string_view>
@@ -535,4 +537,197 @@ TEST_CASE("RuleCompiler::build_and_release produces identical snapshots and rele
   REQUIRE(empty->generation == 43);
   REQUIRE(empty->rule_count == 0);
   REQUIRE(empty->match("ads.example.com").action == MatchAction::Allow);
+}
+
+TEST_CASE("RuleParser and RuleEngine support non-zero hosts IP rewrites with qtype matching",
+          "[rules][hosts][rewrite]") {
+  const std::string list = "0.0.0.0 ads.test\n"
+                           "127.0.0.1 loop.test\n"
+                           ":: v6zero.test\n"
+                           "::1 v6loop.test\n"
+                           "192.168.1.50 nas.lan printer.lan\n"
+                           "fd00::50 nas.lan\n"
+                           "10.0.0.99 only-v4.lan\n";
+
+  // Verify non-streaming parse_rule_line matches streaming behavior.
+  const auto parsed_rw = parse_rule_line("192.168.1.50 nas.lan", 2, 100);
+  REQUIRE(parsed_rw.size() == 1);
+  REQUIRE(parsed_rw[0].kind == RuleKind::ExactDomain);
+  REQUIRE((parsed_rw[0].flags & (kRuleFlagHasRewrite | kRuleFlagHasModifiers)) ==
+          (kRuleFlagHasRewrite | kRuleFlagHasModifiers));
+  REQUIRE(parsed_rw[0].modifiers.hosts_rewrite);
+  REQUIRE(parsed_rw[0].modifiers.dnsrewrite ==
+          DnsRewriteSpec{.rcode = kDnsRcodeNoError, .rrtype = kDnsTypeA, .value = "192.168.1.50"});
+
+  const auto snap = NXDROP_TU::compile_rules(list);
+
+  // Zero/loopback IPs remain normal exact-domain blocks.
+  REQUIRE(snap->match(MatchQuery{.qname = "ads.test", .qtype = kDnsTypeA}).action == MatchAction::Block);
+  REQUIRE(snap->match(MatchQuery{.qname = "loop.test", .qtype = kDnsTypeA}).action == MatchAction::Block);
+  REQUIRE(snap->match(MatchQuery{.qname = "v6zero.test", .qtype = kDnsTypeAaaa}).action == MatchAction::Block);
+  REQUIRE(snap->match(MatchQuery{.qname = "v6loop.test", .qtype = kDnsTypeAaaa}).action == MatchAction::Block);
+
+  // Dual-stack hosts entry matches A with IPv4 and AAAA with IPv6.
+  const auto nas_a = snap->match(MatchQuery{.qname = "nas.lan", .qtype = kDnsTypeA});
+  REQUIRE(nas_a.action == MatchAction::Rewrite);
+  REQUIRE(nas_a.rewrite == DnsRewriteSpec{.rcode = kDnsRcodeNoError, .rrtype = kDnsTypeA, .value = "192.168.1.50"});
+  REQUIRE(nas_a.extra_rewrites.empty());
+
+  const auto nas_aaaa = snap->match(MatchQuery{.qname = "nas.lan", .qtype = kDnsTypeAaaa});
+  REQUIRE(nas_aaaa.action == MatchAction::Rewrite);
+  REQUIRE(nas_aaaa.rewrite == DnsRewriteSpec{.rcode = kDnsRcodeNoError, .rrtype = kDnsTypeAaaa, .value = "fd00::50"});
+  REQUIRE(nas_aaaa.extra_rewrites.empty());
+
+  // IPv4-only hosts entry matches A and qtype==0, but does not hijack AAAA or subdomains.
+  const auto v4_a = snap->match(MatchQuery{.qname = "only-v4.lan", .qtype = kDnsTypeA});
+  REQUIRE(v4_a.action == MatchAction::Rewrite);
+  REQUIRE(v4_a.rewrite == DnsRewriteSpec{.rcode = kDnsRcodeNoError, .rrtype = kDnsTypeA, .value = "10.0.0.99"});
+  REQUIRE(snap->match("only-v4.lan").action == MatchAction::Rewrite);
+  REQUIRE(snap->match(MatchQuery{.qname = "only-v4.lan", .qtype = kDnsTypeAaaa}).action == MatchAction::Allow);
+  REQUIRE(snap->match(MatchQuery{.qname = "sub.only-v4.lan", .qtype = kDnsTypeA}).action == MatchAction::Allow);
+  REQUIRE(snap->match(MatchQuery{.qname = "printer.lan", .qtype = kDnsTypeA}).action == MatchAction::Rewrite);
+}
+
+TEST_CASE("RuleEngine merges multiple $dnsrewrite rules and supports selective @@$dnsrewrite cancellation",
+          "[rules][dnsrewrite]") {
+  const auto snap = NXDROP_TU::compile_rules("||multi.lan^$dnsrewrite=192.168.1.50\n"
+                                             "||multi.lan^$dnsrewrite=192.168.1.51\n"
+                                             "||multi.lan^$dnsrewrite=192.168.1.50\n"
+                                             "||partial.lan^$dnsrewrite=10.0.0.1\n"
+                                             "||partial.lan^$dnsrewrite=10.0.0.2\n"
+                                             "@@||partial.lan^$dnsrewrite=10.0.0.1\n"
+                                             "||blocked-rw.lan^\n"
+                                             "||blocked-rw.lan^$dnsrewrite=10.0.0.9\n"
+                                             "@@||blocked-rw.lan^$dnsrewrite\n"
+                                             "||only-rw.lan^$dnsrewrite=10.0.0.8\n"
+                                             "@@||only-rw.lan^$dnsrewrite\n"
+                                             "||imp-rw.lan^$dnsrewrite=10.0.0.7,important\n"
+                                             "@@||imp-rw.lan^$dnsrewrite\n"
+                                             "||imp-cancel.lan^$dnsrewrite=10.0.0.6,important\n"
+                                             "@@||imp-cancel.lan^$dnsrewrite,important\n");
+
+  // Two distinct rewrites merged, duplicate deduplicated.
+  const auto multi = snap->match(MatchQuery{.qname = "multi.lan", .qtype = kDnsTypeA});
+  REQUIRE(multi.action == MatchAction::Rewrite);
+  REQUIRE(multi.rewrite == DnsRewriteSpec{.rcode = kDnsRcodeNoError, .rrtype = kDnsTypeA, .value = "192.168.1.50"});
+  REQUIRE(multi.extra_rewrites.size() == 1);
+  REQUIRE(multi.extra_rewrites[0] ==
+          DnsRewriteSpec{.rcode = kDnsRcodeNoError, .rrtype = kDnsTypeA, .value = "192.168.1.51"});
+
+  // Specific @@$dnsrewrite=VAL cancels only matching rewrite, leaving the other active.
+  const auto partial = snap->match(MatchQuery{.qname = "partial.lan", .qtype = kDnsTypeA});
+  REQUIRE(partial.action == MatchAction::Rewrite);
+  REQUIRE(partial.rewrite == DnsRewriteSpec{.rcode = kDnsRcodeNoError, .rrtype = kDnsTypeA, .value = "10.0.0.2"});
+  REQUIRE(partial.extra_rewrites.empty());
+
+  // Blank @@$dnsrewrite cancels rewrites without disabling unrelated blocking rule.
+  const auto blocked_rw = snap->match(MatchQuery{.qname = "blocked-rw.lan", .qtype = kDnsTypeA});
+  REQUIRE(blocked_rw.action == MatchAction::Block);
+
+  // Blank @@$dnsrewrite with no blocking rule allows the query.
+  REQUIRE(snap->match(MatchQuery{.qname = "only-rw.lan", .qtype = kDnsTypeA}).action == MatchAction::Allow);
+
+  // $important rewrite beats non-important @@$dnsrewrite, but @@$dnsrewrite,important cancels it.
+  const auto imp_rw = snap->match(MatchQuery{.qname = "imp-rw.lan", .qtype = kDnsTypeA});
+  REQUIRE(imp_rw.action == MatchAction::Rewrite);
+  REQUIRE(imp_rw.rewrite == DnsRewriteSpec{.rcode = kDnsRcodeNoError, .rrtype = kDnsTypeA, .value = "10.0.0.7"});
+  REQUIRE(snap->match(MatchQuery{.qname = "imp-cancel.lan", .qtype = kDnsTypeA}).action == MatchAction::Allow);
+}
+
+TEST_CASE("parse_dnsrewrite_value parses PTR, MX, HTTPS, SVCB, and NODATA specs", "[rules][dnsrewrite]") {
+  const auto ptr = parse_dnsrewrite_value("NOERROR;PTR;Host.Example.COM.");
+  REQUIRE(ptr.has_value());
+  REQUIRE(*ptr == DnsRewriteSpec{.rcode = kDnsRcodeNoError, .rrtype = kDnsTypePtr, .value = "host.example.com"});
+
+  const auto mx = parse_dnsrewrite_value("NOERROR;MX;10 Mail.Example.COM.");
+  REQUIRE(mx.has_value());
+  REQUIRE(*mx == DnsRewriteSpec{.rcode = kDnsRcodeNoError, .rrtype = kDnsTypeMx, .value = "10 mail.example.com"});
+  REQUIRE_FALSE(parse_dnsrewrite_value("NOERROR;MX;notanumber mail.example.com").has_value());
+  REQUIRE_FALSE(parse_dnsrewrite_value("NOERROR;MX;10").has_value());
+
+  const auto https = parse_dnsrewrite_value("NOERROR;HTTPS;1 . alpn=h2,h3 port=8443");
+  REQUIRE(https.has_value());
+  REQUIRE(*https ==
+          DnsRewriteSpec{.rcode = kDnsRcodeNoError, .rrtype = kDnsTypeHttps, .value = "1 . alpn=h2,h3 port=8443"});
+
+  const auto svcb = parse_dnsrewrite_value("NOERROR;SVCB;0 Target.Example.Net.");
+  REQUIRE(svcb.has_value());
+  REQUIRE(*svcb == DnsRewriteSpec{.rcode = kDnsRcodeNoError, .rrtype = kDnsTypeSvcb, .value = "0 target.example.net"});
+
+  const auto nodata = parse_dnsrewrite_value("NODATA");
+  REQUIRE(nodata.has_value());
+  REQUIRE(*nodata == DnsRewriteSpec{.rcode = kDnsRcodeNoError, .rrtype = 0, .value = {}});
+}
+
+TEST_CASE("FilterListConfig enabled and whitelist flags round-trip in TOML/JSON and control RuleManager",
+          "[rules][config][allowlist]") {
+  const std::filesystem::path tmp_dir =
+      std::filesystem::temp_directory_path() / ("nxdrop_allowlist_" + std::to_string(::getpid()));
+  std::filesystem::create_directories(tmp_dir);
+  const std::filesystem::path block_path = tmp_dir / "block.txt";
+  const std::filesystem::path disabled_path = tmp_dir / "disabled.txt";
+  const std::filesystem::path allow_path = tmp_dir / "allow.txt";
+
+  {
+    std::ofstream f(block_path);
+    f << "||ads.example.com^\n||allowed-by-list.example.com^\n";
+  }
+  {
+    std::ofstream f(disabled_path);
+    f << "||disabled.example.com^\n";
+  }
+  {
+    std::ofstream f(allow_path);
+    f << "||allowed-by-list.example.com^\n";
+  }
+
+  const std::string toml_cfg = "[rules]\n"
+                               "[[rules.lists]]\n"
+                               "name = \"block\"\n"
+                               "path = \"" +
+                               block_path.string() +
+                               "\"\n"
+                               "[[rules.lists]]\n"
+                               "name = \"disabled\"\n"
+                               "path = \"" +
+                               disabled_path.string() +
+                               "\"\n"
+                               "enabled = false\n"
+                               "[[rules.lists]]\n"
+                               "name = \"allow\"\n"
+                               "path = \"" +
+                               allow_path.string() +
+                               "\"\n"
+                               "whitelist = true\n";
+
+  const auto cfg_res = load_config_from_string(toml_cfg);
+  REQUIRE(cfg_res.has_value());
+  REQUIRE(cfg_res->rules.lists.size() == 3);
+  REQUIRE(cfg_res->rules.lists[0].enabled == true);
+  REQUIRE(cfg_res->rules.lists[0].whitelist == false);
+  REQUIRE(cfg_res->rules.lists[1].enabled == false);
+  REQUIRE(cfg_res->rules.lists[1].whitelist == false);
+  REQUIRE(cfg_res->rules.lists[2].enabled == true);
+  REQUIRE(cfg_res->rules.lists[2].whitelist == true);
+
+  // Round-trip TOML and verify JSON includes enabled/whitelist fields.
+  const std::string emitted_toml = serialize_config_to_toml(*cfg_res);
+  const auto rt = load_config_from_string(emitted_toml);
+  REQUIRE(rt.has_value());
+  REQUIRE(rt->rules.lists == cfg_res->rules.lists);
+
+  const std::string json = format_config_json(*cfg_res, "/tmp/nxdrop.toml", true);
+  REQUIRE(json.find("\"enabled\":false") != std::string::npos);
+  REQUIRE(json.find("\"whitelist\":true") != std::string::npos);
+
+  RuleStore store;
+  RuleManager mgr(cfg_res->rules.lists, {}, tmp_dir.string(), 0, &store, nullptr);
+  REQUIRE(mgr.reload().has_value());
+
+  const auto snap = store.load();
+  REQUIRE(snap->match("ads.example.com").action == MatchAction::Block);
+  REQUIRE(snap->match("disabled.example.com").action == MatchAction::Allow);
+  REQUIRE(snap->match("allowed-by-list.example.com").action == MatchAction::Allow);
+
+  std::filesystem::remove_all(tmp_dir);
 }

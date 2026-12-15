@@ -47,6 +47,7 @@ struct MatchResult {
   std::uint64_t file_offset{0};
   std::uint16_t flags{0};
   std::optional<DnsRewriteSpec> rewrite;
+  std::vector<DnsRewriteSpec> extra_rewrites;
 
   bool operator==(const MatchResult &) const = default;
 };
@@ -279,6 +280,8 @@ struct RuleSnapshot {
   std::vector<RuleModifiers> modifiers;
   std::uint8_t tier2_max_priority{0};
   std::uint8_t tier3_max_priority{0};
+  bool has_tier2_rewrites{false};
+  bool has_tier3_rewrites{false};
 
   [[nodiscard]] MatchResult match(const MatchQuery &query) const noexcept;
   [[nodiscard]] MatchResult match(std::string_view qname) const noexcept {
@@ -294,7 +297,7 @@ public:
   void add_rule(const ParsedRule &rule);
   void add_rule_view(const RuleView &rule);
   void add_rules(const std::vector<ParsedRule> &rules);
-  void add_list(std::string_view contents, std::uint16_t list_idx = 0);
+  void add_list(std::string_view contents, std::uint16_t list_idx = 0, bool whitelist = false);
 
   [[nodiscard]] std::shared_ptr<const RuleSnapshot> build(std::uint64_t generation = 1) const;
   [[nodiscard]] std::shared_ptr<const RuleSnapshot> build_and_release(std::uint64_t generation = 1);

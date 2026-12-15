@@ -273,8 +273,12 @@ TEST_CASE("RuleStore publishes and loads immutable snapshots atomically", "[rule
   const auto next = std::make_shared<RuleSnapshot>();
   next->generation = 1;
   next->rule_count = 42000;
-  next->default_result = MatchResult{
-      .action = MatchAction::Block, .list_idx = 3, .file_offset = 8192, .flags = 1, .rewrite = std::nullopt};
+  next->default_result = MatchResult{.action = MatchAction::Block,
+                                     .list_idx = 3,
+                                     .file_offset = 8192,
+                                     .flags = 1,
+                                     .rewrite = std::nullopt,
+                                     .extra_rewrites = {}};
   store.publish(next);
 
   auto loaded = store.load();

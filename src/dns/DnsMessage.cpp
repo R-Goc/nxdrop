@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <arpa/inet.h>
 #include <array>
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -260,6 +261,325 @@ struct ParsedRrHeader {
   return written;
 }
 
+[[nodiscard]] std::string_view trim_ws_sv(std::string_view sv) noexcept {
+  while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) {
+    sv.remove_prefix(1);
+  }
+  while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t')) {
+    sv.remove_suffix(1);
+  }
+  return sv;
+}
+
+[[nodiscard]] std::optional<std::uint16_t> parse_u16_sv(std::string_view sv) noexcept {
+  if (sv.empty()) {
+    return std::nullopt;
+  }
+  std::uint32_t val = 0;
+  const auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), val);
+  if (ec != std::errc{} || ptr != sv.data() + sv.size() || val > 65535U) {
+    return std::nullopt;
+  }
+  return static_cast<std::uint16_t>(val);
+}
+
+[[nodiscard]] std::string_view next_ws_token(std::string_view &rest) noexcept {
+  while (!rest.empty() && (rest.front() == ' ' || rest.front() == '\t')) {
+    rest.remove_prefix(1);
+  }
+  if (rest.empty()) {
+    return {};
+  }
+  std::size_t end = 0;
+  while (end < rest.size() && rest[end] != ' ' && rest[end] != '\t') {
+    ++end;
+  }
+  const std::string_view tok = rest.substr(0, end);
+  rest.remove_prefix(end);
+  return tok;
+}
+
+[[nodiscard]] std::optional<std::uint16_t> svcb_param_key_id(std::string_view name) noexcept {
+  if (name == "mandatory") {
+    return std::uint16_t{0};
+  }
+  if (name == "alpn") {
+    return std::uint16_t{1};
+  }
+  if (name == "no-default-alpn") {
+    return std::uint16_t{2};
+  }
+  if (name == "port") {
+    return std::uint16_t{3};
+  }
+  if (name == "ipv4hint") {
+    return std::uint16_t{4};
+  }
+  if (name == "ech") {
+    return std::uint16_t{5};
+  }
+  if (name == "ipv6hint") {
+    return std::uint16_t{6};
+  }
+  if (name.starts_with("key") && name.size() > 3) {
+    return parse_u16_sv(name.substr(3));
+  }
+  return std::nullopt;
+}
+
+[[nodiscard]] Result<std::size_t> encode_mx_rdata(std::string_view value, std::span<std::byte> out) noexcept {
+  std::string_view rest = trim_ws_sv(value);
+  const std::string_view pref_sv = next_ws_token(rest);
+  const std::string_view target_sv = next_ws_token(rest);
+  if (pref_sv.empty() || target_sv.empty() || !next_ws_token(rest).empty()) {
+    return std::unexpected(
+        Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "invalid MX value in dnsrewrite"});
+  }
+  const auto pref = parse_u16_sv(pref_sv);
+  if (!pref.has_value()) {
+    return std::unexpected(
+        Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "invalid MX preference in dnsrewrite"});
+  }
+  if (out.size() < 2U) {
+    return std::unexpected(
+        Error{.code = ErrorCode::ResourceExhausted, .sys_errno = 0, .message = "output buffer too small for MX"});
+  }
+  write_u16_be(out, 0, *pref);
+  const auto name_res = encode_dns_name_wire(target_sv, out.subspan(2));
+  if (!name_res) {
+    return std::unexpected(name_res.error());
+  }
+  return 2U + *name_res;
+}
+
+struct EncodedSvcParam {
+  std::uint16_t key{0};
+  std::uint16_t len{0};
+  std::array<std::byte, 256> data{};
+};
+
+[[nodiscard]] Result<EncodedSvcParam> encode_svcb_param(std::string_view token) noexcept {
+  const std::size_t eq = token.find('=');
+  const std::string_view key_sv = (eq == std::string_view::npos) ? token : token.substr(0, eq);
+  std::string_view val_sv = (eq == std::string_view::npos) ? std::string_view{} : token.substr(eq + 1);
+  if (val_sv.size() >= 2 &&
+      ((val_sv.front() == '"' && val_sv.back() == '"') || (val_sv.front() == '\'' && val_sv.back() == '\''))) {
+    val_sv = val_sv.substr(1, val_sv.size() - 2);
+  }
+
+  const auto key_id = svcb_param_key_id(key_sv);
+  if (!key_id.has_value()) {
+    return std::unexpected(
+        Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "unknown SVCB/HTTPS param in dnsrewrite"});
+  }
+
+  EncodedSvcParam param{};
+  param.key = *key_id;
+
+  if (*key_id == 2U) { // no-default-alpn
+    if (eq != std::string_view::npos && !val_sv.empty()) {
+      return std::unexpected(Error{
+          .code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "no-default-alpn must not have a value"});
+    }
+    param.len = 0;
+    return param;
+  }
+
+  if (eq == std::string_view::npos) {
+    return std::unexpected(
+        Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "missing SVCB/HTTPS param value"});
+  }
+
+  if (*key_id == 3U) { // port
+    const auto port = parse_u16_sv(val_sv);
+    if (!port.has_value()) {
+      return std::unexpected(
+          Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "invalid SVCB/HTTPS port"});
+    }
+    write_u16_be(param.data, 0, *port);
+    param.len = 2;
+    return param;
+  }
+
+  if (*key_id == 1U) { // alpn
+    std::size_t w = 0;
+    std::size_t pos = 0;
+    while (pos <= val_sv.size()) {
+      const std::size_t comma = val_sv.find(',', pos);
+      const std::size_t end = (comma == std::string_view::npos) ? val_sv.size() : comma;
+      const std::string_view proto = val_sv.substr(pos, end - pos);
+      if (proto.empty() || proto.size() > 255U || w + 1U + proto.size() > param.data.size()) {
+        return std::unexpected(
+            Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "invalid SVCB/HTTPS alpn"});
+      }
+      param.data[w++] = static_cast<std::byte>(proto.size());
+      std::memcpy(param.data.data() + w, proto.data(), proto.size());
+      w += proto.size();
+      if (comma == std::string_view::npos) {
+        break;
+      }
+      pos = comma + 1;
+    }
+    param.len = static_cast<std::uint16_t>(w);
+    return param;
+  }
+
+  if (*key_id == 4U) { // ipv4hint
+    std::size_t w = 0;
+    std::size_t pos = 0;
+    std::array<char, 64> ip_cstr{};
+    while (pos <= val_sv.size()) {
+      const std::size_t comma = val_sv.find(',', pos);
+      const std::size_t end = (comma == std::string_view::npos) ? val_sv.size() : comma;
+      const std::string_view ip_sv = val_sv.substr(pos, end - pos);
+      if (ip_sv.empty() || ip_sv.size() >= ip_cstr.size() || w + 4U > param.data.size()) {
+        return std::unexpected(
+            Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "invalid SVCB/HTTPS ipv4hint"});
+      }
+      std::memcpy(ip_cstr.data(), ip_sv.data(), ip_sv.size());
+      ip_cstr[ip_sv.size()] = '\0';
+      if (::inet_pton(AF_INET, ip_cstr.data(), param.data.data() + w) != 1) {
+        return std::unexpected(
+            Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "invalid SVCB/HTTPS ipv4hint IP"});
+      }
+      w += 4U;
+      if (comma == std::string_view::npos) {
+        break;
+      }
+      pos = comma + 1;
+    }
+    param.len = static_cast<std::uint16_t>(w);
+    return param;
+  }
+
+  if (*key_id == 6U) { // ipv6hint
+    std::size_t w = 0;
+    std::size_t pos = 0;
+    std::array<char, 64> ip_cstr{};
+    while (pos <= val_sv.size()) {
+      const std::size_t comma = val_sv.find(',', pos);
+      const std::size_t end = (comma == std::string_view::npos) ? val_sv.size() : comma;
+      const std::string_view ip_sv = val_sv.substr(pos, end - pos);
+      if (ip_sv.empty() || ip_sv.size() >= ip_cstr.size() || w + 16U > param.data.size()) {
+        return std::unexpected(
+            Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "invalid SVCB/HTTPS ipv6hint"});
+      }
+      std::memcpy(ip_cstr.data(), ip_sv.data(), ip_sv.size());
+      ip_cstr[ip_sv.size()] = '\0';
+      if (::inet_pton(AF_INET6, ip_cstr.data(), param.data.data() + w) != 1) {
+        return std::unexpected(
+            Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "invalid SVCB/HTTPS ipv6hint IP"});
+      }
+      w += 16U;
+      if (comma == std::string_view::npos) {
+        break;
+      }
+      pos = comma + 1;
+    }
+    param.len = static_cast<std::uint16_t>(w);
+    return param;
+  }
+
+  if (*key_id == 0U) { // mandatory
+    std::array<std::uint16_t, 16> keys{};
+    std::size_t count = 0;
+    std::size_t pos = 0;
+    while (pos <= val_sv.size()) {
+      const std::size_t comma = val_sv.find(',', pos);
+      const std::size_t end = (comma == std::string_view::npos) ? val_sv.size() : comma;
+      const auto sub_id = svcb_param_key_id(val_sv.substr(pos, end - pos));
+      if (!sub_id.has_value() || count >= keys.size()) {
+        return std::unexpected(
+            Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "invalid SVCB/HTTPS mandatory"});
+      }
+      keys[count++] = *sub_id;
+      if (comma == std::string_view::npos) {
+        break;
+      }
+      pos = comma + 1;
+    }
+    std::sort(keys.begin(), keys.begin() + static_cast<std::ptrdiff_t>(count));
+    for (std::size_t i = 0; i < count; ++i) {
+      write_u16_be(param.data, i * 2U, keys[i]);
+    }
+    param.len = static_cast<std::uint16_t>(count * 2U);
+    return param;
+  }
+
+  // Generic keyN / opaque value
+  if (val_sv.size() > param.data.size()) {
+    return std::unexpected(
+        Error{.code = ErrorCode::ResourceExhausted, .sys_errno = 0, .message = "SVCB/HTTPS param value too large"});
+  }
+  std::memcpy(param.data.data(), val_sv.data(), val_sv.size());
+  param.len = static_cast<std::uint16_t>(val_sv.size());
+  return param;
+}
+
+[[nodiscard]] Result<std::size_t> encode_svcb_rdata(std::string_view value, std::span<std::byte> out) noexcept {
+  std::string_view rest = trim_ws_sv(value);
+  const std::string_view prio_sv = next_ws_token(rest);
+  const std::string_view target_sv = next_ws_token(rest);
+  if (prio_sv.empty() || target_sv.empty()) {
+    return std::unexpected(
+        Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "invalid SVCB/HTTPS value in dnsrewrite"});
+  }
+  const auto prio = parse_u16_sv(prio_sv);
+  if (!prio.has_value()) {
+    return std::unexpected(
+        Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "invalid SVCB/HTTPS priority"});
+  }
+  if (out.size() < 2U) {
+    return std::unexpected(Error{
+        .code = ErrorCode::ResourceExhausted, .sys_errno = 0, .message = "output buffer too small for SVCB/HTTPS"});
+  }
+  write_u16_be(out, 0, *prio);
+  const auto name_res = encode_dns_name_wire(target_sv, out.subspan(2));
+  if (!name_res) {
+    return std::unexpected(name_res.error());
+  }
+  std::size_t written = 2U + *name_res;
+
+  std::array<EncodedSvcParam, 8> params{};
+  std::size_t param_count = 0;
+  while (true) {
+    const std::string_view tok = next_ws_token(rest);
+    if (tok.empty()) {
+      break;
+    }
+    if (param_count >= params.size()) {
+      return std::unexpected(
+          Error{.code = ErrorCode::ResourceExhausted, .sys_errno = 0, .message = "too many SVCB/HTTPS params"});
+    }
+    const auto p_res = encode_svcb_param(tok);
+    if (!p_res) {
+      return std::unexpected(p_res.error());
+    }
+    params[param_count++] = *p_res;
+  }
+
+  std::sort(params.begin(), params.begin() + static_cast<std::ptrdiff_t>(param_count),
+            [](const EncodedSvcParam &a, const EncodedSvcParam &b) noexcept { return a.key < b.key; });
+
+  for (std::size_t i = 0; i < param_count; ++i) {
+    if (i > 0 && params[i].key == params[i - 1].key) {
+      return std::unexpected(
+          Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "duplicate SVCB/HTTPS param key"});
+    }
+    if (written + 4U + params[i].len > out.size()) {
+      return std::unexpected(Error{
+          .code = ErrorCode::ResourceExhausted, .sys_errno = 0, .message = "output buffer too small for SVCB params"});
+    }
+    write_u16_be(out, written, params[i].key);
+    write_u16_be(out, written + 2, params[i].len);
+    if (params[i].len > 0) {
+      std::memcpy(out.data() + written + 4, params[i].data.data(), params[i].len);
+    }
+    written += 4U + params[i].len;
+  }
+  return written;
+}
+
 [[nodiscard]] Result<std::size_t> encode_rewrite_rdata(const DnsRewriteSpec &spec, std::span<std::byte> out) noexcept {
   if (spec.rrtype == kDnsTypeA) {
     if (out.size() < 4U) {
@@ -283,11 +603,17 @@ struct ParsedRrHeader {
     }
     return 16U;
   }
-  if (spec.rrtype == kDnsTypeCname) {
+  if (spec.rrtype == kDnsTypeCname || spec.rrtype == kDnsTypePtr) {
     return encode_dns_name_wire(spec.value, out);
   }
   if (spec.rrtype == kDnsTypeTxt) {
     return encode_txt_rdata(spec.value, out);
+  }
+  if (spec.rrtype == kDnsTypeMx) {
+    return encode_mx_rdata(spec.value, out);
+  }
+  if (spec.rrtype == kDnsTypeSvcb || spec.rrtype == kDnsTypeHttps) {
+    return encode_svcb_rdata(spec.value, out);
   }
   return std::unexpected(
       Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "unsupported rrtype in dnsrewrite"});
@@ -436,40 +762,67 @@ Result<std::size_t> build_blocked_response(std::span<const std::byte> query_wire
 }
 
 Result<std::size_t> build_rewrite_response(std::span<const std::byte> query_wire, const DnsQuestion &q,
-                                           const DnsRewriteSpec &spec, std::span<std::byte> out) noexcept {
+                                           std::span<const DnsRewriteSpec> specs, std::span<std::byte> out) noexcept {
   if (q.question_end_offset < kDnsHeaderSize || q.question_end_offset > query_wire.size()) {
     return std::unexpected(
         Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "invalid question_end_offset"});
   }
-
-  const std::size_t base_len = q.question_end_offset;
-  std::array<std::byte, 1024> rdata_buf{};
-  std::size_t rdlen = 0;
-  std::uint16_t ancount = 0;
-
-  const bool emit_answer = spec.rcode == kDnsRcodeNoError && spec.rrtype != 0 && q.qclass == kDnsClassIn &&
-                           (spec.rrtype == q.qtype || spec.rrtype == kDnsTypeCname);
-  if (emit_answer) {
-    const auto rdata_res = NXDROP_TU::encode_rewrite_rdata(spec, rdata_buf);
-    if (!rdata_res) {
-      return std::unexpected(rdata_res.error());
-    }
-    rdlen = *rdata_res;
-    ancount = 1;
+  if (specs.empty()) {
+    return std::unexpected(
+        Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "empty dnsrewrite specs"});
   }
 
-  const std::size_t answer_len = (ancount == 1) ? (12U + rdlen) : 0U;
-  const std::size_t total_len = base_len + answer_len;
-  if (out.size() < total_len) {
+  const std::size_t base_len = q.question_end_offset;
+  if (out.size() < base_len) {
     return std::unexpected(
         Error{.code = ErrorCode::ResourceExhausted, .sys_errno = 0, .message = "output buffer too small for reply"});
   }
 
+  std::uint16_t rcode = kDnsRcodeNoError;
+  for (const DnsRewriteSpec &spec : specs) {
+    if (spec.rcode != kDnsRcodeNoError) {
+      rcode = spec.rcode;
+      break;
+    }
+  }
+
   std::memcpy(out.data(), query_wire.data(), base_len);
+
+  std::size_t write_pos = base_len;
+  std::uint16_t ancount = 0;
+  std::array<std::byte, 1024> rdata_buf{};
+
+  if (rcode == kDnsRcodeNoError && q.qclass == kDnsClassIn) {
+    for (const DnsRewriteSpec &spec : specs) {
+      if (spec.rcode != kDnsRcodeNoError || spec.rrtype == 0) {
+        continue;
+      }
+      if (spec.rrtype != q.qtype && spec.rrtype != kDnsTypeCname) {
+        continue;
+      }
+      const auto rdata_res = NXDROP_TU::encode_rewrite_rdata(spec, rdata_buf);
+      if (!rdata_res) {
+        return std::unexpected(rdata_res.error());
+      }
+      const std::size_t rdlen = *rdata_res;
+      if (write_pos + 12U + rdlen > out.size()) {
+        return std::unexpected(Error{
+            .code = ErrorCode::ResourceExhausted, .sys_errno = 0, .message = "output buffer too small for reply"});
+      }
+      NXDROP_TU::write_u16_be(out, write_pos, 0xC00CU);
+      NXDROP_TU::write_u16_be(out, write_pos + 2, spec.rrtype);
+      NXDROP_TU::write_u16_be(out, write_pos + 4, kDnsClassIn);
+      NXDROP_TU::write_u32_be(out, write_pos + 6, kDefaultBlockedTtl);
+      NXDROP_TU::write_u16_be(out, write_pos + 10, static_cast<std::uint16_t>(rdlen));
+      std::memcpy(out.data() + write_pos + 12, rdata_buf.data(), rdlen);
+      write_pos += 12U + rdlen;
+      ++ancount;
+    }
+  }
 
   const std::uint32_t qflags = q.flags;
   const std::uint32_t opcode_rd = qflags & (static_cast<std::uint32_t>(kDnsFlagOpcodeMask) | kDnsFlagRd);
-  const std::uint32_t rcode_bits = static_cast<std::uint32_t>(spec.rcode) & kDnsRcodeMask;
+  const std::uint32_t rcode_bits = static_cast<std::uint32_t>(rcode) & kDnsRcodeMask;
   const auto resp_flags = static_cast<std::uint16_t>(static_cast<std::uint32_t>(kDnsFlagQr) | opcode_rd |
                                                      static_cast<std::uint32_t>(kDnsFlagRa) | rcode_bits);
   NXDROP_TU::write_u16_be(out, 0, q.id);
@@ -479,16 +832,12 @@ Result<std::size_t> build_rewrite_response(std::span<const std::byte> query_wire
   NXDROP_TU::write_u16_be(out, 8, 0);
   NXDROP_TU::write_u16_be(out, 10, 0);
 
-  if (ancount == 1) {
-    NXDROP_TU::write_u16_be(out, base_len, 0xC00CU);
-    NXDROP_TU::write_u16_be(out, base_len + 2, spec.rrtype);
-    NXDROP_TU::write_u16_be(out, base_len + 4, kDnsClassIn);
-    NXDROP_TU::write_u32_be(out, base_len + 6, kDefaultBlockedTtl);
-    NXDROP_TU::write_u16_be(out, base_len + 10, static_cast<std::uint16_t>(rdlen));
-    std::memcpy(out.data() + base_len + 12, rdata_buf.data(), rdlen);
-  }
+  return write_pos;
+}
 
-  return total_len;
+Result<std::size_t> build_rewrite_response(std::span<const std::byte> query_wire, const DnsQuestion &q,
+                                           const DnsRewriteSpec &spec, std::span<std::byte> out) noexcept {
+  return build_rewrite_response(query_wire, q, std::span<const DnsRewriteSpec>(&spec, 1), out);
 }
 
 Result<std::uint32_t> extract_min_ttl(std::span<const std::byte> response_wire) noexcept {
@@ -581,6 +930,41 @@ Status extract_cname_targets(std::span<const std::byte> response_wire, std::vect
         return st;
       }
       out.emplace_back(name_buf.data(), name_len);
+    }
+    offset = rr.next_offset;
+  }
+
+  return {};
+}
+
+Status extract_answer_ips(std::span<const std::byte> response_wire, std::vector<std::string> &out) {
+  DnsHeader hdr{};
+  if (const auto st = parse_dns_header(response_wire, hdr); !st) {
+    return st;
+  }
+
+  std::size_t offset = kDnsHeaderSize;
+  if (const auto st = NXDROP_TU::skip_questions(response_wire, hdr.qdcount, offset); !st) {
+    return st;
+  }
+
+  for (std::uint16_t i = 0; i < hdr.ancount; ++i) {
+    NXDROP_TU::ParsedRrHeader rr{};
+    if (const auto st = NXDROP_TU::parse_rr_header(response_wire, offset, rr); !st) {
+      return st;
+    }
+    if (rr.rr_class == kDnsClassIn && rr.type == kDnsTypeA && rr.rdlength == 4U) {
+      std::array<char, INET_ADDRSTRLEN> ip_buf{};
+      if (::inet_ntop(AF_INET, response_wire.data() + rr.rdata_offset, ip_buf.data(),
+                      static_cast<socklen_t>(ip_buf.size())) != nullptr) {
+        out.emplace_back(ip_buf.data());
+      }
+    } else if (rr.rr_class == kDnsClassIn && rr.type == kDnsTypeAaaa && rr.rdlength == 16U) {
+      std::array<char, INET6_ADDRSTRLEN> ip_buf{};
+      if (::inet_ntop(AF_INET6, response_wire.data() + rr.rdata_offset, ip_buf.data(),
+                      static_cast<socklen_t>(ip_buf.size())) != nullptr) {
+        out.emplace_back(ip_buf.data());
+      }
     }
     offset = rr.next_offset;
   }

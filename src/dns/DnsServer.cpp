@@ -98,6 +98,42 @@ void record_query_obs(const DnsServerConfig &cfg, std::chrono::steady_clock::tim
   return std::nullopt;
 }
 
+[[nodiscard]] std::optional<MatchResult> find_blocked_answer_ip(const RuleSnapshot *snapshot,
+                                                                std::span<const std::byte> wire,
+                                                                const DnsQuestion &question,
+                                                                const ClientContext &client_ctx) {
+  if (snapshot == nullptr) {
+    return std::nullopt;
+  }
+  std::vector<std::string> ips;
+  if (!extract_answer_ips(wire, ips)) {
+    return std::nullopt;
+  }
+  for (const std::string &ip : ips) {
+    const MatchQuery ip_q{.qname = ip, .qtype = question.qtype, .client = &client_ctx};
+    MatchResult ip_match = snapshot->match(ip_q);
+    if (ip_match.action == MatchAction::Block) {
+      return ip_match;
+    }
+  }
+  return std::nullopt;
+}
+
+[[nodiscard]] Result<std::size_t> build_match_rewrite_response(std::span<const std::byte> query_wire,
+                                                               const DnsQuestion &question, const MatchResult &match,
+                                                               std::span<std::byte> out) {
+  if (match.extra_rewrites.empty()) {
+    return build_rewrite_response(query_wire, question, *match.rewrite, out);
+  }
+  std::vector<DnsRewriteSpec> specs;
+  specs.reserve(1U + match.extra_rewrites.size());
+  specs.push_back(*match.rewrite);
+  for (const DnsRewriteSpec &extra : match.extra_rewrites) {
+    specs.push_back(extra);
+  }
+  return build_rewrite_response(query_wire, question, specs, out);
+}
+
 [[nodiscard]] CacheLookupStatus classify_cache_status(const DnsResponse &resp) noexcept {
   if (!resp.from_cache) {
     return CacheLookupStatus::Miss;
@@ -447,6 +483,12 @@ Result<std::size_t> DnsServer::finalize_resolved_response(std::span<const std::b
     return build_blocked_response(query_wire, question, config_.block_mode, response_buf);
   }
 
+  if (const auto blocked_ip = NXDROP_TU::find_blocked_answer_ip(snapshot.get(), resp_res->wire, question, client_ctx);
+      blocked_ip.has_value()) {
+    record_obs(MatchAction::Block, cache_status, false, true, blocked_ip->list_idx, blocked_ip->file_offset);
+    return build_blocked_response(query_wire, question, config_.block_mode, response_buf);
+  }
+
   if (resp_res->wire.size() > response_buf.size()) {
     record_obs(MatchAction::Allow, cache_status, true, false, 0, 0);
     return std::unexpected(
@@ -496,7 +538,7 @@ Result<std::size_t> DnsServer::process_query(std::span<const std::byte> query_wi
                                                             .has_rule_loc = true,
                                                             .list_idx = match.list_idx,
                                                             .file_offset = match.file_offset});
-      return build_rewrite_response(query_wire, question, *match.rewrite, response_buf);
+      return NXDROP_TU::build_match_rewrite_response(query_wire, question, match, response_buf);
     }
   }
 
@@ -555,7 +597,8 @@ void DnsServer::handle_query(std::span<const std::byte> query_wire, const Socket
                                                             .has_rule_loc = true,
                                                             .list_idx = match.list_idx,
                                                             .file_offset = match.file_offset});
-      if (const auto res = build_rewrite_response(query_wire, question, *match.rewrite, reply_buf); res.has_value()) {
+      if (const auto res = NXDROP_TU::build_match_rewrite_response(query_wire, question, match, reply_buf);
+          res.has_value()) {
         send_reply(std::span<const std::byte>(reply_buf.data(), *res), peer);
       }
       return;
@@ -578,6 +621,21 @@ void DnsServer::handle_query(std::span<const std::byte> query_wire, const Socket
                                                               .has_rule_loc = true,
                                                               .list_idx = blocked_cname->list_idx,
                                                               .file_offset = blocked_cname->file_offset});
+        if (const auto res = build_blocked_response(query_wire, question, config_.block_mode, reply_buf);
+            res.has_value()) {
+          send_reply(std::span<const std::byte>(reply_buf.data(), *res), peer);
+        }
+        return;
+      }
+      if (const auto blocked_ip = NXDROP_TU::find_blocked_answer_ip(snapshot.get(), cached_wire, question, client_ctx);
+          blocked_ip.has_value()) {
+        NXDROP_TU::record_query_obs(config_, started_at, question, client_ctx,
+                                    NXDROP_TU::QueryObsRecord{.action = MatchAction::Block,
+                                                              .cache_status = cache_status,
+                                                              .upstream_error = false,
+                                                              .has_rule_loc = true,
+                                                              .list_idx = blocked_ip->list_idx,
+                                                              .file_offset = blocked_ip->file_offset});
         if (const auto res = build_blocked_response(query_wire, question, config_.block_mode, reply_buf);
             res.has_value()) {
           send_reply(std::span<const std::byte>(reply_buf.data(), *res), peer);

@@ -227,6 +227,8 @@ namespace NXDROP_TU {
       fl.name = (*ltbl)["name"].value_or(std::string{});
       fl.path = *path;
       fl.url = (*ltbl)["url"].value_or(std::string{});
+      fl.enabled = (*ltbl)["enabled"].value_or(true);
+      fl.whitelist = (*ltbl)["whitelist"].value_or(false);
       out.lists.push_back(std::move(fl));
     }
   }
@@ -476,6 +478,12 @@ namespace NXDROP_TU {
     out += std::format("path = {}\n", toml_quote_string(fl.path));
     if (!fl.url.empty()) {
       out += std::format("url = {}\n", toml_quote_string(fl.url));
+    }
+    if (!fl.enabled) {
+      out += "enabled = false\n";
+    }
+    if (fl.whitelist) {
+      out += "whitelist = true\n";
     }
   }
 
@@ -757,8 +765,9 @@ std::string format_config_json(const NxdropConfig &cfg, std::string_view config_
       lists_json.push_back(',');
     }
     const FilterListConfig &fl = cfg.rules.lists[i];
-    lists_json += std::format(R"({{"name":"{}","path":"{}","url":"{}"}})", escape_json_string(fl.name),
-                              escape_json_string(fl.path), escape_json_string(fl.url));
+    lists_json += std::format(R"({{"name":"{}","path":"{}","url":"{}","enabled":{},"whitelist":{}}})",
+                              escape_json_string(fl.name), escape_json_string(fl.path), escape_json_string(fl.url),
+                              fl.enabled ? "true" : "false", fl.whitelist ? "true" : "false");
   }
   lists_json.push_back(']');
 

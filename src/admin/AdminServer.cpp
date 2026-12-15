@@ -594,8 +594,9 @@ void append_domain_counts_json(std::string &out, std::span<const std::pair<std::
       lists_json.push_back(',');
     }
     const FilterListConfig &fl = overview.lists[i];
-    lists_json += std::format(R"({{"name":"{}","path":"{}","url":"{}"}})", escape_json_string(fl.name),
-                              escape_json_string(fl.path), escape_json_string(fl.url));
+    lists_json += std::format(R"({{"name":"{}","path":"{}","url":"{}","enabled":{},"whitelist":{}}})",
+                              escape_json_string(fl.name), escape_json_string(fl.path), escape_json_string(fl.url),
+                              fl.enabled ? "true" : "false", fl.whitelist ? "true" : "false");
   }
   lists_json.push_back(']');
 

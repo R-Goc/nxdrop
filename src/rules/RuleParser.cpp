@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <utility>
 
 namespace nxdrop {
@@ -207,7 +208,36 @@ bool parse_denyallow_modifier(std::string_view val, std::vector<std::string> &ou
   return !out.empty();
 }
 
-bool parse_single_modifier(std::string_view raw_mod, std::uint16_t &flags, RuleModifiers &mods,
+bool is_hosts_blocking_ip(const IpAddr &ip) noexcept {
+  if (ip.family == IpFamily::V4) {
+    const bool is_zero = (ip.bytes[0] == 0 && ip.bytes[1] == 0 && ip.bytes[2] == 0 && ip.bytes[3] == 0);
+    const bool is_loopback = (ip.bytes[0] == 127 && ip.bytes[1] == 0 && ip.bytes[2] == 0 && ip.bytes[3] == 1);
+    return is_zero || is_loopback;
+  }
+  if (ip.family == IpFamily::V6) {
+    for (std::size_t i = 0; i < 15; ++i) {
+      if (ip.bytes[i] != 0) {
+        return false;
+      }
+    }
+    return ip.bytes[15] == 0 || ip.bytes[15] == 1;
+  }
+  return false;
+}
+
+std::optional<std::uint16_t> parse_u16_decimal(std::string_view sv) noexcept {
+  if (sv.empty()) {
+    return std::nullopt;
+  }
+  std::uint32_t val = 0;
+  const auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), val);
+  if (ec != std::errc{} || ptr != sv.data() + sv.size() || val > 65535U) {
+    return std::nullopt;
+  }
+  return static_cast<std::uint16_t>(val);
+}
+
+bool parse_single_modifier(std::string_view raw_mod, bool is_exception, std::uint16_t &flags, RuleModifiers &mods,
                            std::vector<std::string> &canonical_mods) {
   const std::string_view mod = trim_ascii(raw_mod);
   if (mod.empty()) {
@@ -225,6 +255,11 @@ bool parse_single_modifier(std::string_view raw_mod, std::uint16_t &flags, RuleM
   }
   if (key == "badfilter" && eq == std::string_view::npos) {
     flags = static_cast<std::uint16_t>(flags | kRuleFlagBadfilter);
+    return true;
+  }
+  if (key == "dnsrewrite" && is_exception && (eq == std::string_view::npos || trim_ascii(val).empty())) {
+    flags = static_cast<std::uint16_t>(flags | kRuleFlagHasRewrite);
+    canonical_mods.emplace_back("dnsrewrite");
     return true;
   }
   if (eq == std::string_view::npos) {
@@ -262,11 +297,11 @@ bool parse_single_modifier(std::string_view raw_mod, std::uint16_t &flags, RuleM
   return true;
 }
 
-bool parse_modifiers(std::string_view mod_str, std::uint16_t &flags, RuleModifiers &mods,
+bool parse_modifiers(std::string_view mod_str, bool is_exception, std::uint16_t &flags, RuleModifiers &mods,
                      std::vector<std::string> &canonical_mods) {
   const auto parts = split_quoted(mod_str, ',');
   for (const std::string_view part : parts) {
-    if (!parse_single_modifier(part, flags, mods, canonical_mods)) {
+    if (!parse_single_modifier(part, is_exception, flags, mods, canonical_mods)) {
       return false;
     }
   }
@@ -312,8 +347,19 @@ std::optional<std::vector<ParsedRule>> try_parse_hosts_line(std::string_view lin
     return std::nullopt;
   }
 
-  if (!IpAddr::parse(tokens[0]).has_value()) {
+  const auto ip = IpAddr::parse(tokens[0]);
+  if (!ip.has_value()) {
     return std::nullopt;
+  }
+
+  const bool is_block = is_hosts_blocking_ip(*ip);
+  const std::uint16_t rule_flags =
+      is_block ? kRuleFlagNone : static_cast<std::uint16_t>(kRuleFlagHasRewrite | kRuleFlagHasModifiers);
+  RuleModifiers rewrite_mods{};
+  if (!is_block) {
+    const std::uint16_t rrtype = (ip->family == IpFamily::V4) ? kDnsTypeA : kDnsTypeAaaa;
+    rewrite_mods.dnsrewrite = DnsRewriteSpec{.rcode = kDnsRcodeNoError, .rrtype = rrtype, .value = ip->to_string()};
+    rewrite_mods.hosts_rewrite = true;
   }
 
   std::vector<ParsedRule> out;
@@ -330,10 +376,10 @@ std::optional<std::vector<ParsedRule>> try_parse_hosts_line(std::string_view lin
         .kind = RuleKind::ExactDomain,
         .list_idx = list_idx,
         .file_offset = file_offset,
-        .flags = kRuleFlagNone,
+        .flags = rule_flags,
         .pattern = dom,
         .canonical_key = dom,
-        .modifiers = {},
+        .modifiers = is_block ? RuleModifiers{} : rewrite_mods,
     };
     out.push_back(std::move(rule));
   }
@@ -393,7 +439,7 @@ std::optional<std::uint16_t> parse_dns_type_name(std::string_view name) noexcept
     return kDnsTypePtr;
   }
   if (upper == "MX") {
-    return std::uint16_t{15};
+    return kDnsTypeMx;
   }
   if (upper == "TXT") {
     return kDnsTypeTxt;
@@ -402,13 +448,13 @@ std::optional<std::uint16_t> parse_dns_type_name(std::string_view name) noexcept
     return kDnsTypeAaaa;
   }
   if (upper == "SRV") {
-    return std::uint16_t{33};
+    return kDnsTypeSrv;
   }
   if (upper == "SVCB") {
-    return std::uint16_t{64};
+    return kDnsTypeSvcb;
   }
   if (upper == "HTTPS") {
-    return std::uint16_t{65};
+    return kDnsTypeHttps;
   }
   if (upper == "ANY") {
     return std::uint16_t{255};
@@ -447,6 +493,9 @@ std::optional<DnsRewriteSpec> parse_dnsrewrite_value(std::string_view value) {
 
   const std::size_t first_semi = trimmed.find(';');
   if (first_semi == std::string_view::npos) {
+    if (NXDROP_TU::upper_copy(trimmed) == "NODATA") {
+      return DnsRewriteSpec{.rcode = kDnsRcodeNoError, .rrtype = 0, .value = {}};
+    }
     if (const auto rcode = parse_dns_rcode_name(trimmed); rcode.has_value()) {
       return DnsRewriteSpec{.rcode = *rcode, .rrtype = 0, .value = {}};
     }
@@ -466,13 +515,16 @@ std::optional<DnsRewriteSpec> parse_dnsrewrite_value(std::string_view value) {
     return std::nullopt;
   }
 
-  const std::string_view rcode_sv = trimmed.substr(0, first_semi);
-  const std::string_view type_sv = trimmed.substr(first_semi + 1, second_semi - first_semi - 1);
+  const std::string_view rcode_sv = NXDROP_TU::trim_ascii(trimmed.substr(0, first_semi));
+  const std::string_view type_sv = NXDROP_TU::trim_ascii(trimmed.substr(first_semi + 1, second_semi - first_semi - 1));
   const std::string_view val_sv = NXDROP_TU::trim_ascii(trimmed.substr(second_semi + 1));
 
   const auto rcode = parse_dns_rcode_name(rcode_sv);
   if (!rcode.has_value()) {
     return std::nullopt;
+  }
+  if (type_sv.empty() && val_sv.empty()) {
+    return DnsRewriteSpec{.rcode = *rcode, .rrtype = 0, .value = {}};
   }
   const auto rrtype = parse_dns_type_name(type_sv);
   if (!rrtype.has_value()) {
@@ -480,8 +532,53 @@ std::optional<DnsRewriteSpec> parse_dnsrewrite_value(std::string_view value) {
   }
 
   std::string norm_val;
-  if (*rrtype == kDnsTypeCname || *rrtype == kDnsTypePtr || *rrtype == kDnsTypeNs) {
+  if (*rrtype == kDnsTypeA) {
+    const auto ip = IpAddr::parse(val_sv);
+    if (!ip.has_value() || ip->family != IpFamily::V4) {
+      return std::nullopt;
+    }
+    norm_val = ip->to_string();
+  } else if (*rrtype == kDnsTypeAaaa) {
+    const auto ip = IpAddr::parse(val_sv);
+    if (!ip.has_value() || ip->family != IpFamily::V6) {
+      return std::nullopt;
+    }
+    norm_val = ip->to_string();
+  } else if (*rrtype == kDnsTypeCname || *rrtype == kDnsTypePtr || *rrtype == kDnsTypeNs) {
+    if (!NXDROP_TU::is_valid_domain_name(val_sv)) {
+      return std::nullopt;
+    }
     norm_val = NXDROP_TU::normalize_domain(val_sv);
+  } else if (*rrtype == kDnsTypeMx) {
+    const auto toks = NXDROP_TU::split_whitespace(val_sv);
+    if (toks.size() != 2) {
+      return std::nullopt;
+    }
+    const auto pref = NXDROP_TU::parse_u16_decimal(toks[0]);
+    if (!pref.has_value()) {
+      return std::nullopt;
+    }
+    if (toks[1] != "." && !NXDROP_TU::is_valid_domain_name(toks[1])) {
+      return std::nullopt;
+    }
+    norm_val = std::to_string(*pref) + " " + (toks[1] == "." ? std::string(".") : NXDROP_TU::normalize_domain(toks[1]));
+  } else if (*rrtype == kDnsTypeHttps || *rrtype == kDnsTypeSvcb) {
+    const auto toks = NXDROP_TU::split_whitespace(val_sv);
+    if (toks.size() < 2) {
+      return std::nullopt;
+    }
+    const auto prio = NXDROP_TU::parse_u16_decimal(toks[0]);
+    if (!prio.has_value()) {
+      return std::nullopt;
+    }
+    if (toks[1] != "." && !NXDROP_TU::is_valid_domain_name(toks[1])) {
+      return std::nullopt;
+    }
+    norm_val = std::to_string(*prio) + " " + (toks[1] == "." ? std::string(".") : NXDROP_TU::normalize_domain(toks[1]));
+    for (std::size_t i = 2; i < toks.size(); ++i) {
+      norm_val.push_back(' ');
+      norm_val += toks[i];
+    }
   } else {
     norm_val = std::string(val_sv);
   }
@@ -516,7 +613,7 @@ std::vector<ParsedRule> parse_rule_line(std::string_view line, std::uint16_t lis
 
   RuleModifiers mods{};
   std::vector<std::string> canonical_mods;
-  if (!mods_sv.empty() && !NXDROP_TU::parse_modifiers(mods_sv, flags, mods, canonical_mods)) {
+  if (!mods_sv.empty() && !NXDROP_TU::parse_modifiers(mods_sv, is_exception, flags, mods, canonical_mods)) {
     return {};
   }
 
@@ -592,8 +689,24 @@ bool try_emit_hosts_line_streaming(std::string_view trimmed, std::uint16_t list_
     return true;
   }
   const std::size_t first_ws = body.find_first_of(" \t");
-  if (first_ws == std::string_view::npos || !IpAddr::parse(body.substr(0, first_ws)).has_value()) {
+  if (first_ws == std::string_view::npos) {
     return false;
+  }
+  const auto ip = IpAddr::parse(body.substr(0, first_ws));
+  if (!ip.has_value()) {
+    return false;
+  }
+
+  const bool is_block = is_hosts_blocking_ip(*ip);
+  const std::uint16_t rule_flags =
+      is_block ? kRuleFlagNone : static_cast<std::uint16_t>(kRuleFlagHasRewrite | kRuleFlagHasModifiers);
+  RuleModifiers rewrite_mods{};
+  const RuleModifiers *mods_ptr = nullptr;
+  if (!is_block) {
+    const std::uint16_t rrtype = (ip->family == IpFamily::V4) ? kDnsTypeA : kDnsTypeAaaa;
+    rewrite_mods.dnsrewrite = DnsRewriteSpec{.rcode = kDnsRcodeNoError, .rrtype = rrtype, .value = ip->to_string()};
+    rewrite_mods.hosts_rewrite = true;
+    mods_ptr = &rewrite_mods;
   }
 
   std::array<char, kMaxDnsNameLen + 1> dom_buf{};
@@ -621,10 +734,10 @@ bool try_emit_hosts_line_streaming(std::string_view trimmed, std::uint16_t list_
                   .kind = RuleKind::ExactDomain,
                   .list_idx = list_idx,
                   .file_offset = file_offset,
-                  .flags = kRuleFlagNone,
+                  .flags = rule_flags,
                   .pattern = dom,
                   .canonical_key = dom,
-                  .modifiers = nullptr,
+                  .modifiers = mods_ptr,
               });
   }
   return true;
@@ -701,7 +814,7 @@ void parse_rule_line_streaming(std::string_view line, std::uint16_t list_idx, st
 
   RuleModifiers mods{};
   std::vector<std::string> canonical_mods;
-  if (!mods_sv.empty() && !NXDROP_TU::parse_modifiers(mods_sv, flags, mods, canonical_mods)) {
+  if (!mods_sv.empty() && !NXDROP_TU::parse_modifiers(mods_sv, is_exception, flags, mods, canonical_mods)) {
     return;
   }
   const RuleModifiers *mods_ptr = mods.empty() ? nullptr : &mods;

@@ -178,6 +178,9 @@ bool denyallow_excludes(std::span<const std::string> denyallow, std::string_view
 }
 
 bool modifiers_match(const RuleModifiers &mods, const MatchQuery &query, std::string_view norm_qname) noexcept {
+  if (mods.hosts_rewrite && mods.dnsrewrite.has_value() && query.qtype != 0 && query.qtype != mods.dnsrewrite->rrtype) {
+    return false;
+  }
   if (!dnstype_matches(mods.dnstypes, query.qtype)) {
     return false;
   }
@@ -201,9 +204,23 @@ enum class MatchPriority : std::uint8_t {
   ImportantAllow = 4,
 };
 
+struct RewriteCandidate {
+  std::uint16_t list_idx{0};
+  std::uint64_t file_offset{0};
+  std::uint16_t flags{0};
+  const DnsRewriteSpec *spec{nullptr};
+};
+
+struct RewriteCancel {
+  bool important{false};
+  const DnsRewriteSpec *spec{nullptr};
+};
+
 struct BestMatch {
   MatchPriority priority{MatchPriority::None};
   MatchResult result{};
+  std::vector<RewriteCandidate> rewrites;
+  std::vector<RewriteCancel> rewrite_cancels;
 };
 
 MatchPriority priority_for_flags(std::uint16_t flags) noexcept {
@@ -218,6 +235,31 @@ MatchPriority priority_for_flags(std::uint16_t flags) noexcept {
 void consider_rule(BestMatch &best, std::uint16_t list_idx, std::uint64_t file_offset, std::uint16_t flags,
                    std::uint32_t modifier_idx, const std::vector<RuleModifiers> &modifiers, const MatchQuery &query,
                    std::string_view norm_qname) noexcept {
+  if ((flags & kRuleFlagHasRewrite) != 0U) {
+    const RuleModifiers *mod_ptr = nullptr;
+    if (modifier_idx != kNoModifierIdx && modifier_idx < modifiers.size()) {
+      mod_ptr = &modifiers[modifier_idx];
+      if (!modifiers_match(*mod_ptr, query, norm_qname)) {
+        return;
+      }
+    }
+    const bool is_exc = (flags & kRuleFlagException) != 0U;
+    const bool is_imp = (flags & kRuleFlagImportant) != 0U;
+    if (is_exc) {
+      const DnsRewriteSpec *spec =
+          (mod_ptr != nullptr && mod_ptr->dnsrewrite.has_value()) ? &(*mod_ptr->dnsrewrite) : nullptr;
+      best.rewrite_cancels.push_back(RewriteCancel{.important = is_imp, .spec = spec});
+    } else if (mod_ptr != nullptr && mod_ptr->dnsrewrite.has_value()) {
+      best.rewrites.push_back(RewriteCandidate{
+          .list_idx = list_idx,
+          .file_offset = file_offset,
+          .flags = flags,
+          .spec = &(*mod_ptr->dnsrewrite),
+      });
+    }
+    return;
+  }
+
   const MatchPriority prio = priority_for_flags(flags);
   if (prio <= best.priority) {
     return;
@@ -232,21 +274,82 @@ void consider_rule(BestMatch &best, std::uint16_t list_idx, std::uint64_t file_o
   }
 
   const bool is_exc = (flags & kRuleFlagException) != 0U;
-  MatchAction action = is_exc ? MatchAction::Allow : MatchAction::Block;
-  std::optional<DnsRewriteSpec> rewrite;
-  if (!is_exc && mod_ptr != nullptr && mod_ptr->dnsrewrite.has_value()) {
-    action = MatchAction::Rewrite;
-    rewrite = mod_ptr->dnsrewrite;
-  }
-
   best.priority = prio;
   best.result = MatchResult{
-      .action = action,
+      .action = is_exc ? MatchAction::Allow : MatchAction::Block,
       .list_idx = list_idx,
       .file_offset = file_offset,
       .flags = flags,
-      .rewrite = std::move(rewrite),
+      .rewrite = std::nullopt,
+      .extra_rewrites = {},
   };
+}
+
+[[nodiscard]] std::optional<MatchResult> finalize_rewrites(const BestMatch &best) noexcept {
+  if (best.rewrites.empty() || best.priority == MatchPriority::ImportantAllow) {
+    return std::nullopt;
+  }
+
+  std::vector<RewriteCandidate> surviving;
+  surviving.reserve(best.rewrites.size());
+  bool has_important_surviving = false;
+
+  for (const RewriteCandidate &cand : best.rewrites) {
+    if (cand.spec == nullptr) {
+      continue;
+    }
+    const bool cand_imp = (cand.flags & kRuleFlagImportant) != 0U;
+    if (!cand_imp && (best.priority == MatchPriority::NormalAllow || best.priority == MatchPriority::ImportantBlock)) {
+      continue;
+    }
+    bool cancelled = false;
+    for (const RewriteCancel &cancel : best.rewrite_cancels) {
+      if (cand_imp && !cancel.important) {
+        continue;
+      }
+      if (cancel.spec == nullptr || *cancel.spec == *cand.spec) {
+        cancelled = true;
+        break;
+      }
+    }
+    if (!cancelled) {
+      if (cand_imp) {
+        has_important_surviving = true;
+      }
+      surviving.push_back(cand);
+    }
+  }
+
+  if (surviving.empty()) {
+    return std::nullopt;
+  }
+
+  MatchResult out{};
+  bool first_set = false;
+  for (const RewriteCandidate &cand : surviving) {
+    if (has_important_surviving && (cand.flags & kRuleFlagImportant) == 0U) {
+      continue;
+    }
+    if (!first_set) {
+      out.action = MatchAction::Rewrite;
+      out.list_idx = cand.list_idx;
+      out.file_offset = cand.file_offset;
+      out.flags = cand.flags;
+      out.rewrite = *cand.spec;
+      first_set = true;
+      continue;
+    }
+    if (*out.rewrite == *cand.spec) {
+      continue;
+    }
+    const bool dup = std::ranges::any_of(
+        out.extra_rewrites, [&](const DnsRewriteSpec &existing) noexcept { return existing == *cand.spec; });
+    if (!dup) {
+      out.extra_rewrites.push_back(*cand.spec);
+    }
+  }
+
+  return first_set ? std::optional<MatchResult>(std::move(out)) : std::nullopt;
 }
 
 std::string pattern_to_regex(std::string_view pattern) {
@@ -883,7 +986,7 @@ void match_tier1(const RuleSnapshot &snap, const MatchQuery &query, std::string_
   }
 }
 
-void match_tier2(const RuleSnapshot &snap, const ShortcutIndex &index, std::uint8_t max_priority,
+void match_tier2(const RuleSnapshot &snap, const ShortcutIndex &index, std::uint8_t max_priority, bool has_rewrites,
                  const MatchQuery &query, std::string_view norm_qname, BestMatch &best) noexcept {
   NXDROP_TRACE_SCOPE_N("RuleSnapshot::match_tier2");
   if (index.empty() || norm_qname.size() < kShortcutWidth) {
@@ -892,14 +995,21 @@ void match_tier2(const RuleSnapshot &snap, const ShortcutIndex &index, std::uint
   std::array<std::uint32_t, 64> seen{};
   std::size_t seen_count = 0;
 
+  const auto done = [&]() noexcept {
+    if (best.priority == MatchPriority::ImportantAllow) {
+      return true;
+    }
+    return !has_rewrites && static_cast<std::uint8_t>(best.priority) >= max_priority;
+  };
+
   for (std::size_t i = 0; i + kShortcutWidth <= norm_qname.size(); ++i) {
     const std::uint64_t key = pack_shortcut6(norm_qname.data() + i);
     index.for_each_candidate(key, [&](std::uint32_t rule_idx) {
-      if (static_cast<std::uint8_t>(best.priority) >= max_priority) {
+      if (done()) {
         return;
       }
       const RegexRule &rr = snap.regex_rules[rule_idx];
-      if (priority_for_flags(rr.flags) <= best.priority) {
+      if ((rr.flags & kRuleFlagHasRewrite) == 0U && priority_for_flags(rr.flags) <= best.priority) {
         return;
       }
       const auto seen_span = std::span<const std::uint32_t>(seen.data(), seen_count);
@@ -913,14 +1023,14 @@ void match_tier2(const RuleSnapshot &snap, const ShortcutIndex &index, std::uint
         consider_rule(best, rr.list_idx, rr.file_offset, rr.flags, rr.modifier_idx, snap.modifiers, query, norm_qname);
       }
     });
-    if (static_cast<std::uint8_t>(best.priority) >= max_priority) {
+    if (done()) {
       return;
     }
   }
 }
 
 void match_tier3(const RuleSnapshot &snap, std::span<const std::uint32_t> indices, const Pcre2Pattern *prefilter,
-                 std::uint8_t max_priority, const MatchQuery &query, std::string_view norm_qname,
+                 std::uint8_t max_priority, bool has_rewrites, const MatchQuery &query, std::string_view norm_qname,
                  BestMatch &best) noexcept {
   NXDROP_TRACE_SCOPE_N("RuleSnapshot::match_tier3");
   if (indices.empty()) {
@@ -932,12 +1042,13 @@ void match_tier3(const RuleSnapshot &snap, std::span<const std::uint32_t> indice
   }
   for (const std::uint32_t rule_idx : indices) {
     const RegexRule &rr = snap.regex_rules[rule_idx];
-    if (priority_for_flags(rr.flags) <= best.priority) {
+    if ((rr.flags & kRuleFlagHasRewrite) == 0U && priority_for_flags(rr.flags) <= best.priority) {
       continue;
     }
     if (rr.pattern.matches(norm_qname)) {
       consider_rule(best, rr.list_idx, rr.file_offset, rr.flags, rr.modifier_idx, snap.modifiers, query, norm_qname);
-      if (static_cast<std::uint8_t>(best.priority) >= max_priority) {
+      if (best.priority == MatchPriority::ImportantAllow ||
+          (!has_rewrites && static_cast<std::uint8_t>(best.priority) >= max_priority)) {
         return;
       }
     }
@@ -949,6 +1060,7 @@ struct PendingShortcutRule {
   std::uint32_t cand_start{0};
   std::uint32_t cand_count{0};
   std::uint8_t priority{0};
+  bool is_override{false};
 };
 
 void select_rarest_shortcuts(std::span<const PendingShortcutRule> pending,
@@ -974,7 +1086,7 @@ void select_rarest_shortcuts(std::span<const PendingShortcutRule> pending,
     }
 
     all_pairs.push_back(ShortcutIndex::PairInput{.key = best_key, .rule_idx = pr.rule_idx});
-    if (pr.priority > static_cast<std::uint8_t>(MatchPriority::NormalBlock)) {
+    if (pr.is_override) {
       override_pairs.push_back(ShortcutIndex::PairInput{.key = best_key, .rule_idx = pr.rule_idx});
     }
   }
@@ -1002,25 +1114,36 @@ MatchResult RuleSnapshot::match(const MatchQuery &query) const noexcept {
   for (const std::string &blocked : blocked_domains) {
     if (NXDROP_TU::domain_matches_suffix(norm_qname, blocked)) {
       best.priority = NXDROP_TU::MatchPriority::NormalBlock;
-      best.result = MatchResult{
-          .action = MatchAction::Block, .list_idx = 0, .file_offset = 0, .flags = 0, .rewrite = std::nullopt};
+      best.result = MatchResult{.action = MatchAction::Block,
+                                .list_idx = 0,
+                                .file_offset = 0,
+                                .flags = 0,
+                                .rewrite = std::nullopt,
+                                .extra_rewrites = {}};
       break;
     }
   }
 
   NXDROP_TU::match_tier1(*this, query, norm_qname, best);
-  if (static_cast<std::uint8_t>(best.priority) < tier2_max_priority) {
+  const bool need_tier2 = (static_cast<std::uint8_t>(best.priority) < tier2_max_priority) ||
+                          (has_tier2_rewrites && best.priority != NXDROP_TU::MatchPriority::ImportantAllow);
+  if (need_tier2) {
     const ShortcutIndex &idx =
         (best.priority >= NXDROP_TU::MatchPriority::NormalBlock) ? tier2_override_shortcuts : tier2_shortcuts;
-    NXDROP_TU::match_tier2(*this, idx, tier2_max_priority, query, norm_qname, best);
+    NXDROP_TU::match_tier2(*this, idx, tier2_max_priority, has_tier2_rewrites, query, norm_qname, best);
   }
-  if (static_cast<std::uint8_t>(best.priority) < tier3_max_priority) {
+  const bool need_tier3 = (static_cast<std::uint8_t>(best.priority) < tier3_max_priority) ||
+                          (has_tier3_rewrites && best.priority != NXDROP_TU::MatchPriority::ImportantAllow);
+  if (need_tier3) {
     const bool overrides_only = (best.priority >= NXDROP_TU::MatchPriority::NormalBlock);
     const auto &indices = overrides_only ? tier3_override_indices : tier3_fallback_indices;
     const Pcre2Pattern *prefilter = overrides_only ? &tier3_override_prefilter : &tier3_all_prefilter;
-    NXDROP_TU::match_tier3(*this, indices, prefilter, tier3_max_priority, query, norm_qname, best);
+    NXDROP_TU::match_tier3(*this, indices, prefilter, tier3_max_priority, has_tier3_rewrites, query, norm_qname, best);
   }
 
+  if (auto rw_res = NXDROP_TU::finalize_rewrites(best); rw_res.has_value()) {
+    return std::move(*rw_res);
+  }
   return (best.priority == NXDROP_TU::MatchPriority::None) ? default_result : best.result;
 }
 
@@ -1063,7 +1186,7 @@ void RuleCompiler::add_rules(const std::vector<ParsedRule> &rules) {
   }
 }
 
-void RuleCompiler::add_list(std::string_view contents, std::uint16_t list_idx) {
+void RuleCompiler::add_list(std::string_view contents, std::uint16_t list_idx, bool whitelist) {
   NXDROP_TRACE_SCOPE_N("RuleCompiler::add_list");
   // Pre-scan newline count once so rules_ is reserved to exact upper bound with zero reallocations.
   std::size_t line_count = contents.empty() ? 0U : 1U;
@@ -1073,9 +1196,32 @@ void RuleCompiler::add_list(std::string_view contents, std::uint16_t list_idx) {
     }
   }
   rules_.reserve(rules_.size() + line_count);
+  if (!whitelist) {
+    parse_rule_list_streaming(
+        contents, list_idx,
+        [](void *ctx, const RuleView &rule) { static_cast<RuleCompiler *>(ctx)->add_rule_view(rule); }, this);
+    return;
+  }
   parse_rule_list_streaming(
       contents, list_idx,
-      [](void *ctx, const RuleView &rule) { static_cast<RuleCompiler *>(ctx)->add_rule_view(rule); }, this);
+      [](void *ctx, const RuleView &rule) {
+        auto *self = static_cast<RuleCompiler *>(ctx);
+        if ((rule.flags & kRuleFlagBadfilter) != 0U || (rule.flags & kRuleFlagException) != 0U) {
+          self->add_rule_view(rule);
+          return;
+        }
+        RuleView exc_rule = rule;
+        exc_rule.flags = static_cast<std::uint16_t>(rule.flags | kRuleFlagException);
+        std::string exc_canon;
+        if (!rule.canonical_key.empty()) {
+          exc_canon.reserve(rule.canonical_key.size() + 2U);
+          exc_canon += "@@";
+          exc_canon += rule.canonical_key;
+          exc_rule.canonical_key = exc_canon;
+        }
+        self->add_rule_view(exc_rule);
+      },
+      this);
 }
 
 std::shared_ptr<const RuleSnapshot> RuleCompiler::build(std::uint64_t generation) const {
@@ -1164,6 +1310,8 @@ std::shared_ptr<const RuleSnapshot> RuleCompiler::build_impl(std::uint64_t gener
 
     const auto rule_idx = static_cast<std::uint32_t>(snap->regex_rules.size());
     const auto prio = static_cast<std::uint8_t>(NXDROP_TU::priority_for_flags(r.flags));
+    const bool has_rw = (r.flags & kRuleFlagHasRewrite) != 0U;
+    const bool is_override = (prio > static_cast<std::uint8_t>(NXDROP_TU::MatchPriority::NormalBlock)) || has_rw;
     snap->regex_rules.push_back(RegexRule{
         .pattern = std::move(*compiled),
         .list_idx = r.list_idx,
@@ -1184,16 +1332,23 @@ std::shared_ptr<const RuleSnapshot> RuleCompiler::build_impl(std::uint64_t gener
           .cand_start = cand_start,
           .cand_count = static_cast<std::uint32_t>(rule_candidates.size()),
           .priority = prio,
+          .is_override = is_override,
       });
       snap->tier2_max_priority = std::max(snap->tier2_max_priority, prio);
+      if (has_rw) {
+        snap->has_tier2_rewrites = true;
+      }
     } else {
       snap->tier3_fallback_indices.push_back(rule_idx);
       tier3_all_sources.push_back(regex_src);
-      if (prio > static_cast<std::uint8_t>(NXDROP_TU::MatchPriority::NormalBlock)) {
+      if (is_override) {
         snap->tier3_override_indices.push_back(rule_idx);
         tier3_override_sources.push_back(std::move(regex_src));
       }
       snap->tier3_max_priority = std::max(snap->tier3_max_priority, prio);
+      if (has_rw) {
+        snap->has_tier3_rewrites = true;
+      }
     }
   }
 

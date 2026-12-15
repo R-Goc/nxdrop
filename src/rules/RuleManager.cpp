@@ -300,6 +300,11 @@ Status RuleManager::compile_and_publish_locked() {
 
     std::uint16_t list_idx = 0;
     for (const FilterListConfig &fl : lists_) {
+      if (!fl.enabled) {
+        annotator_paths.emplace_back();
+        ++list_idx;
+        continue;
+      }
       auto contents = read_file_to_string(fl.path);
       if (!contents) {
         std::println(stderr, "nxdrop: warning: failed to read filter list '{}': {}", fl.path, contents.error().message);
@@ -307,7 +312,7 @@ Status RuleManager::compile_and_publish_locked() {
         ++list_idx;
         continue;
       }
-      compiler.add_list(*contents, list_idx);
+      compiler.add_list(*contents, list_idx, fl.whitelist);
       annotator_paths.push_back(fl.path);
       ++list_idx;
     }

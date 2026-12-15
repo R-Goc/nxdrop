@@ -43,6 +43,8 @@ struct FilterListConfig {
   std::string name;
   std::string path;
   std::string url;
+  bool enabled{true};
+  bool whitelist{false};
 
   bool operator==(const FilterListConfig &) const = default;
 };
