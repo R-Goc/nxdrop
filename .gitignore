@@ -56,3 +56,8 @@ skills-lock.json
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# Core dumps
+/core
+core.[0-9]*
+*.core
