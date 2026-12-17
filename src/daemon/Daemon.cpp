@@ -216,12 +216,25 @@ int run_daemon(const NxdropConfig &cfg, const std::string &config_path, DaemonSi
     return 1;
   }
 
+  std::vector<SocketAddr> bootstrap_addrs;
+  bootstrap_addrs.reserve(cfg.upstreams.bootstrap.size());
+  for (const std::string &bs : cfg.upstreams.bootstrap) {
+    auto addr = parse_host_port(bs, 53);
+    if (!addr) {
+      std::println(stderr, "nxdrop: invalid upstreams.bootstrap entry '{}': {}", bs, addr.error().message);
+      return 1;
+    }
+    bootstrap_addrs.push_back(*addr);
+  }
+
   const ForwardingResolverConfig resolver_cfg{
       .upstreams = cfg.upstreams.servers,
       .upstream_timeout_ms = cfg.upstreams.timeout_ms,
       .cache_config = cfg.cache,
       .policy = cfg.upstreams.policy,
       .conditional_rules = cfg.upstreams.conditional,
+      .fallbacks = cfg.upstreams.fallbacks,
+      .bootstrap_servers = std::move(bootstrap_addrs),
   };
   auto resolver_res = ForwardingResolver::create(resolver_cfg);
   if (!resolver_res) {

@@ -123,7 +123,7 @@ struct EvpKdfCtxDeleter {
   if (rem == 2U) {
     const int a = base64_decode_char(input[i]);
     const int b = base64_decode_char(input[i + 1U]);
-    if (a < 0 || b < 0 || (b & 0x0F) != 0) {
+    if (a < 0 || b < 0 || (static_cast<unsigned>(b) & 0x0FU) != 0U) {
       return std::nullopt;
     }
     const std::uint32_t v = (static_cast<std::uint32_t>(a) << 18U) | (static_cast<std::uint32_t>(b) << 12U);
@@ -132,7 +132,7 @@ struct EvpKdfCtxDeleter {
     const int a = base64_decode_char(input[i]);
     const int b = base64_decode_char(input[i + 1U]);
     const int c = base64_decode_char(input[i + 2U]);
-    if (a < 0 || b < 0 || c < 0 || (c & 0x03) != 0) {
+    if (a < 0 || b < 0 || c < 0 || (static_cast<unsigned>(c) & 0x03U) != 0U) {
       return std::nullopt;
     }
     const std::uint32_t v = (static_cast<std::uint32_t>(a) << 18U) | (static_cast<std::uint32_t>(b) << 12U) |

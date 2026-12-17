@@ -36,6 +36,8 @@ struct UpstreamsConfig {
   UpstreamPolicy policy{UpstreamPolicy::Fastest};
   int timeout_ms{2000};
   std::vector<UpstreamEndpoint> servers;
+  std::vector<UpstreamEndpoint> fallbacks;
+  std::vector<std::string> bootstrap;
   std::vector<ConditionalRule> conditional;
 };
 

@@ -13,6 +13,7 @@ namespace nxdrop {
 struct ConnectionPoolConfig {
   std::size_t max_idle_per_endpoint{4};
   int idle_timeout_ms{30000};
+  std::vector<SocketAddr> bootstrap_servers{}; // NOLINT(readability-redundant-member-init)
 };
 
 struct ConnectionPoolStats {

@@ -36,6 +36,16 @@ servers = [
     "https://dns.quad9.net/dns-query",
     "quic://dns.adguard-dns.com:853",
 ]
+# Fallback upstreams used only when all primary servers fail for a query:
+# fallbacks = [
+#     "udp://9.9.9.9:53",
+#     "tls://8.8.8.8:853",
+# ]
+# Bootstrap DNS servers (IP or ip:port) used to resolve hostnames in encrypted upstream URLs:
+# bootstrap = [
+#     "9.9.9.9:53",
+#     "1.1.1.1:53",
+# ]
 
 [[upstreams.conditional]]
 domain = "lan"

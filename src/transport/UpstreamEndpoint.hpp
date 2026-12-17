@@ -3,8 +3,10 @@
 #include <common/Result.hpp>
 #include <cstdint>
 #include <io/SocketUtil.hpp>
+#include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace nxdrop {
 
@@ -77,6 +79,12 @@ struct UpstreamEndpoint {
 [[nodiscard]] Result<UpstreamEndpoint> parse_upstream_url(std::string_view url);
 [[nodiscard]] std::string format_upstream_url(const UpstreamEndpoint &endpoint);
 
-[[nodiscard]] Result<SocketAddr> resolve_endpoint_addr(const UpstreamEndpoint &endpoint);
+[[nodiscard]] Result<std::vector<SocketAddr>>
+resolve_hostname_via_bootstrap(std::string_view host, std::uint16_t port, std::span<const SocketAddr> bootstrap_servers,
+                               int timeout_ms = 2000);
+
+[[nodiscard]] Result<SocketAddr> resolve_endpoint_addr(const UpstreamEndpoint &endpoint,
+                                                       std::span<const SocketAddr> bootstrap_servers = {},
+                                                       int timeout_ms = 2000);
 
 } // namespace nxdrop

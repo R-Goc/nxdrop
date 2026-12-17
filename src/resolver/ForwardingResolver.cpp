@@ -126,11 +126,37 @@ struct ParallelRaceState {
       std::unexpected(Error{.code = ErrorCode::IoError, .sys_errno = 0, .message = "all parallel upstreams failed"})};
 };
 
+[[nodiscard]] ConnectionPoolConfig make_pool_config(const ForwardingResolverConfig &cfg) {
+  ConnectionPoolConfig pool_cfg = cfg.connection_pool_config;
+  if (pool_cfg.bootstrap_servers.empty() && !cfg.bootstrap_servers.empty()) {
+    pool_cfg.bootstrap_servers = cfg.bootstrap_servers;
+  }
+  return pool_cfg;
+}
+
+void append_pool_health(const UpstreamPool &pool, bool is_fallback, std::vector<UpstreamHealthSnapshot> &out) {
+  const std::scoped_lock lock(pool.stats_mu);
+  for (std::size_t i = 0; i < pool.endpoints.size(); ++i) {
+    const UpstreamEndpoint &ep = pool.endpoints[i];
+    const UpstreamStats &st = pool.stats[i];
+    out.push_back(UpstreamHealthSnapshot{
+        .url = format_upstream_url(ep),
+        .proto = std::string(transport_proto_name(ep.proto)),
+        .ewma_us = st.ewma_us,
+        .samples = st.samples,
+        .consecutive_failures = st.consecutive_failures,
+        .healthy = (st.consecutive_failures == 0),
+        .fallback = is_fallback,
+    });
+  }
+}
+
 } // namespace NXDROP_TU
 } // namespace
 
 struct ForwardingResolver::Impl {
   std::unique_ptr<NXDROP_TU::UpstreamPool> default_pool;
+  std::unique_ptr<NXDROP_TU::UpstreamPool> fallback_pool;
   std::vector<NXDROP_TU::CompiledConditionalRule> conditional_rules;
   int upstream_timeout_ms{2000};
   DnsCache cache;
@@ -141,8 +167,9 @@ struct ForwardingResolver::Impl {
 
   explicit Impl(const ForwardingResolverConfig &cfg)
       : default_pool(std::make_unique<NXDROP_TU::UpstreamPool>(cfg.upstreams)),
-        upstream_timeout_ms(cfg.upstream_timeout_ms), cache(cfg.cache_config), conn_pool(cfg.connection_pool_config),
-        policy(static_cast<std::uint8_t>(cfg.policy)) {
+        fallback_pool(cfg.fallbacks.empty() ? nullptr : std::make_unique<NXDROP_TU::UpstreamPool>(cfg.fallbacks)),
+        upstream_timeout_ms(cfg.upstream_timeout_ms), cache(cfg.cache_config),
+        conn_pool(NXDROP_TU::make_pool_config(cfg)), policy(static_cast<std::uint8_t>(cfg.policy)) {
     conditional_rules.reserve(cfg.conditional_rules.size());
     for (const ConditionalRule &rule : cfg.conditional_rules) {
       conditional_rules.push_back(NXDROP_TU::CompiledConditionalRule{
@@ -248,6 +275,25 @@ struct ForwardingResolver::Impl {
     }
     return result;
   }
+
+  [[nodiscard]] Result<std::vector<std::byte>> query_pool(NXDROP_TU::UpstreamPool &pool, UpstreamPolicy active_policy,
+                                                          std::span<const std::byte> query_wire,
+                                                          std::uint16_t expected_id) {
+    if (active_policy == UpstreamPolicy::Parallel) {
+      return query_parallel(pool, query_wire, expected_id);
+    }
+    if (active_policy == UpstreamPolicy::RoundRobin) {
+      const std::size_t n = pool.endpoints.size();
+      const std::size_t start = pool.rr_cursor.fetch_add(1, std::memory_order_relaxed) % n;
+      std::vector<std::size_t> order(n);
+      for (std::size_t i = 0; i < n; ++i) {
+        order[i] = (start + i) % n;
+      }
+      return query_ordered(pool, order, query_wire, expected_id);
+    }
+    const auto order = pool.fastest_order();
+    return query_ordered(pool, order, query_wire, expected_id);
+  }
 };
 
 ForwardingResolver::ForwardingResolver(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(impl)) {}
@@ -283,6 +329,19 @@ Result<std::unique_ptr<ForwardingResolver>> ForwardingResolver::create(const For
     }
   }
 
+  for (const UpstreamEndpoint &ep : config.fallbacks) {
+    if (!ep.valid()) {
+      return std::unexpected(
+          Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "invalid fallback upstream endpoint"});
+    }
+  }
+  for (const SocketAddr &bs : config.bootstrap_servers) {
+    if (!bs.valid()) {
+      return std::unexpected(
+          Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "invalid bootstrap server address"});
+    }
+  }
+
   auto impl = std::make_unique<Impl>(config);
   return std::unique_ptr<ForwardingResolver>(new ForwardingResolver(std::move(impl)));
 }
@@ -306,21 +365,15 @@ std::size_t ForwardingResolver::clear_cache() noexcept {
 }
 
 std::vector<UpstreamHealthSnapshot> ForwardingResolver::upstream_health() const {
-  const NXDROP_TU::UpstreamPool &pool = *impl_->default_pool;
   std::vector<UpstreamHealthSnapshot> out;
-  out.reserve(pool.endpoints.size());
-  const std::scoped_lock lock(pool.stats_mu);
-  for (std::size_t i = 0; i < pool.endpoints.size(); ++i) {
-    const UpstreamEndpoint &ep = pool.endpoints[i];
-    const NXDROP_TU::UpstreamStats &st = pool.stats[i];
-    out.push_back(UpstreamHealthSnapshot{
-        .url = format_upstream_url(ep),
-        .proto = std::string(transport_proto_name(ep.proto)),
-        .ewma_us = st.ewma_us,
-        .samples = st.samples,
-        .consecutive_failures = st.consecutive_failures,
-        .healthy = (st.consecutive_failures == 0),
-    });
+  std::size_t total = impl_->default_pool->endpoints.size();
+  if (impl_->fallback_pool != nullptr) {
+    total += impl_->fallback_pool->endpoints.size();
+  }
+  out.reserve(total);
+  NXDROP_TU::append_pool_health(*impl_->default_pool, false, out);
+  if (impl_->fallback_pool != nullptr) {
+    NXDROP_TU::append_pool_health(*impl_->fallback_pool, true, out);
   }
   return out;
 }
@@ -379,22 +432,9 @@ Task<Result<DnsResponse>> ForwardingResolver::resolve(DnsQueryView query) {
   NXDROP_TU::UpstreamPool &pool = impl_->select_pool(question.qname());
   const UpstreamPolicy active_policy = policy();
 
-  Result<std::vector<std::byte>> upstream_res =
-      std::unexpected(Error{.code = ErrorCode::IoError, .sys_errno = 0, .message = "no upstreams configured"});
-
-  if (active_policy == UpstreamPolicy::Parallel) {
-    upstream_res = impl_->query_parallel(pool, query.wire, question.id);
-  } else if (active_policy == UpstreamPolicy::RoundRobin) {
-    const std::size_t n = pool.endpoints.size();
-    const std::size_t start = pool.rr_cursor.fetch_add(1, std::memory_order_relaxed) % n;
-    std::vector<std::size_t> order(n);
-    for (std::size_t i = 0; i < n; ++i) {
-      order[i] = (start + i) % n;
-    }
-    upstream_res = impl_->query_ordered(pool, order, query.wire, question.id);
-  } else {
-    const auto order = pool.fastest_order();
-    upstream_res = impl_->query_ordered(pool, order, query.wire, question.id);
+  Result<std::vector<std::byte>> upstream_res = impl_->query_pool(pool, active_policy, query.wire, question.id);
+  if (!upstream_res && impl_->fallback_pool != nullptr) {
+    upstream_res = impl_->query_pool(*impl_->fallback_pool, active_policy, query.wire, question.id);
   }
 
   if (!upstream_res) {

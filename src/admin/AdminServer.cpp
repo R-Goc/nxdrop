@@ -67,10 +67,8 @@ namespace NXDROP_TU {
     const std::size_t semi = cookie_header.find(';', pos);
     const std::string_view pair = trim_ascii((semi == std::string_view::npos) ? cookie_header.substr(pos)
                                                                               : cookie_header.substr(pos, semi - pos));
-    if (const std::size_t eq = pair.find('='); eq != std::string_view::npos) {
-      if (trim_ascii(pair.substr(0, eq)) == name) {
-        return trim_ascii(pair.substr(eq + 1U));
-      }
+    if (const std::size_t eq = pair.find('='); eq != std::string_view::npos && trim_ascii(pair.substr(0, eq)) == name) {
+      return trim_ascii(pair.substr(eq + 1U));
     }
     if (semi == std::string_view::npos) {
       break;
@@ -89,8 +87,8 @@ namespace NXDROP_TU {
   std::string out;
   out.reserve(raw.size() * 2U);
   for (const std::uint8_t b : raw) {
-    out.push_back(kHex[(b >> 4U) & 0x0FU]);
-    out.push_back(kHex[b & 0x0FU]);
+    out.push_back(kHex[(static_cast<unsigned>(b) >> 4U) & 0x0FU]);
+    out.push_back(kHex[static_cast<unsigned>(b) & 0x0FU]);
   }
   OPENSSL_cleanse(raw.data(), raw.size());
   return out;
@@ -701,9 +699,9 @@ void append_domain_counts_json(std::string &out, std::span<const std::pair<std::
     }
     const UpstreamHealthSnapshot &h = health[i];
     out += std::format(
-        R"({{"url":"{}","proto":"{}","ewma_us":{:.1f},"samples":{},"consecutive_failures":{},"healthy":{}}})",
+        R"({{"url":"{}","proto":"{}","ewma_us":{:.1f},"samples":{},"consecutive_failures":{},"healthy":{},"fallback":{}}})",
         escape_json_string(h.url), escape_json_string(h.proto), h.ewma_us, h.samples, h.consecutive_failures,
-        h.healthy ? "true" : "false");
+        h.healthy ? "true" : "false", h.fallback ? "true" : "false");
   }
   out.push_back(']');
   return out;

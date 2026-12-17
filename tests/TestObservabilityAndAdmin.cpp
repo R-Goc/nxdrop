@@ -2732,7 +2732,7 @@ TEST_CASE("AdminServer GET/POST /api/protection enforces auth and supports timed
           [] {
             nxdrop::RulesOverview ov{};
             ov.lists.push_back(nxdrop::FilterListConfig{.name = "primary-list", .path = "/tmp/primary.txt", .url = {}});
-            ov.custom_rules.push_back("||custom.api.test^");
+            ov.custom_rules.emplace_back("||custom.api.test^");
             return ov;
           },
   });
@@ -2818,4 +2818,59 @@ TEST_CASE("AdminServer GET/POST /api/protection enforces auth and supports timed
   CHECK(test_custom->body.contains(R"("list_name":"custom_rules")"));
 
   admin.stop();
+}
+
+TEST_CASE("Config round-trips and validates upstreams.fallbacks and upstreams.bootstrap", "[config][upstreams]") {
+  const std::string toml_text = R"(
+[server]
+listen_udp = "127.0.0.1:5353"
+
+[upstreams]
+policy = "fastest"
+timeout_ms = 1500
+servers = ["tls://dns.quad9.net:853"]
+fallbacks = ["udp://9.9.9.9:53", "tls://1.1.1.1:853"]
+bootstrap = ["9.9.9.9", "1.1.1.1:53", "[2606:4700:4700::1111]:53"]
+)";
+
+  const auto parsed = nxdrop::load_config_from_string(toml_text);
+  REQUIRE(parsed.has_value());
+  REQUIRE(parsed->upstreams.servers.size() == 1);
+  REQUIRE(parsed->upstreams.fallbacks.size() == 2);
+  CHECK(nxdrop::format_upstream_url(parsed->upstreams.fallbacks[0]) == "udp://9.9.9.9:53");
+  CHECK(nxdrop::format_upstream_url(parsed->upstreams.fallbacks[1]) == "tls://1.1.1.1:853");
+  REQUIRE(parsed->upstreams.bootstrap.size() == 3);
+  CHECK(parsed->upstreams.bootstrap[0] == "9.9.9.9");
+  CHECK(parsed->upstreams.bootstrap[1] == "1.1.1.1:53");
+  CHECK(parsed->upstreams.bootstrap[2] == "[2606:4700:4700::1111]:53");
+
+  const std::string emitted = nxdrop::serialize_config_to_toml(*parsed);
+  CHECK(emitted.contains("fallbacks = [\"udp://9.9.9.9:53\", \"tls://1.1.1.1:853\"]"));
+  CHECK(emitted.contains("bootstrap = [\"9.9.9.9\", \"1.1.1.1:53\", \"[2606:4700:4700::1111]:53\"]"));
+
+  const auto reparsed = nxdrop::load_config_from_string(emitted);
+  REQUIRE(reparsed.has_value());
+  REQUIRE(reparsed->upstreams.fallbacks.size() == 2);
+  CHECK(nxdrop::format_upstream_url(reparsed->upstreams.fallbacks[0]) == "udp://9.9.9.9:53");
+  CHECK(reparsed->upstreams.bootstrap == parsed->upstreams.bootstrap);
+
+  const std::string json = nxdrop::format_config_json(*parsed, "/etc/nxdrop/config.toml", true);
+  CHECK(json.contains(R"("fallbacks":["udp://9.9.9.9:53","tls://1.1.1.1:853"])"));
+  CHECK(json.contains(R"("bootstrap":["9.9.9.9","1.1.1.1:53","[2606:4700:4700::1111]:53"])"));
+
+  // Invalid fallback URL rejected.
+  const auto bad_fallback = nxdrop::load_config_from_string(R"(
+[upstreams]
+servers = ["udp://1.1.1.1:53"]
+fallbacks = ["ftp://9.9.9.9:53"]
+)");
+  CHECK_FALSE(bad_fallback.has_value());
+
+  // Non-IP hostname in bootstrap rejected.
+  const auto bad_bootstrap = nxdrop::load_config_from_string(R"(
+[upstreams]
+servers = ["tls://dns.quad9.net:853"]
+bootstrap = ["dns.google"]
+)");
+  CHECK_FALSE(bad_bootstrap.has_value());
 }

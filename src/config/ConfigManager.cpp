@@ -116,6 +116,8 @@ Result<ConfigSaveResult> ConfigManager::save(std::string_view toml_text) {
   const bool restart_required =
       current_.server != next_cfg.server || current_.upstreams.timeout_ms != next_cfg.upstreams.timeout_ms ||
       !NXDROP_TU::endpoints_equal(current_.upstreams.servers, next_cfg.upstreams.servers) ||
+      !NXDROP_TU::endpoints_equal(current_.upstreams.fallbacks, next_cfg.upstreams.fallbacks) ||
+      current_.upstreams.bootstrap != next_cfg.upstreams.bootstrap ||
       !NXDROP_TU::conditional_rules_equal(current_.upstreams.conditional, next_cfg.upstreams.conditional) ||
       current_.cache != next_cfg.cache || current_.clients != next_cfg.clients ||
       current_.rules.dhcp_leases_path != next_cfg.rules.dhcp_leases_path || current_.admin != next_cfg.admin;

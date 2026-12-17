@@ -1613,7 +1613,15 @@ struct ConnectionPool::Impl {
     }
 
     const auto fresh_deadline = NXDROP_TU::Clock::now() + std::chrono::milliseconds(timeout_ms);
-    auto opened = open_fn(endpoint, fresh_deadline);
+    UpstreamEndpoint resolved_ep = endpoint;
+    if (!resolved_ep.addr.valid() && !config.bootstrap_servers.empty()) {
+      auto addr_res = resolve_endpoint_addr(resolved_ep, config.bootstrap_servers, timeout_ms);
+      if (!addr_res) {
+        return std::unexpected(addr_res.error());
+      }
+      resolved_ep.addr = *addr_res;
+    }
+    auto opened = open_fn(resolved_ep, fresh_deadline);
     if (!opened) {
       return std::unexpected(opened.error());
     }
@@ -1644,7 +1652,7 @@ Result<std::vector<std::byte>> ConnectionPool::exchange(const UpstreamEndpoint &
                                                         std::span<const std::byte> query_wire,
                                                         std::uint16_t expected_id, int timeout_ms) {
   if (endpoint.proto == TransportProto::Udp) {
-    return exchange_dns(endpoint, query_wire, expected_id, timeout_ms);
+    return exchange_dns(endpoint, query_wire, expected_id, timeout_ms, impl_->config.bootstrap_servers);
   }
   if (query_wire.size() > NXDROP_TU::kMaxDnsMessageSize) {
     return std::unexpected(
