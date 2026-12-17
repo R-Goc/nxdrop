@@ -439,6 +439,80 @@ void append_utf8_codepoint(std::string &out, std::uint32_t cp) {
   return std::nullopt;
 }
 
+// Extracts a top-level raw primitive token (boolean, number, null) for `"key":<val>` from a JSON object body.
+[[nodiscard]] std::optional<std::string_view> extract_json_primitive_field(std::string_view body,
+                                                                           std::string_view key) {
+  std::size_t pos = 0;
+  skip_json_ws(body, pos);
+  if (pos >= body.size() || body[pos] != '{') {
+    return std::nullopt;
+  }
+  ++pos;
+  skip_json_ws(body, pos);
+  if (pos < body.size() && body[pos] == '}') {
+    return std::nullopt;
+  }
+  while (pos < body.size()) {
+    skip_json_ws(body, pos);
+    const auto field_key = parse_json_string(body, pos);
+    if (!field_key.has_value()) {
+      return std::nullopt;
+    }
+    skip_json_ws(body, pos);
+    if (pos >= body.size() || body[pos] != ':') {
+      return std::nullopt;
+    }
+    ++pos;
+    skip_json_ws(body, pos);
+    if (pos >= body.size()) {
+      return std::nullopt;
+    }
+    if (*field_key == key) {
+      if (body[pos] == '"' || body[pos] == '{' || body[pos] == '[') {
+        return std::nullopt;
+      }
+      const std::size_t start = pos;
+      while (pos < body.size()) {
+        const char ch = body[pos];
+        if (ch == ',' || ch == '}' || std::isspace(static_cast<unsigned char>(ch)) != 0) {
+          break;
+        }
+        ++pos;
+      }
+      return (pos > start) ? std::optional<std::string_view>(body.substr(start, pos - start)) : std::nullopt;
+    }
+    if (!skip_json_value(body, pos)) {
+      return std::nullopt;
+    }
+    skip_json_ws(body, pos);
+    if (pos >= body.size()) {
+      return std::nullopt;
+    }
+    if (body[pos] == ',') {
+      ++pos;
+      continue;
+    }
+    return std::nullopt;
+  }
+  return std::nullopt;
+}
+
+[[nodiscard]] std::string format_protection_json(const ProtectionController *protection) {
+  if (protection == nullptr) {
+    return R"({"enabled":true,"paused_indefinitely":false,"paused_until_ms":0,"remaining_secs":0})";
+  }
+  const std::int64_t now_ms = ProtectionController::now_epoch_ms();
+  const std::int64_t raw_until = protection->paused_until_ms.load(std::memory_order_acquire);
+  const bool enabled = (raw_until == 0) || (raw_until > 0 && now_ms >= raw_until);
+  const bool paused_indefinitely = (raw_until < 0);
+  const std::int64_t paused_until_ms = enabled ? 0 : raw_until;
+  const std::uint64_t remaining_secs =
+      (raw_until > 0 && now_ms < raw_until) ? static_cast<std::uint64_t>((raw_until - now_ms + 999) / 1000) : 0U;
+  return std::format(R"({{"enabled":{},"paused_indefinitely":{},"paused_until_ms":{},"remaining_secs":{}}})",
+                     enabled ? "true" : "false", paused_indefinitely ? "true" : "false", paused_until_ms,
+                     remaining_secs);
+}
+
 [[nodiscard]] std::string extract_body_value(const httplib::Request &req, std::string_view field_name) {
   if (req.has_param(std::string(field_name))) {
     return req.get_param_value(std::string(field_name));
@@ -1108,6 +1182,48 @@ struct AdminServer::Impl {
     res.set_content(std::format(R"({{"status":"ok","mode":"{}"}})", upstream_policy_name(*policy)), "application/json");
   }
 
+  void handle_get_protection(const httplib::Request &req, httplib::Response &res) const {
+    if (!check_auth(req, res)) {
+      return;
+    }
+    res.status = 200;
+    res.set_content(NXDROP_TU::format_protection_json(config.protection), "application/json");
+  }
+
+  void handle_set_protection(const httplib::Request &req, httplib::Response &res) const {
+    if (!check_auth(req, res) || !check_json_content_type(req, res)) {
+      return;
+    }
+    if (config.protection == nullptr) {
+      res.status = 503;
+      res.set_content(R"({"error":"protection controller not configured"})", "application/json");
+      return;
+    }
+    const auto enabled_tok = NXDROP_TU::extract_json_primitive_field(req.body, "enabled");
+    if (!enabled_tok.has_value() || (*enabled_tok != "true" && *enabled_tok != "false")) {
+      res.status = 400;
+      res.set_content(R"({"error":"enabled boolean field is required"})", "application/json");
+      return;
+    }
+    if (*enabled_tok == "true") {
+      config.protection->set_enabled();
+    } else {
+      std::uint64_t duration_secs = 0;
+      if (const auto dur_tok = NXDROP_TU::extract_json_primitive_field(req.body, "duration_secs");
+          dur_tok.has_value() && *dur_tok != "null") {
+        const auto [ptr, ec] = std::from_chars(dur_tok->data(), dur_tok->data() + dur_tok->size(), duration_secs);
+        if (ec != std::errc{} || ptr != dur_tok->data() + dur_tok->size()) {
+          res.status = 400;
+          res.set_content(R"({"error":"duration_secs must be a non-negative integer"})", "application/json");
+          return;
+        }
+      }
+      config.protection->pause_for_secs(duration_secs);
+    }
+    res.status = 200;
+    res.set_content(NXDROP_TU::format_protection_json(config.protection), "application/json");
+  }
+
   void handle_clear_cache(const httplib::Request &req, httplib::Response &res) const {
     if (!check_auth(req, res) || !check_json_content_type(req, res)) {
       return;
@@ -1419,18 +1535,33 @@ struct AdminServer::Impl {
     }
 
     std::string rule_text;
-    if (has_rule_loc && config.annotator != nullptr) {
-      const std::array<RuleLoc, 1> locs = {RuleLoc{.list_idx = match.list_idx, .file_offset = match.file_offset}};
-      if (auto resolved = config.annotator->resolve_batch(locs); !resolved.empty()) {
-        rule_text = std::move(resolved[0]);
+    std::string list_name;
+    if (has_rule_loc) {
+      if (config.annotator != nullptr) {
+        const std::array<RuleLoc, 1> locs = {RuleLoc{.list_idx = match.list_idx, .file_offset = match.file_offset}};
+        if (auto resolved = config.annotator->resolve_batch(locs); !resolved.empty()) {
+          rule_text = std::move(resolved[0]);
+        }
+      }
+      if (config.on_get_rules) {
+        const RulesOverview ov = config.on_get_rules();
+        if (match.list_idx < ov.lists.size()) {
+          const FilterListConfig &fl = ov.lists[match.list_idx];
+          list_name = !fl.name.empty() ? fl.name : fl.path;
+        } else if (match.list_idx == ov.lists.size()) {
+          list_name = "custom_rules";
+        }
       }
     }
 
     res.status = 200;
-    res.set_content(std::format(R"({{"domain":"{}","action":"{}","has_rule_loc":{},"rule_text":"{}"}})",
-                                escape_json_string(domain), match_action_name(match.action),
-                                has_rule_loc ? "true" : "false", escape_json_string(rule_text)),
-                    "application/json");
+    res.set_content(
+        std::format(
+            R"({{"domain":"{}","qtype":{},"action":"{}","has_rule_loc":{},"list_idx":{},"list_name":"{}","rule_text":"{}"}})",
+            escape_json_string(domain), qtype, match_action_name(match.action), has_rule_loc ? "true" : "false",
+            has_rule_loc ? match.list_idx : std::uint16_t{0}, escape_json_string(list_name),
+            escape_json_string(rule_text)),
+        "application/json");
   }
 
   void handle_get_config(const httplib::Request &req, httplib::Response &res) const {
@@ -1530,6 +1661,10 @@ struct AdminServer::Impl {
                 [this](const httplib::Request &req, httplib::Response &res) { handle_querylog(req, res); });
     server->Post("/api/upstream-mode",
                  [this](const httplib::Request &req, httplib::Response &res) { handle_upstream_mode(req, res); });
+    server->Get("/api/protection",
+                [this](const httplib::Request &req, httplib::Response &res) { handle_get_protection(req, res); });
+    server->Post("/api/protection",
+                 [this](const httplib::Request &req, httplib::Response &res) { handle_set_protection(req, res); });
     server->Post("/api/cache/clear",
                  [this](const httplib::Request &req, httplib::Response &res) { handle_clear_cache(req, res); });
     server->Post("/api/reload",

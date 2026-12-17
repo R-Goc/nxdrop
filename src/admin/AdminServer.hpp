@@ -3,6 +3,7 @@
 #include <common/Result.hpp>
 #include <config/Config.hpp>
 #include <cstdint>
+#include <dns/DnsServer.hpp>
 #include <functional>
 #include <memory>
 #include <obs/Metrics.hpp>
@@ -67,6 +68,7 @@ struct AdminServerConfig {
   RuleAnnotator *annotator{nullptr};
   RuleStore *rule_store{nullptr};
   ForwardingResolver *resolver{nullptr};
+  ProtectionController *protection{nullptr};
 
   std::function<Status()> on_reload{};                   // NOLINT(readability-redundant-member-init)
   std::function<Status(std::string_view)> on_add_rule{}; // NOLINT(readability-redundant-member-init)

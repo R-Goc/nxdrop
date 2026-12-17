@@ -1198,3 +1198,146 @@ TEST_CASE("End-to-end DnsServer optimistic background refresh serves stale insta
   upstream_thread.join();
   ::close(upstream_fd);
 }
+
+TEST_CASE("End-to-end DnsServer respects ProtectionController timed, indefinite, and resumed states",
+          "[dns][protection][e2e]") {
+  const auto lo_zero = SocketAddr::from_ipv4("127.0.0.1", 0);
+  REQUIRE(lo_zero.has_value());
+
+  // Mock upstream returning 203.0.113.42 for any A query.
+  auto up_fd_res = create_udp_socket(*lo_zero, false);
+  REQUIRE(up_fd_res.has_value());
+  const int upstream_fd = *up_fd_res;
+  auto up_addr_res = get_bound_addr(upstream_fd);
+  REQUIRE(up_addr_res.has_value());
+  const SocketAddr upstream_addr = *up_addr_res;
+
+  std::atomic<bool> upstream_stop{false};
+  std::thread upstream_thread([&] {
+    std::array<std::byte, 4096> buf{};
+    while (!upstream_stop.load(std::memory_order_relaxed)) {
+      pollfd pfd{};
+      pfd.fd = upstream_fd;
+      pfd.events = POLLIN;
+      if (::poll(&pfd, 1, 20) <= 0) {
+        continue;
+      }
+      SocketAddr client{};
+      client.len = sizeof(client.storage);
+      const ssize_t n = ::recvfrom(upstream_fd, buf.data(), buf.size(), 0, client.raw(), &client.len);
+      if (n <= 0) {
+        continue;
+      }
+      DnsQuestion q{};
+      if (!parse_dns_query(std::span<const std::byte>(buf.data(), static_cast<std::size_t>(n)), q)) {
+        continue;
+      }
+      const auto reply = NXDROP_TU::make_a_response(q.id, q.qname(), 60, {203, 0, 113, 42}, false, q.has_edns);
+      (void)::sendto(upstream_fd, reply.data(), reply.size(), 0, client.raw(), client.len);
+    }
+  });
+
+  RuleStore rule_store;
+  RuleCompiler compiler;
+  compiler.add_list("||blocked.prot.test^\n||rw.prot.test^$dnsrewrite=NOERROR;A;192.0.2.9\n", 0);
+  rule_store.publish(compiler.build(1));
+
+  ProtectionController protection;
+
+  auto resolver_res = create_forwarding_resolver(ForwardingResolverConfig{
+      .upstreams = {upstream_addr},
+      .upstream_timeout_ms = 1000,
+      .cache_config = DnsCacheConfig{},
+  });
+  REQUIRE(resolver_res.has_value());
+
+  auto server_res = DnsServer::create(
+      DnsServerConfig{
+          .bind_addr = *lo_zero,
+          .reuse_port = false,
+          .block_mode = BlockMode::NxDomain,
+          .io_config = IoBackendConfig{.sq_entries = 64, .cq_entries = 128, .prefer_io_uring = false},
+          .protection = &protection,
+      },
+      *resolver_res, &rule_store);
+  REQUIRE(server_res.has_value());
+  auto server = std::move(*server_res);
+  const SocketAddr server_addr = server->bound_addr();
+
+  std::thread server_thread([&] { server->run(); });
+
+  const auto is_nxdomain = [](std::span<const std::byte> resp) {
+    DnsHeader hdr{};
+    return parse_dns_header(resp, hdr).has_value() && ((hdr.flags & kDnsRcodeMask) == kDnsRcodeNxDomain);
+  };
+  const auto ends_with_ip = [](std::span<const std::byte> resp, std::array<std::uint8_t, 4> ip) {
+    return resp.size() >= 4 && resp[resp.size() - 4] == std::byte{ip[0]} && resp[resp.size() - 3] == std::byte{ip[1]} &&
+           resp[resp.size() - 2] == std::byte{ip[2]} && resp[resp.size() - 1] == std::byte{ip[3]};
+  };
+
+  // 1. Active by default -> blocked.prot.test is NXDOMAIN, rw.prot.test is rewritten to 192.0.2.9.
+  REQUIRE(protection.is_enabled());
+  {
+    const auto resp =
+        NXDROP_TU::udp_exchange(server_addr, NXDROP_TU::make_query(0x6001, "blocked.prot.test", kDnsTypeA));
+    CHECK(is_nxdomain(resp));
+    const auto rw_resp = NXDROP_TU::udp_exchange(server_addr, NXDROP_TU::make_query(0x6002, "rw.prot.test", kDnsTypeA));
+    CHECK(ends_with_ip(rw_resp, {192, 0, 2, 9}));
+  }
+
+  // 2. Paused indefinitely (secs == 0) -> both UDP and process_query (TCP/encrypted path) forward to upstream.
+  protection.pause_for_secs(0);
+  CHECK_FALSE(protection.is_enabled());
+  CHECK(protection.is_paused_indefinitely());
+  CHECK(protection.remaining_pause_secs() == 0);
+  {
+    const auto resp =
+        NXDROP_TU::udp_exchange(server_addr, NXDROP_TU::make_query(0x6003, "blocked.prot.test", kDnsTypeA));
+    CHECK(ends_with_ip(resp, {203, 0, 113, 42}));
+
+    const auto rw_resp = NXDROP_TU::udp_exchange(server_addr, NXDROP_TU::make_query(0x6004, "rw.prot.test", kDnsTypeA));
+    CHECK(ends_with_ip(rw_resp, {203, 0, 113, 42}));
+
+    std::array<std::byte, 4096> tcp_buf{};
+    const auto qwire = NXDROP_TU::make_query(0x6005, "blocked.prot.test", kDnsTypeA);
+    const auto tcp_len = server->process_query(qwire, *lo_zero, tcp_buf, true);
+    REQUIRE(tcp_len.has_value());
+    CHECK(ends_with_ip(std::span<const std::byte>(tcp_buf.data(), *tcp_len), {203, 0, 113, 42}));
+  }
+
+  // 3. Resumed -> blocked again immediately.
+  protection.set_enabled();
+  CHECK(protection.is_enabled());
+  {
+    const auto resp =
+        NXDROP_TU::udp_exchange(server_addr, NXDROP_TU::make_query(0x6006, "blocked.prot.test", kDnsTypeA));
+    CHECK(is_nxdomain(resp));
+  }
+
+  // 4. Timed pause (1s) -> forwarded while active, then blocked again once expired.
+  protection.pause_for_secs(1);
+  CHECK_FALSE(protection.is_enabled());
+  CHECK_FALSE(protection.is_paused_indefinitely());
+  CHECK(protection.remaining_pause_secs() >= 1);
+  {
+    const auto resp =
+        NXDROP_TU::udp_exchange(server_addr, NXDROP_TU::make_query(0x6007, "blocked.prot.test", kDnsTypeA));
+    CHECK(ends_with_ip(resp, {203, 0, 113, 42}));
+  }
+
+  // Force expiry slightly in the past to avoid flaky timing while still testing wall-clock expiry check.
+  protection.paused_until_ms.store(ProtectionController::now_epoch_ms() - 50, std::memory_order_release);
+  CHECK(protection.is_enabled());
+  CHECK(protection.remaining_pause_secs() == 0);
+  {
+    const auto resp =
+        NXDROP_TU::udp_exchange(server_addr, NXDROP_TU::make_query(0x6008, "blocked.prot.test", kDnsTypeA));
+    CHECK(is_nxdomain(resp));
+  }
+
+  server->stop();
+  server_thread.join();
+  upstream_stop.store(true, std::memory_order_relaxed);
+  upstream_thread.join();
+  ::close(upstream_fd);
+}

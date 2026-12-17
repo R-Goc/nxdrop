@@ -66,10 +66,25 @@
 
   <div class="toast hidden" id="toast" role="status" aria-live="polite"></div>
 
+  <section class="protection-bar hidden" id="protectionBar" aria-label="DNS protection status">
+    <div class="protection-status">
+      <span class="pill pill-ok" id="protStatusPill">Protection Active</span>
+      <span class="meta-text" id="protStatusDesc">Filtering &amp; rewrites enabled</span>
+    </div>
+    <div class="protection-controls">
+      <button type="button" class="btn btn-sec btn-sm" data-pause-secs="300">Pause 5m</button>
+      <button type="button" class="btn btn-sec btn-sm" data-pause-secs="1800">Pause 30m</button>
+      <button type="button" class="btn btn-sec btn-sm" data-pause-secs="3600">Pause 1h</button>
+      <button type="button" class="btn btn-sec btn-sm" data-pause-secs="0">Pause</button>
+      <button type="button" class="btn btn-ok btn-sm hidden" id="protResumeBtn">Resume</button>
+    </div>
+  </section>
+
   <nav class="tabs hidden" id="mainTabs" role="tablist" aria-label="Console sections">
     <button type="button" class="tab active" role="tab" data-tab="dashboard" aria-selected="true">Dashboard</button>
     <button type="button" class="tab" role="tab" data-tab="querylog" aria-selected="false">Query Log</button>
     <button type="button" class="tab" role="tab" data-tab="rules" aria-selected="false">Rules &amp; Lists</button>
+    <button type="button" class="tab" role="tab" data-tab="rewrites" aria-selected="false">DNS Rewrites</button>
     <button type="button" class="tab" role="tab" data-tab="config" aria-selected="false">Configuration</button>
   </nav>
 
@@ -335,6 +350,56 @@
             <thead><tr><th>Rule</th><th class="num">Action</th></tr></thead>
             <tbody id="customRulesBody">
               <tr><td colspan="2" class="empty-cell">No custom rules.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </section>
+
+    <!-- DNS REWRITES -->
+    <section class="view" id="view-rewrites" data-view="rewrites">
+      <section class="panel">
+        <div class="panel-head">
+          <h2>Add DNS Rewrite</h2>
+          <span class="meta-text">Creates a canonical <code>||domain^$dnsrewrite=...</code> rule</span>
+        </div>
+        <form class="inline-form" id="addRewriteForm">
+          <input id="rewriteDomain" type="text" placeholder="Domain (e.g. nas.lan or app.example.com)" aria-label="Rewrite domain" required>
+          <select id="rewriteType" aria-label="Rewrite record type">
+            <option value="A">A</option>
+            <option value="AAAA">AAAA</option>
+            <option value="CNAME">CNAME</option>
+            <option value="TXT">TXT</option>
+            <option value="PTR">PTR</option>
+            <option value="MX">MX</option>
+            <option value="HTTPS">HTTPS</option>
+            <option value="SVCB">SVCB</option>
+            <option value="NXDOMAIN">NXDOMAIN</option>
+            <option value="NODATA">NODATA</option>
+            <option value="REFUSED">REFUSED</option>
+          </select>
+          <input id="rewriteValue" type="text" placeholder="192.168.1.10" aria-label="Rewrite answer value" required>
+          <button type="submit" class="btn btn-pri" id="addRewriteBtn">Add Rewrite</button>
+        </form>
+      </section>
+
+      <section class="panel">
+        <div class="panel-head">
+          <h2>Active DNS Rewrites</h2>
+          <span class="meta-text" id="rewritesSummaryMeta">0 rewrites</span>
+        </div>
+        <div class="tbl-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Domain</th>
+                <th>Type</th>
+                <th>Answer / Value</th>
+                <th class="num">Action</th>
+              </tr>
+            </thead>
+            <tbody id="rewritesBody">
+              <tr><td colspan="4" class="empty-cell">No DNS rewrites configured.</td></tr>
             </tbody>
           </table>
         </div>

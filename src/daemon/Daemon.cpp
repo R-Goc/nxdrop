@@ -106,8 +106,8 @@ void maybe_reload_dhcp_leases(ClientRegistry &registry, const std::string &path)
 
 [[nodiscard]] Result<std::unique_ptr<AdminServer>>
 start_admin_server(const AdminConfig &admin_cfg, Metrics &metrics, QueryLog &query_log, RuleAnnotator *annotator,
-                   RuleStore &rule_store, ForwardingResolver *resolver, RuleManager &rule_manager,
-                   ConfigManager &config_manager) {
+                   RuleStore &rule_store, ForwardingResolver *resolver, ProtectionController *protection,
+                   RuleManager &rule_manager, ConfigManager &config_manager) {
   auto hp = split_host_port(admin_cfg.listen, 8080);
   if (!hp) {
     std::println(stderr, "nxdrop: invalid admin.listen: {}", hp.error().message);
@@ -128,6 +128,7 @@ start_admin_server(const AdminConfig &admin_cfg, Metrics &metrics, QueryLog &que
       .annotator = annotator,
       .rule_store = &rule_store,
       .resolver = resolver,
+      .protection = protection,
       .on_reload = [&rule_manager] { return rule_manager.reload(); },
       .on_add_rule = [&rule_manager](std::string_view rule) { return rule_manager.add_custom_rule(rule); },
       .on_get_config = [&config_manager] { return config_manager.snapshot(); },
@@ -252,6 +253,7 @@ int run_daemon(const NxdropConfig &cfg, const std::string &config_path, DaemonSi
 
   Metrics metrics(worker_count);
   QueryLog query_log(QueryLog::kDefaultCapacity, worker_count);
+  ProtectionController protection;
   ConfigManager config_manager(cfg, config_path, resolver.get(), &rule_manager, &rule_store, &list_scheduler,
                                &validate_daemon_config);
   rule_manager.set_persist_callback([&config_manager] { config_manager.persist_rules_snapshot(); });
@@ -259,7 +261,7 @@ int run_daemon(const NxdropConfig &cfg, const std::string &config_path, DaemonSi
   std::unique_ptr<AdminServer> admin_server;
   if (cfg.admin.enabled) {
     auto admin_res = NXDROP_TU::start_admin_server(cfg.admin, metrics, query_log, annotator.get(), rule_store,
-                                                   resolver.get(), rule_manager, config_manager);
+                                                   resolver.get(), &protection, rule_manager, config_manager);
     if (!admin_res) {
       return 1;
     }
@@ -275,6 +277,7 @@ int run_daemon(const NxdropConfig &cfg, const std::string &config_path, DaemonSi
     scfg.block_mode = cfg.server.block_mode;
     scfg.metrics = &metrics;
     scfg.query_log = &query_log;
+    scfg.protection = &protection;
     scfg.worker_id = i;
     if (i == 0) {
       scfg.encrypted_listeners = *enc_listeners;

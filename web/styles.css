@@ -220,6 +220,37 @@ body {
 .toast.warn, .banner.warn { background: var(--warn-bg); border-color: var(--warn); color: var(--warn); }
 .banner { margin: 0 0 14px; }
 
+/* Protection pause bar */
+.protection-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+  margin-top: 12px;
+  padding: 9px 13px;
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  box-shadow: var(--shadow);
+}
+
+.protection-bar.is-paused {
+  background: var(--warn-bg);
+  border-color: var(--warn);
+}
+
+.protection-bar.is-paused .meta-text {
+  color: var(--fg);
+}
+
+.protection-status, .protection-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
 /* Tabs */
 .tabs {
   display: flex;
@@ -440,6 +471,11 @@ input, select, textarea {
 input:focus, select:focus, textarea:focus {
   outline: 2px solid var(--accent);
   outline-offset: -1px;
+}
+
+input:disabled, select:disabled, textarea:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
 }
 
 textarea {

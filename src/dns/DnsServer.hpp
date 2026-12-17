@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <common/Result.hpp>
@@ -23,6 +24,53 @@
 
 namespace nxdrop {
 
+struct ProtectionController {
+  // 0 = protection enabled, -1 = paused indefinitely, > 0 = paused until UTC epoch ms
+  std::atomic<std::int64_t> paused_until_ms{0};
+
+  [[nodiscard]] static std::int64_t now_epoch_ms() noexcept {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch())
+        .count();
+  }
+
+  [[nodiscard]] bool is_enabled(std::int64_t now_ms = now_epoch_ms()) const noexcept {
+    const std::int64_t until = paused_until_ms.load(std::memory_order_acquire);
+    if (until == 0) {
+      return true;
+    }
+    if (until < 0) {
+      return false;
+    }
+    return now_ms >= until;
+  }
+
+  [[nodiscard]] bool is_paused_indefinitely() const noexcept {
+    return paused_until_ms.load(std::memory_order_acquire) < 0;
+  }
+
+  [[nodiscard]] std::uint64_t remaining_pause_secs(std::int64_t now_ms = now_epoch_ms()) const noexcept {
+    const std::int64_t until = paused_until_ms.load(std::memory_order_acquire);
+    if (until <= 0 || now_ms >= until) {
+      return 0;
+    }
+    const std::int64_t diff_ms = until - now_ms;
+    return static_cast<std::uint64_t>((diff_ms + 999) / 1000);
+  }
+
+  void set_enabled() noexcept { paused_until_ms.store(0, std::memory_order_release); }
+
+  void pause_for_secs(std::uint64_t secs, std::int64_t now_ms = now_epoch_ms()) noexcept {
+    if (secs == 0) {
+      paused_until_ms.store(-1, std::memory_order_release);
+      return;
+    }
+    constexpr std::uint64_t kMaxPauseSecs = std::uint64_t{365} * 100U * 86400U;
+    const std::uint64_t clamped = std::min(secs, kMaxPauseSecs);
+    const std::int64_t until = now_ms + static_cast<std::int64_t>(clamped * 1000U);
+    paused_until_ms.store(until, std::memory_order_release);
+  }
+};
+
 struct DnsServerConfig {
   SocketAddr bind_addr{};
   bool reuse_port{true};
@@ -34,6 +82,7 @@ struct DnsServerConfig {
   std::vector<EncryptedListenerConfig> encrypted_listeners{}; // NOLINT(readability-redundant-member-init)
   Metrics *metrics{nullptr};
   QueryLog *query_log{nullptr};
+  ProtectionController *protection{nullptr};
   std::size_t worker_id{0};
   std::uint32_t async_workers{4};
 };

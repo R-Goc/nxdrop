@@ -514,17 +514,20 @@ Result<std::size_t> DnsServer::finalize_resolved_response(std::span<const std::b
   }
 
   const CacheLookupStatus cache_status = NXDROP_TU::classify_cache_status(*resp_res);
+  const bool protection_enabled = (config_.protection == nullptr) || config_.protection->is_enabled();
 
-  if (const auto blocked_cname = NXDROP_TU::find_blocked_cname(snapshot.get(), resp_res->wire, question, client_ctx);
-      blocked_cname.has_value()) {
-    record_obs(MatchAction::Block, cache_status, false, true, blocked_cname->list_idx, blocked_cname->file_offset);
-    return build_blocked_response(query_wire, question, config_.block_mode, response_buf);
-  }
+  if (protection_enabled) {
+    if (const auto blocked_cname = NXDROP_TU::find_blocked_cname(snapshot.get(), resp_res->wire, question, client_ctx);
+        blocked_cname.has_value()) {
+      record_obs(MatchAction::Block, cache_status, false, true, blocked_cname->list_idx, blocked_cname->file_offset);
+      return build_blocked_response(query_wire, question, config_.block_mode, response_buf);
+    }
 
-  if (const auto blocked_ip = NXDROP_TU::find_blocked_answer_ip(snapshot.get(), resp_res->wire, question, client_ctx);
-      blocked_ip.has_value()) {
-    record_obs(MatchAction::Block, cache_status, false, true, blocked_ip->list_idx, blocked_ip->file_offset);
-    return build_blocked_response(query_wire, question, config_.block_mode, response_buf);
+    if (const auto blocked_ip = NXDROP_TU::find_blocked_answer_ip(snapshot.get(), resp_res->wire, question, client_ctx);
+        blocked_ip.has_value()) {
+      record_obs(MatchAction::Block, cache_status, false, true, blocked_ip->list_idx, blocked_ip->file_offset);
+      return build_blocked_response(query_wire, question, config_.block_mode, response_buf);
+    }
   }
 
   if (resp_res->wire.size() > response_buf.size()) {
@@ -546,8 +549,10 @@ Result<std::size_t> DnsServer::process_query(std::span<const std::byte> query_wi
     return std::unexpected(st.error());
   }
 
+  const bool protection_enabled = (config_.protection == nullptr) || config_.protection->is_enabled();
+
   std::shared_ptr<const RuleSnapshot> snapshot;
-  if (rule_store_ != nullptr) {
+  if (protection_enabled && rule_store_ != nullptr) {
     snapshot = rule_store_->load();
   }
 
@@ -605,8 +610,10 @@ void DnsServer::handle_query(std::span<const std::byte> query_wire, const Socket
     return;
   }
 
+  const bool protection_enabled = (config_.protection == nullptr) || config_.protection->is_enabled();
+
   std::shared_ptr<const RuleSnapshot> snapshot;
-  if (rule_store_ != nullptr) {
+  if (protection_enabled && rule_store_ != nullptr) {
     snapshot = rule_store_->load();
   }
 

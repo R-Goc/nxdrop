@@ -16,7 +16,22 @@
     255: 'ANY'
   };
 
-  const VALID_TABS = new Set(['dashboard', 'querylog', 'rules', 'config']);
+  const VALID_TABS = new Set(['dashboard', 'querylog', 'rules', 'rewrites', 'config']);
+
+  const NO_VALUE_REWRITE_TYPES = new Set(['NXDOMAIN', 'NODATA', 'REFUSED']);
+  const REWRITE_PLACEHOLDERS = {
+    A: '192.168.1.10',
+    AAAA: '2001:db8::1',
+    CNAME: 'target.example.com',
+    TXT: 'v=nxdrop1',
+    PTR: 'host.lan',
+    MX: '10 mail.example.com',
+    HTTPS: '1 . alpn=h2',
+    SVCB: '1 target.example.com',
+    NXDOMAIN: 'Not used for NXDOMAIN',
+    NODATA: 'Not used for NODATA',
+    REFUSED: 'Not used for REFUSED'
+  };
 
   const state = {
     tab: 'dashboard',
@@ -27,6 +42,10 @@
     authMode: 'password',
     username: '',
     token: localStorage.getItem('nxdrop_token') || '',
+    protEnabled: true,
+    protIndefinite: false,
+    protUntilClientMs: 0,
+    protTimer: null,
     qlPaused: false,
     qlOffset: 0,
     qlTotal: 0,
@@ -153,6 +172,9 @@
   function showAuthGate(errorMsg = '', allowCancel = false) {
     if (!allowCancel) {
       state.auth = 'unauthenticated';
+      clearInterval(state.protTimer);
+      state.protTimer = null;
+      $('protectionBar').classList.add('hidden');
       $('mainTabs').classList.add('hidden');
       $('mainContent').classList.add('hidden');
       const hint = state.passwordAuth ? 'Sign in to connect' : 'Enter admin.auth_token to connect';
@@ -176,6 +198,7 @@
   function hideAuthGate() {
     $('authGate').classList.add('hidden');
     setAuthError('');
+    $('protectionBar').classList.remove('hidden');
     $('mainTabs').classList.remove('hidden');
     $('mainContent').classList.remove('hidden');
     updateAuthControls();
@@ -354,6 +377,96 @@
     });
   }
 
+  // --- Protection control ---
+  function fmtCountdown(totalSecs) {
+    const s = Math.max(0, Math.floor(Number(totalSecs || 0)));
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    const sec = s % 60;
+    if (h > 0) return h + 'h ' + m + 'm ' + String(sec).padStart(2, '0') + 's';
+    if (m > 0) return m + 'm ' + String(sec).padStart(2, '0') + 's';
+    return sec + 's';
+  }
+
+  function renderProtection() {
+    const bar = $('protectionBar');
+    const pill = $('protStatusPill');
+    const desc = $('protStatusDesc');
+    const resumeBtn = $('protResumeBtn');
+
+    if (state.protEnabled) {
+      bar.classList.remove('is-paused');
+      pill.className = 'pill pill-ok';
+      pill.textContent = 'Protection Active';
+      desc.textContent = 'Filtering & rewrites enabled';
+      resumeBtn.classList.add('hidden');
+      return;
+    }
+
+    bar.classList.add('is-paused');
+    resumeBtn.classList.remove('hidden');
+    if (state.protIndefinite) {
+      pill.className = 'pill pill-err';
+      pill.textContent = 'Paused';
+      desc.textContent = 'Protection paused indefinitely — forwarding all queries directly';
+      return;
+    }
+
+    const remSecs = Math.max(0, Math.ceil((state.protUntilClientMs - Date.now()) / 1000));
+    if (remSecs <= 0) {
+      clearInterval(state.protTimer);
+      state.protTimer = null;
+      refreshProtection();
+      return;
+    }
+    pill.className = 'pill pill-warn';
+    pill.textContent = 'Paused (' + fmtCountdown(remSecs) + ')';
+    desc.textContent = 'Protection temporarily paused — forwarding all queries directly';
+  }
+
+  function applyProtectionData(data) {
+    clearInterval(state.protTimer);
+    state.protTimer = null;
+
+    state.protEnabled = Boolean(data && data.enabled);
+    state.protIndefinite = Boolean(data && data.paused_indefinitely);
+    const remSecs = Number((data && data.remaining_secs) || 0);
+    state.protUntilClientMs = (!state.protEnabled && !state.protIndefinite && remSecs > 0)
+      ? (Date.now() + remSecs * 1000)
+      : 0;
+
+    renderProtection();
+    if (!state.protEnabled && !state.protIndefinite && state.protUntilClientMs > 0) {
+      state.protTimer = setInterval(renderProtection, 1000);
+    }
+  }
+
+  async function refreshProtection() {
+    try {
+      const data = await apiFetch('/api/protection');
+      applyProtectionData(data);
+    } catch (_) {
+      // Ignore transient errors; main API calls handle connection status and 401.
+    }
+  }
+
+  async function setProtection(enabled, durationSecs = 0) {
+    try {
+      const payload = enabled ? { enabled: true } : { enabled: false, duration_secs: Number(durationSecs || 0) };
+      const data = await apiJson('/api/protection', 'POST', payload);
+      applyProtectionData(data);
+      if (data.enabled) {
+        showToast('Protection resumed', 'ok');
+      } else if (data.paused_indefinitely) {
+        showToast('Protection paused indefinitely', 'warn');
+      } else {
+        showToast('Protection paused for ' + fmtCountdown(data.remaining_secs), 'warn');
+      }
+    } catch (err) {
+      if (err.status !== 401) showToast('Failed to update protection: ' + err.message, 'err');
+    }
+  }
+
   // --- Tabs ---
   function setTab(tabName, pushHash = true) {
     const target = VALID_TABS.has(tabName) ? tabName : 'dashboard';
@@ -370,9 +483,11 @@
       history.replaceState(null, '', '#' + target);
     }
     if (state.auth !== 'authenticated') return;
+    refreshProtection();
     if (target === 'dashboard') refreshDashboard();
     else if (target === 'querylog') refreshQueryLog();
     else if (target === 'rules') refreshRules();
+    else if (target === 'rewrites') refreshRewrites();
     else if (target === 'config' && !state.cfgLoaded) loadConfig();
   }
 
@@ -781,6 +896,118 @@
     }
   }
 
+  // --- DNS Rewrites ---
+  function updateRewriteValueInput() {
+    const type = $('rewriteType').value;
+    const valInput = $('rewriteValue');
+    const noVal = NO_VALUE_REWRITE_TYPES.has(type);
+    valInput.disabled = noVal;
+    valInput.required = !noVal;
+    valInput.placeholder = REWRITE_PLACEHOLDERS[type] || '';
+    if (noVal) {
+      valInput.value = '';
+    }
+  }
+
+  function parseDnsRewriteRule(rawRule) {
+    const rule = String(rawRule || '').trim();
+    if (!rule || rule.startsWith('@@') || rule.startsWith('!') || rule.startsWith('#')) {
+      return null;
+    }
+    const dollarIdx = rule.indexOf('$');
+    if (dollarIdx < 0) return null;
+    const pattern = rule.slice(0, dollarIdx).trim();
+    const modPart = rule.slice(dollarIdx + 1);
+    const mods = modPart.split(',');
+    let rwVal = null;
+    for (let i = 0; i < mods.length; i++) {
+      const m = mods[i].trim();
+      if (m.toLowerCase().startsWith('dnsrewrite=')) {
+        rwVal = m.slice('dnsrewrite='.length).trim();
+        break;
+      }
+    }
+    if (!rwVal) return null;
+
+    let domain = pattern;
+    if (domain.startsWith('||')) domain = domain.slice(2);
+    else if (domain.startsWith('|')) domain = domain.slice(1);
+    if (domain.endsWith('^')) domain = domain.slice(0, -1);
+    if (domain.endsWith('.')) domain = domain.slice(0, -1);
+
+    const parts = rwVal.split(';');
+    let type = '';
+    let value = '';
+    if (parts.length === 1) {
+      const upper = parts[0].trim().toUpperCase();
+      if (upper === 'NXDOMAIN' || upper === 'NODATA' || upper === 'REFUSED' || upper === 'NOERROR') {
+        type = upper === 'NOERROR' ? 'NODATA' : upper;
+        value = '-';
+      } else if (/^\d{1,3}(\.\d{1,3}){3}$/.test(parts[0].trim())) {
+        type = 'A';
+        value = parts[0].trim();
+      } else if (parts[0].includes(':')) {
+        type = 'AAAA';
+        value = parts[0].trim();
+      } else {
+        type = 'CNAME';
+        value = parts[0].trim();
+      }
+    } else if (parts.length >= 3) {
+      const rcode = parts[0].trim().toUpperCase();
+      const rrtype = parts[1].trim().toUpperCase();
+      const ans = parts.slice(2).join(';').trim();
+      if (!rrtype && !ans) {
+        type = rcode === 'NOERROR' ? 'NODATA' : rcode;
+        value = '-';
+      } else {
+        type = rrtype || rcode;
+        value = ans || '-';
+      }
+    } else {
+      type = 'RAW';
+      value = rwVal;
+    }
+
+    return { domain: domain || pattern, type, value, rule };
+  }
+
+  function buildDnsRewriteRule(rawDomain, type, rawValue) {
+    let domain = String(rawDomain || '').trim().toLowerCase();
+    if (domain.startsWith('||')) domain = domain.slice(2);
+    if (domain.endsWith('^')) domain = domain.slice(0, -1);
+    while (domain.endsWith('.')) domain = domain.slice(0, -1);
+    if (!domain) return '';
+    if (NO_VALUE_REWRITE_TYPES.has(type)) {
+      return '||' + domain + '^$dnsrewrite=' + type;
+    }
+    const val = String(rawValue || '').trim();
+    if (!val) return '';
+    return '||' + domain + '^$dnsrewrite=NOERROR;' + type + ';' + val;
+  }
+
+  async function refreshRewrites() {
+    try {
+      const data = await apiFetch('/api/rules');
+      const custom = data.custom_rules || [];
+      const rewrites = custom.map(parseDnsRewriteRule).filter(Boolean);
+      $('rewritesSummaryMeta').textContent = fmtNum(rewrites.length) + ' active rewrite' + (rewrites.length === 1 ? '' : 's');
+      $('rewritesBody').innerHTML = rewrites.length ? rewrites.map((rw) => {
+        const badgeCls = NO_VALUE_REWRITE_TYPES.has(rw.type) ? 'b-block' : 'b-rewrite';
+        return '<tr>' +
+          '<td><code>' + esc(rw.domain) + '</code></td>' +
+          '<td><span class="badge ' + badgeCls + '">' + esc(rw.type) + '</span></td>' +
+          '<td>' + (rw.value === '-' ? '<span class="meta-text">-</span>' : '<code>' + esc(rw.value) + '</code>') + '</td>' +
+          '<td class="num"><button type="button" class="btn btn-danger btn-sm" data-del-rule="' + esc(rw.rule) + '">Remove</button></td>' +
+        '</tr>';
+      }).join('') : '<tr><td colspan="4" class="empty-cell">No DNS rewrites configured.</td></tr>';
+    } catch (err) {
+      if (err.status !== 401) {
+        showToast('Failed to load DNS rewrites: ' + err.message, 'err');
+      }
+    }
+  }
+
   async function addQuickRule(rule) {
     try {
       const r = await apiJson('/api/rules', 'POST', { rule });
@@ -788,6 +1015,7 @@
       if (state.tab === 'dashboard') refreshDashboard();
       else if (state.tab === 'querylog') refreshQueryLog();
       else if (state.tab === 'rules') refreshRules();
+      else if (state.tab === 'rewrites') refreshRewrites();
     } catch (err) {
       if (err.status !== 401) showToast('Add rule failed: ' + err.message, 'err');
     }
@@ -797,7 +1025,8 @@
     try {
       const r = await apiJson('/api/rules', 'DELETE', { rule });
       showToast('Removed rule (gen #' + r.generation + ')', 'ok');
-      refreshRules();
+      if (state.tab === 'rewrites') refreshRewrites();
+      else refreshRules();
     } catch (err) {
       if (err.status !== 401) showToast('Delete rule failed: ' + err.message, 'err');
     }
@@ -1334,6 +1563,45 @@
     $('clearCacheBtn').addEventListener('click', () => clearCache($('clearCacheBtn')));
     $('cfgClearCacheBtn').addEventListener('click', () => clearCache($('cfgClearCacheBtn')));
 
+    // Protection pause / resume controls
+    $('protResumeBtn').addEventListener('click', () => setProtection(true, 0));
+    document.querySelectorAll('[data-pause-secs]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        setProtection(false, Number(btn.dataset.pauseSecs || 0));
+      });
+    });
+
+    // DNS Rewrites controls
+    $('rewriteType').addEventListener('change', updateRewriteValueInput);
+    updateRewriteValueInput();
+    $('addRewriteForm').addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const domain = $('rewriteDomain').value.trim();
+      const type = $('rewriteType').value;
+      const val = $('rewriteValue').value.trim();
+      const rule = buildDnsRewriteRule(domain, type, val);
+      if (!rule) {
+        showToast('Enter a valid domain and value', 'warn');
+        return;
+      }
+      const btn = $('addRewriteBtn');
+      btn.disabled = true;
+      try {
+        const r = await apiJson('/api/rules', 'POST', { rule });
+        $('rewriteDomain').value = '';
+        if (!NO_VALUE_REWRITE_TYPES.has(type)) {
+          $('rewriteValue').value = '';
+        }
+        state.cfgLoaded = false;
+        showToast('Added DNS rewrite ' + domain + ' (' + type + ', gen #' + r.generation + ')', 'ok');
+        await refreshRewrites();
+      } catch (err) {
+        if (err.status !== 401) showToast('Add rewrite failed: ' + err.message, 'err');
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
     // Delegated quick block/allow, custom rule delete, and filter list install/remove
     document.addEventListener('click', (ev) => {
       const quickBtn = ev.target.closest('[data-quick-rule]');
@@ -1411,11 +1679,18 @@
         const r = await apiFetch('/api/rules/test?' + params.toString());
         const box = $('ruleTestResult');
         const cls = r.action === 'block' ? 'b-block' : (r.action === 'rewrite' ? 'b-rewrite' : 'b-allow');
+        const qtypeText = r.qtype ? qtypeLabel(r.qtype) : $('testQtype').value;
+        const listPart = r.has_rule_loc
+          ? '<span class="badge b-category">List #' + esc(r.list_idx ?? 0) +
+            (r.list_name ? ' (' + esc(r.list_name) + ')' : '') + '</span>'
+          : '';
         const matched = r.has_rule_loc
-          ? (r.rule_text ? 'Matched rule: <code>' + esc(r.rule_text) + '</code>' : 'Matched compiled rule')
+          ? (r.rule_text ? 'Rule: <code>' + esc(r.rule_text) + '</code>' : '<span class="meta-text">Matched compiled rule</span>')
           : '<span class="meta-text">No matching rule (default allow)</span>';
         box.innerHTML = '<code>' + esc(r.domain) + '</code>' +
+          '<span class="badge b-proto">' + esc(qtypeText) + '</span>' +
           '<span class="badge ' + cls + '">' + esc(r.action) + '</span>' +
+          listPart +
           '<span>' + matched + '</span>';
         box.classList.remove('hidden');
       } catch (err) {
@@ -1532,9 +1807,11 @@
   }
 
   function refreshActive() {
+    refreshProtection();
     if (state.tab === 'dashboard') refreshDashboard();
     else if (state.tab === 'querylog') refreshQueryLog();
     else if (state.tab === 'rules') refreshRules();
+    else if (state.tab === 'rewrites') refreshRewrites();
     else if (state.tab === 'config') loadConfig();
   }
 
@@ -1549,6 +1826,7 @@
 
   setInterval(() => {
     if (document.hidden || state.auth !== 'authenticated') return;
+    refreshProtection();
     if (state.tab === 'dashboard') refreshDashboard();
     else if (state.tab === 'querylog' && !state.qlPaused && state.qlOffset === 0) refreshQueryLog();
   }, 5000);

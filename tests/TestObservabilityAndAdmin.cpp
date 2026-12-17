@@ -2712,3 +2712,110 @@ TEST_CASE(
 
   admin.stop();
 }
+
+TEST_CASE("AdminServer GET/POST /api/protection enforces auth and supports timed, indefinite, and resume",
+          "[admin][protection][e2e]") {
+  nxdrop::ProtectionController protection;
+  nxdrop::RuleStore rule_store;
+  nxdrop::RuleCompiler compiler;
+  compiler.add_list("||blocked.api.test^\n", 0);
+  compiler.add_list("||custom.api.test^\n", 1);
+  rule_store.publish(compiler.build(1));
+
+  auto admin_res = nxdrop::AdminServer::create(nxdrop::AdminServerConfig{
+      .listen_host = "127.0.0.1",
+      .listen_port = 0,
+      .auth_token = "prot-secret",
+      .rule_store = &rule_store,
+      .protection = &protection,
+      .on_get_rules =
+          [] {
+            nxdrop::RulesOverview ov{};
+            ov.lists.push_back(nxdrop::FilterListConfig{.name = "primary-list", .path = "/tmp/primary.txt", .url = {}});
+            ov.custom_rules.push_back("||custom.api.test^");
+            return ov;
+          },
+  });
+  REQUIRE(admin_res.has_value());
+  auto &admin = **admin_res;
+  REQUIRE(admin.start().has_value());
+
+  httplib::Client cli("127.0.0.1", admin.bound_port());
+  const httplib::Headers auth_hdr{{"Authorization", "Bearer prot-secret"}};
+
+  // 1. Auth enforced on both GET and POST.
+  const auto unauth_get = cli.Get("/api/protection");
+  REQUIRE(unauth_get != nullptr);
+  CHECK(unauth_get->status == 401);
+
+  const auto unauth_post = cli.Post("/api/protection", R"({"enabled":false})", "application/json");
+  REQUIRE(unauth_post != nullptr);
+  CHECK(unauth_post->status == 401);
+
+  // 2. Default state is enabled.
+  const auto initial_get = cli.Get("/api/protection", auth_hdr);
+  REQUIRE(initial_get != nullptr);
+  CHECK(initial_get->status == 200);
+  CHECK(initial_get->body.contains(R"("enabled":true)"));
+  CHECK(initial_get->body.contains(R"("paused_indefinitely":false)"));
+  CHECK(initial_get->body.contains(R"("paused_until_ms":0)"));
+  CHECK(initial_get->body.contains(R"("remaining_secs":0)"));
+
+  // 3. Timed pause (300s).
+  const auto timed_post =
+      cli.Post("/api/protection", auth_hdr, R"({"enabled":false,"duration_secs":300})", "application/json");
+  REQUIRE(timed_post != nullptr);
+  CHECK(timed_post->status == 200);
+  CHECK(timed_post->body.contains(R"("enabled":false)"));
+  CHECK(timed_post->body.contains(R"("paused_indefinitely":false)"));
+  CHECK_FALSE(timed_post->body.contains(R"("remaining_secs":0)"));
+  CHECK_FALSE(protection.is_enabled());
+  CHECK(protection.remaining_pause_secs() > 250);
+
+  // 4. Indefinite pause (duration_secs omitted and duration_secs=0).
+  const auto indef_post = cli.Post("/api/protection", auth_hdr, R"({"enabled":false})", "application/json");
+  REQUIRE(indef_post != nullptr);
+  CHECK(indef_post->status == 200);
+  CHECK(indef_post->body.contains(R"("enabled":false)"));
+  CHECK(indef_post->body.contains(R"("paused_indefinitely":true)"));
+  CHECK(indef_post->body.contains(R"("paused_until_ms":-1)"));
+  CHECK(indef_post->body.contains(R"("remaining_secs":0)"));
+  CHECK(protection.is_paused_indefinitely());
+
+  // 5. Validation errors return 400.
+  const auto bad_enabled = cli.Post("/api/protection", auth_hdr, R"({"duration_secs":60})", "application/json");
+  REQUIRE(bad_enabled != nullptr);
+  CHECK(bad_enabled->status == 400);
+
+  const auto bad_duration =
+      cli.Post("/api/protection", auth_hdr, R"({"enabled":false,"duration_secs":-5})", "application/json");
+  REQUIRE(bad_duration != nullptr);
+  CHECK(bad_duration->status == 400);
+
+  // 6. Resume returns enabled=true.
+  const auto resume_post = cli.Post("/api/protection", auth_hdr, R"({"enabled":true})", "application/json");
+  REQUIRE(resume_post != nullptr);
+  CHECK(resume_post->status == 200);
+  CHECK(resume_post->body.contains(R"("enabled":true)"));
+  CHECK(resume_post->body.contains(R"("paused_indefinitely":false)"));
+  CHECK(resume_post->body.contains(R"("paused_until_ms":0)"));
+  CHECK(resume_post->body.contains(R"("remaining_secs":0)"));
+  CHECK(protection.is_enabled());
+
+  // 7. GET /api/rules/test reports list_idx and list_name for both filter list and custom_rules.
+  const auto test_list = cli.Get("/api/rules/test?domain=blocked.api.test&qtype=A", auth_hdr);
+  REQUIRE(test_list != nullptr);
+  CHECK(test_list->status == 200);
+  CHECK(test_list->body.contains(R"("action":"block")"));
+  CHECK(test_list->body.contains(R"("list_idx":0)"));
+  CHECK(test_list->body.contains(R"("list_name":"primary-list")"));
+
+  const auto test_custom = cli.Get("/api/rules/test?domain=custom.api.test&qtype=AAAA", auth_hdr);
+  REQUIRE(test_custom != nullptr);
+  CHECK(test_custom->status == 200);
+  CHECK(test_custom->body.contains(R"("action":"block")"));
+  CHECK(test_custom->body.contains(R"("list_idx":1)"));
+  CHECK(test_custom->body.contains(R"("list_name":"custom_rules")"));
+
+  admin.stop();
+}
