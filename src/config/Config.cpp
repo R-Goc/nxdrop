@@ -1,5 +1,6 @@
 #include <config/Config.hpp>
 
+#include <admin/PasswordHash.hpp>
 #include <array>
 #include <atomic>
 #include <cctype>
@@ -305,6 +306,50 @@ namespace NXDROP_TU {
   if (const auto v = tbl["auth_token"].value<std::string>(); v.has_value()) {
     out.auth_token = *v;
   }
+  if (const auto v = tbl["auth_username"].value<std::string>(); v.has_value()) {
+    out.auth_username = *v;
+  }
+  if (const auto v = tbl["auth_password_hash"].value<std::string>(); v.has_value()) {
+    out.auth_password_hash = *v;
+  }
+  if (const auto v = tbl["tls_cert"].value<std::string>(); v.has_value()) {
+    out.tls_cert = *v;
+  }
+  if (const auto v = tbl["tls_key"].value<std::string>(); v.has_value()) {
+    out.tls_key = *v;
+  }
+  if (const auto v = tbl["session_ttl_secs"].value<std::int64_t>(); v.has_value()) {
+    constexpr std::int64_t kMinSessionTtlSecs = 60;
+    constexpr std::int64_t kMaxSessionTtlSecs = 2592000;
+    if (*v < kMinSessionTtlSecs || *v > kMaxSessionTtlSecs) {
+      return std::unexpected(Error{.code = ErrorCode::InvalidArgument,
+                                   .sys_errno = 0,
+                                   .message = "admin.session_ttl_secs out of range (60..2592000)"});
+    }
+    out.session_ttl_secs = static_cast<std::uint32_t>(*v);
+  }
+  if (!out.auth_password_hash.empty() || !out.auth_username.empty()) {
+    if (out.auth_username.empty()) {
+      return std::unexpected(Error{.code = ErrorCode::InvalidArgument,
+                                   .sys_errno = 0,
+                                   .message = "admin.auth_username must be set when admin.auth_password_hash is set"});
+    }
+    if (out.auth_password_hash.empty()) {
+      return std::unexpected(Error{.code = ErrorCode::InvalidArgument,
+                                   .sys_errno = 0,
+                                   .message = "admin.auth_password_hash must be set when admin.auth_username is set"});
+    }
+    if (!is_valid_argon2id_phc(out.auth_password_hash)) {
+      return std::unexpected(Error{.code = ErrorCode::InvalidArgument,
+                                   .sys_errno = 0,
+                                   .message = "admin.auth_password_hash must be a valid Argon2id PHC string"});
+    }
+  }
+  if (out.tls_cert.empty() != out.tls_key.empty()) {
+    return std::unexpected(Error{.code = ErrorCode::InvalidArgument,
+                                 .sys_errno = 0,
+                                 .message = "admin.tls_cert and admin.tls_key must both be set or both be empty"});
+  }
   if (const auto v = tbl["query_log_path"].value<std::string>(); v.has_value()) {
     out.query_log_path = *v;
   }
@@ -533,6 +578,19 @@ namespace NXDROP_TU {
   if (!redact_auth_token && !cfg.admin.auth_token.empty()) {
     out += std::format("auth_token = {}\n", toml_quote_string(cfg.admin.auth_token));
   }
+  if (!redact_auth_token && !cfg.admin.auth_username.empty()) {
+    out += std::format("auth_username = {}\n", toml_quote_string(cfg.admin.auth_username));
+  }
+  if (!redact_auth_token && !cfg.admin.auth_password_hash.empty()) {
+    out += std::format("auth_password_hash = {}\n", toml_quote_string(cfg.admin.auth_password_hash));
+  }
+  if (!cfg.admin.tls_cert.empty()) {
+    out += std::format("tls_cert = {}\n", toml_quote_string(cfg.admin.tls_cert));
+  }
+  if (!cfg.admin.tls_key.empty()) {
+    out += std::format("tls_key = {}\n", toml_quote_string(cfg.admin.tls_key));
+  }
+  out += std::format("session_ttl_secs = {}\n", cfg.admin.session_ttl_secs);
   if (!cfg.admin.query_log_path.empty()) {
     out += std::format("query_log_path = {}\n", toml_quote_string(cfg.admin.query_log_path));
   }
@@ -813,7 +871,7 @@ std::string format_config_json(const NxdropConfig &cfg, std::string_view config_
   const std::string redacted_toml = NXDROP_TU::serialize_config_to_toml_impl(cfg, true);
 
   return std::format(
-      R"({{"config_path":"{}","writable":{},"server":{{"listen_udp":"{}","workers":{},"reuse_port":{},"block_mode":"{}","tls_cert":"{}","tls_key":"{}","listen_tcp":"{}","listen_dot":"{}","listen_doh":"{}","listen_doq":"{}","listen_doh3":"{}"}},"upstreams":{{"policy":"{}","timeout_ms":{},"servers":{},"conditional":{}}},"cache":{{"shard_count":{},"max_entries_per_shard":{},"stale_grace_secs":{},"stale_reply_ttl_secs":{},"min_ttl_secs":{},"max_ttl_secs":{},"optimistic":{},"optimistic_max_age_secs":{}}},"rules":{{"update_interval_secs":{},"lists_dir":"{}","dhcp_leases_path":"{}","custom_rules":{},"lists":{}}},"clients":{},"admin":{{"enabled":{},"listen":"{}","auth_token_set":{},"query_log_path":"{}","query_log_flush_secs":{},"query_log_compress":{},"query_log_max_bytes":{},"query_log_retention_days":{}}},"toml":"{}"}})",
+      R"({{"config_path":"{}","writable":{},"server":{{"listen_udp":"{}","workers":{},"reuse_port":{},"block_mode":"{}","tls_cert":"{}","tls_key":"{}","listen_tcp":"{}","listen_dot":"{}","listen_doh":"{}","listen_doq":"{}","listen_doh3":"{}"}},"upstreams":{{"policy":"{}","timeout_ms":{},"servers":{},"conditional":{}}},"cache":{{"shard_count":{},"max_entries_per_shard":{},"stale_grace_secs":{},"stale_reply_ttl_secs":{},"min_ttl_secs":{},"max_ttl_secs":{},"optimistic":{},"optimistic_max_age_secs":{}}},"rules":{{"update_interval_secs":{},"lists_dir":"{}","dhcp_leases_path":"{}","custom_rules":{},"lists":{}}},"clients":{},"admin":{{"enabled":{},"listen":"{}","auth_token_set":{},"auth_username":"{}","auth_password_configured":{},"tls_cert":"{}","tls_key":"{}","session_ttl_secs":{},"query_log_path":"{}","query_log_flush_secs":{},"query_log_compress":{},"query_log_max_bytes":{},"query_log_retention_days":{}}},"toml":"{}"}})",
       escape_json_string(config_path), writable ? "true" : "false", escape_json_string(cfg.server.listen_udp),
       cfg.server.workers, cfg.server.reuse_port ? "true" : "false", block_mode_name(cfg.server.block_mode),
       escape_json_string(cfg.server.tls_cert), escape_json_string(cfg.server.tls_key),
@@ -826,7 +884,9 @@ std::string format_config_json(const NxdropConfig &cfg, std::string_view config_
       cfg.cache.optimistic_max_age_secs, cfg.rules.update_interval_secs, escape_json_string(cfg.rules.lists_dir),
       escape_json_string(cfg.rules.dhcp_leases_path), NXDROP_TU::format_json_string_array(cfg.rules.custom_rules),
       lists_json, clients_json, cfg.admin.enabled ? "true" : "false", escape_json_string(cfg.admin.listen),
-      !cfg.admin.auth_token.empty() ? "true" : "false", escape_json_string(cfg.admin.query_log_path),
+      !cfg.admin.auth_token.empty() ? "true" : "false", escape_json_string(cfg.admin.auth_username),
+      !cfg.admin.auth_password_hash.empty() ? "true" : "false", escape_json_string(cfg.admin.tls_cert),
+      escape_json_string(cfg.admin.tls_key), cfg.admin.session_ttl_secs, escape_json_string(cfg.admin.query_log_path),
       cfg.admin.query_log_flush_secs, cfg.admin.query_log_compress ? "true" : "false", cfg.admin.query_log_max_bytes,
       cfg.admin.query_log_retention_days, escape_json_string(redacted_toml));
 }

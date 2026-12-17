@@ -1,15 +1,21 @@
 #include <admin/AdminServer.hpp>
 
+#include <admin/PasswordHash.hpp>
 #include <admin/WebUi.hpp>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <charconv>
+#include <chrono>
 #include <config/Config.hpp>
+#include <deque>
 #include <dns/DnsMessage.hpp>
 #include <format>
 #include <httplib.h>
+#include <mutex>
 #include <openssl/crypto.h>
+#include <openssl/rand.h>
 #include <rules/ClientMatcher.hpp>
 #include <span>
 #include <string>
@@ -46,6 +52,48 @@ namespace NXDROP_TU {
 
 [[nodiscard]] bool is_loopback_host(std::string_view host) noexcept {
   return host == "127.0.0.1" || host == "::1" || host == "localhost";
+}
+
+[[nodiscard]] bool constant_time_equals(std::string_view a, std::string_view b) noexcept {
+  if (a.size() != b.size()) {
+    return false;
+  }
+  return a.empty() || CRYPTO_memcmp(a.data(), b.data(), a.size()) == 0;
+}
+
+[[nodiscard]] std::string_view extract_cookie_value(std::string_view cookie_header, std::string_view name) noexcept {
+  std::size_t pos = 0;
+  while (pos < cookie_header.size()) {
+    const std::size_t semi = cookie_header.find(';', pos);
+    const std::string_view pair = trim_ascii((semi == std::string_view::npos) ? cookie_header.substr(pos)
+                                                                              : cookie_header.substr(pos, semi - pos));
+    if (const std::size_t eq = pair.find('='); eq != std::string_view::npos) {
+      if (trim_ascii(pair.substr(0, eq)) == name) {
+        return trim_ascii(pair.substr(eq + 1U));
+      }
+    }
+    if (semi == std::string_view::npos) {
+      break;
+    }
+    pos = semi + 1U;
+  }
+  return {};
+}
+
+[[nodiscard]] std::optional<std::string> generate_session_token() {
+  std::array<std::uint8_t, 32> raw{};
+  if (RAND_bytes(raw.data(), static_cast<int>(raw.size())) != 1) {
+    return std::nullopt;
+  }
+  static constexpr std::string_view kHex = "0123456789abcdef";
+  std::string out;
+  out.reserve(raw.size() * 2U);
+  for (const std::uint8_t b : raw) {
+    out.push_back(kHex[(b >> 4U) & 0x0FU]);
+    out.push_back(kHex[b & 0x0FU]);
+  }
+  OPENSSL_cleanse(raw.data(), raw.size());
+  return out;
 }
 
 constexpr std::size_t kMaxAdminPayloadBytes = std::size_t{64} * 1024U;
@@ -641,31 +689,249 @@ void append_domain_counts_json(std::string &out, std::span<const std::pair<std::
 } // namespace
 
 struct AdminServer::Impl {
+  struct SessionEntry {
+    std::string username;
+    std::chrono::steady_clock::time_point expires_at;
+  };
+
+  static constexpr std::size_t kMaxSessions = 64U;
+  static constexpr std::size_t kMaxLoginFailures = 10U;
+  static constexpr std::chrono::seconds kLoginRateWindow{60};
+  static constexpr std::size_t kMaxTrackedRateIps = 1024U;
+
   AdminServerConfig config;
-  httplib::Server server;
+  bool tls_enabled{false};
+  std::unique_ptr<httplib::Server> server;
+  mutable std::mutex session_mu;
+  mutable std::unordered_map<std::string, SessionEntry> sessions;
+  mutable std::mutex rate_mu;
+  mutable std::unordered_map<std::string, std::deque<std::chrono::steady_clock::time_point>> login_failures;
   std::thread thread;
   std::atomic<std::uint16_t> bound_port{0};
   std::atomic<bool> running{false};
 
-  explicit Impl(AdminServerConfig cfg) : config(std::move(cfg)) {
-    server.set_payload_max_length(NXDROP_TU::kMaxAdminPayloadBytes);
+  explicit Impl(AdminServerConfig cfg)
+      : config(std::move(cfg)), tls_enabled(!config.tls_cert.empty() && !config.tls_key.empty()),
+        server(tls_enabled ? std::unique_ptr<httplib::Server>(
+                                 std::make_unique<httplib::SSLServer>(config.tls_cert.c_str(), config.tls_key.c_str()))
+                           : std::make_unique<httplib::Server>()) {
+    server->set_payload_max_length(NXDROP_TU::kMaxAdminPayloadBytes);
     register_routes();
   }
 
   ~Impl() { stop(); }
 
-  [[nodiscard]] bool check_auth(const httplib::Request &req, httplib::Response &res) const {
-    if (config.auth_token.empty()) {
-      return true;
+  [[nodiscard]] bool has_token_auth() const noexcept { return !config.auth_token.empty(); }
+
+  [[nodiscard]] bool has_password_auth() const noexcept {
+    return !config.auth_username.empty() && !config.auth_password_hash.empty();
+  }
+
+  [[nodiscard]] bool check_bearer_token(const httplib::Request &req) const {
+    if (!has_token_auth()) {
+      return false;
     }
     const std::string expected = std::format("Bearer {}", config.auth_token);
     const std::string provided = req.get_header_value("Authorization");
-    if (provided.size() == expected.size() && CRYPTO_memcmp(provided.data(), expected.data(), expected.size()) == 0) {
+    return NXDROP_TU::constant_time_equals(provided, expected);
+  }
+
+  [[nodiscard]] std::optional<std::string> validate_session_cookie(const httplib::Request &req) const {
+    if (!has_password_auth()) {
+      return std::nullopt;
+    }
+    const std::string cookie_hdr = req.get_header_value("Cookie");
+    const std::string_view token = NXDROP_TU::extract_cookie_value(cookie_hdr, "nxdrop_session");
+    if (token.empty()) {
+      return std::nullopt;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    const std::scoped_lock lock(session_mu);
+    const auto it = sessions.find(std::string(token));
+    if (it == sessions.end()) {
+      return std::nullopt;
+    }
+    if (now >= it->second.expires_at) {
+      sessions.erase(it);
+      return std::nullopt;
+    }
+    return it->second.username;
+  }
+
+  [[nodiscard]] std::optional<std::string> create_session(std::string_view username) const {
+    auto token = NXDROP_TU::generate_session_token();
+    if (!token.has_value()) {
+      return std::nullopt;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    const std::uint32_t ttl = (config.session_ttl_secs > 0U) ? config.session_ttl_secs : 86400U;
+    const auto expires_at = now + std::chrono::seconds(ttl);
+
+    const std::scoped_lock lock(session_mu);
+    std::erase_if(sessions, [&](const auto &kv) { return now >= kv.second.expires_at; });
+    while (sessions.size() >= kMaxSessions) {
+      auto oldest = sessions.begin();
+      for (auto it = sessions.begin(); it != sessions.end(); ++it) {
+        if (it->second.expires_at < oldest->second.expires_at) {
+          oldest = it;
+        }
+      }
+      sessions.erase(oldest);
+    }
+    sessions.emplace(*token, SessionEntry{.username = std::string(username), .expires_at = expires_at});
+    return token;
+  }
+
+  void remove_session_cookie(const httplib::Request &req) const {
+    const std::string cookie_hdr = req.get_header_value("Cookie");
+    const std::string_view token = NXDROP_TU::extract_cookie_value(cookie_hdr, "nxdrop_session");
+    if (token.empty()) {
+      return;
+    }
+    const std::scoped_lock lock(session_mu);
+    sessions.erase(std::string(token));
+  }
+
+  [[nodiscard]] bool is_rate_limited(const std::string &remote_addr) const {
+    const auto now = std::chrono::steady_clock::now();
+    const std::scoped_lock lock(rate_mu);
+    const auto it = login_failures.find(remote_addr);
+    if (it == login_failures.end()) {
+      return false;
+    }
+    auto &dq = it->second;
+    while (!dq.empty() && (now - dq.front()) >= kLoginRateWindow) {
+      dq.pop_front();
+    }
+    if (dq.empty()) {
+      login_failures.erase(it);
+      return false;
+    }
+    return dq.size() >= kMaxLoginFailures;
+  }
+
+  void record_login_failure(const std::string &remote_addr) const {
+    const auto now = std::chrono::steady_clock::now();
+    const std::scoped_lock lock(rate_mu);
+    if (login_failures.size() >= kMaxTrackedRateIps && !login_failures.contains(remote_addr)) {
+      std::erase_if(login_failures, [&](auto &kv) {
+        auto &dq = kv.second;
+        while (!dq.empty() && (now - dq.front()) >= kLoginRateWindow) {
+          dq.pop_front();
+        }
+        return dq.empty();
+      });
+    }
+    auto &dq = login_failures[remote_addr];
+    while (!dq.empty() && (now - dq.front()) >= kLoginRateWindow) {
+      dq.pop_front();
+    }
+    dq.push_back(now);
+  }
+
+  void clear_login_failures(const std::string &remote_addr) const {
+    const std::scoped_lock lock(rate_mu);
+    login_failures.erase(remote_addr);
+  }
+
+  [[nodiscard]] std::string build_session_cookie_header(std::string_view token, std::uint32_t max_age) const {
+    return std::format("nxdrop_session={}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}{}", token, max_age,
+                       tls_enabled ? "; Secure" : "");
+  }
+
+  [[nodiscard]] bool check_auth(const httplib::Request &req, httplib::Response &res) const {
+    if (!has_token_auth() && !has_password_auth()) {
+      return true;
+    }
+    if (check_bearer_token(req)) {
+      return true;
+    }
+    if (validate_session_cookie(req).has_value()) {
       return true;
     }
     res.status = 401;
     res.set_content(R"({"error":"unauthorized"})", "application/json");
     return false;
+  }
+
+  void handle_auth_status(const httplib::Request &req, httplib::Response &res) const {
+    const bool password_auth = has_password_auth();
+    const bool token_auth = has_token_auth();
+    const bool auth_required = password_auth || token_auth;
+    bool authenticated = !auth_required;
+    std::string username;
+
+    if (auth_required) {
+      if (const auto session_user = validate_session_cookie(req); session_user.has_value()) {
+        authenticated = true;
+        username = *session_user;
+      } else if (check_bearer_token(req)) {
+        authenticated = true;
+      }
+    }
+
+    res.status = 200;
+    res.set_content(
+        std::format(R"({{"auth_required":{},"password_auth":{},"token_auth":{},"authenticated":{},"username":"{}"}})",
+                    auth_required ? "true" : "false", password_auth ? "true" : "false", token_auth ? "true" : "false",
+                    authenticated ? "true" : "false", escape_json_string(username)),
+        "application/json");
+  }
+
+  void handle_auth_login(const httplib::Request &req, httplib::Response &res) const {
+    if (!check_json_content_type(req, res)) {
+      return;
+    }
+    if (!has_password_auth()) {
+      res.status = 400;
+      res.set_content(R"({"error":"password authentication is not configured"})", "application/json");
+      return;
+    }
+    if (is_rate_limited(req.remote_addr)) {
+      res.status = 429;
+      res.set_content(R"({"error":"too many failed login attempts, please try again later"})", "application/json");
+      return;
+    }
+
+    const auto username_opt = NXDROP_TU::extract_json_string_field(req.body, "username");
+    const auto password_opt = NXDROP_TU::extract_json_string_field(req.body, "password");
+    if (!username_opt.has_value() || !password_opt.has_value() || username_opt->empty() || password_opt->empty()) {
+      record_login_failure(req.remote_addr);
+      res.status = 400;
+      res.set_content(R"({"error":"username and password are required"})", "application/json");
+      return;
+    }
+
+    const bool user_ok = NXDROP_TU::constant_time_equals(*username_opt, config.auth_username);
+    const bool pass_ok = verify_password_argon2id(*password_opt, config.auth_password_hash);
+    if (!user_ok || !pass_ok) {
+      record_login_failure(req.remote_addr);
+      res.status = 401;
+      res.set_content(R"({"error":"invalid username or password"})", "application/json");
+      return;
+    }
+
+    clear_login_failures(req.remote_addr);
+    const auto token = create_session(config.auth_username);
+    if (!token.has_value()) {
+      res.status = 500;
+      res.set_content(R"({"error":"failed to create session"})", "application/json");
+      return;
+    }
+
+    const std::uint32_t ttl = (config.session_ttl_secs > 0U) ? config.session_ttl_secs : 86400U;
+    res.set_header("Set-Cookie", build_session_cookie_header(*token, ttl));
+    res.status = 200;
+    res.set_content(
+        std::format(R"({{"authenticated":true,"username":"{}"}})", escape_json_string(config.auth_username)),
+        "application/json");
+  }
+
+  void handle_auth_logout(const httplib::Request &req, httplib::Response &res) const {
+    remove_session_cookie(req);
+    res.set_header("Set-Cookie", build_session_cookie_header("", 0U));
+    res.status = 200;
+    res.set_content(R"({"authenticated":false})", "application/json");
   }
 
   [[nodiscard]] static bool check_json_content_type(const httplib::Request &req, httplib::Response &res) {
@@ -1238,7 +1504,7 @@ struct AdminServer::Impl {
   }
 
   void register_routes() {
-    server.Get("/", [](const httplib::Request &req, httplib::Response &res) {
+    server->Get("/", [](const httplib::Request &req, httplib::Response &res) {
       res.status = 200;
       res.set_header("Vary", "Accept-Encoding");
       res.set_header("Cache-Control", "no-cache");
@@ -1250,40 +1516,46 @@ struct AdminServer::Impl {
         res.set_content(kWebUiHtml.data(), kWebUiHtml.size(), "text/html; charset=utf-8");
       }
     });
-    server.Get("/metrics", [this](const httplib::Request &req, httplib::Response &res) { handle_metrics(req, res); });
-    server.Get("/api/stats", [this](const httplib::Request &req, httplib::Response &res) { handle_stats(req, res); });
-    server.Get("/api/stats/summary",
-               [this](const httplib::Request &req, httplib::Response &res) { handle_stats_summary(req, res); });
-    server.Get("/api/querylog",
-               [this](const httplib::Request &req, httplib::Response &res) { handle_querylog(req, res); });
-    server.Post("/api/upstream-mode",
-                [this](const httplib::Request &req, httplib::Response &res) { handle_upstream_mode(req, res); });
-    server.Post("/api/cache/clear",
-                [this](const httplib::Request &req, httplib::Response &res) { handle_clear_cache(req, res); });
-    server.Post("/api/reload",
-                [this](const httplib::Request &req, httplib::Response &res) { handle_reload(req, res); });
-    server.Get("/api/rules",
-               [this](const httplib::Request &req, httplib::Response &res) { handle_get_rules(req, res); });
-    server.Post("/api/rules",
-                [this](const httplib::Request &req, httplib::Response &res) { handle_add_rule(req, res); });
-    server.Delete("/api/rules",
-                  [this](const httplib::Request &req, httplib::Response &res) { handle_delete_rule(req, res); });
-    server.Get("/api/rules/test",
-               [this](const httplib::Request &req, httplib::Response &res) { handle_test_rule(req, res); });
-    server.Get("/api/lists/catalog",
-               [this](const httplib::Request &req, httplib::Response &res) { handle_get_lists_catalog(req, res); });
-    server.Post("/api/lists",
-                [this](const httplib::Request &req, httplib::Response &res) { handle_add_list(req, res); });
-    server.Delete("/api/lists",
-                  [this](const httplib::Request &req, httplib::Response &res) { handle_remove_list(req, res); });
-    server.Post("/api/lists/check-updates",
-                [this](const httplib::Request &req, httplib::Response &res) { handle_check_list_updates(req, res); });
-    server.Get("/api/config",
-               [this](const httplib::Request &req, httplib::Response &res) { handle_get_config(req, res); });
-    server.Post("/api/config/validate",
-                [this](const httplib::Request &req, httplib::Response &res) { handle_validate_config(req, res); });
-    server.Put("/api/config",
-               [this](const httplib::Request &req, httplib::Response &res) { handle_put_config(req, res); });
+    server->Get("/api/auth/status",
+                [this](const httplib::Request &req, httplib::Response &res) { handle_auth_status(req, res); });
+    server->Post("/api/auth/login",
+                 [this](const httplib::Request &req, httplib::Response &res) { handle_auth_login(req, res); });
+    server->Post("/api/auth/logout",
+                 [this](const httplib::Request &req, httplib::Response &res) { handle_auth_logout(req, res); });
+    server->Get("/metrics", [this](const httplib::Request &req, httplib::Response &res) { handle_metrics(req, res); });
+    server->Get("/api/stats", [this](const httplib::Request &req, httplib::Response &res) { handle_stats(req, res); });
+    server->Get("/api/stats/summary",
+                [this](const httplib::Request &req, httplib::Response &res) { handle_stats_summary(req, res); });
+    server->Get("/api/querylog",
+                [this](const httplib::Request &req, httplib::Response &res) { handle_querylog(req, res); });
+    server->Post("/api/upstream-mode",
+                 [this](const httplib::Request &req, httplib::Response &res) { handle_upstream_mode(req, res); });
+    server->Post("/api/cache/clear",
+                 [this](const httplib::Request &req, httplib::Response &res) { handle_clear_cache(req, res); });
+    server->Post("/api/reload",
+                 [this](const httplib::Request &req, httplib::Response &res) { handle_reload(req, res); });
+    server->Get("/api/rules",
+                [this](const httplib::Request &req, httplib::Response &res) { handle_get_rules(req, res); });
+    server->Post("/api/rules",
+                 [this](const httplib::Request &req, httplib::Response &res) { handle_add_rule(req, res); });
+    server->Delete("/api/rules",
+                   [this](const httplib::Request &req, httplib::Response &res) { handle_delete_rule(req, res); });
+    server->Get("/api/rules/test",
+                [this](const httplib::Request &req, httplib::Response &res) { handle_test_rule(req, res); });
+    server->Get("/api/lists/catalog",
+                [this](const httplib::Request &req, httplib::Response &res) { handle_get_lists_catalog(req, res); });
+    server->Post("/api/lists",
+                 [this](const httplib::Request &req, httplib::Response &res) { handle_add_list(req, res); });
+    server->Delete("/api/lists",
+                   [this](const httplib::Request &req, httplib::Response &res) { handle_remove_list(req, res); });
+    server->Post("/api/lists/check-updates",
+                 [this](const httplib::Request &req, httplib::Response &res) { handle_check_list_updates(req, res); });
+    server->Get("/api/config",
+                [this](const httplib::Request &req, httplib::Response &res) { handle_get_config(req, res); });
+    server->Post("/api/config/validate",
+                 [this](const httplib::Request &req, httplib::Response &res) { handle_validate_config(req, res); });
+    server->Put("/api/config",
+                [this](const httplib::Request &req, httplib::Response &res) { handle_put_config(req, res); });
   }
 
   [[nodiscard]] Status start() {
@@ -1291,14 +1563,14 @@ struct AdminServer::Impl {
       return {};
     }
     if (config.listen_port == 0) {
-      const int port = server.bind_to_any_port(config.listen_host);
+      const int port = server->bind_to_any_port(config.listen_host);
       if (port <= 0) {
         return std::unexpected(
             Error{.code = ErrorCode::IoError, .sys_errno = 0, .message = "failed to bind admin HTTP server"});
       }
       bound_port.store(static_cast<std::uint16_t>(port), std::memory_order_release);
     } else {
-      if (!server.bind_to_port(config.listen_host, config.listen_port)) {
+      if (!server->bind_to_port(config.listen_host, config.listen_port)) {
         return std::unexpected(
             Error{.code = ErrorCode::IoError, .sys_errno = 0, .message = "failed to bind admin HTTP server"});
       }
@@ -1307,15 +1579,15 @@ struct AdminServer::Impl {
 
     running.store(true, std::memory_order_release);
     thread = std::thread([this] {
-      server.listen_after_bind();
+      server->listen_after_bind();
       running.store(false, std::memory_order_release);
     });
     return {};
   }
 
   void stop() {
-    if (server.is_running() || running.load(std::memory_order_acquire)) {
-      server.stop();
+    if (server != nullptr && (server->is_running() || running.load(std::memory_order_acquire))) {
+      server->stop();
     }
     if (thread.joinable()) {
       thread.join();
@@ -1333,12 +1605,36 @@ Result<std::unique_ptr<AdminServer>> AdminServer::create(AdminServerConfig confi
     return std::unexpected(
         Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "admin listen_host must not be empty"});
   }
-  if (!NXDROP_TU::is_loopback_host(config.listen_host) && config.auth_token.empty()) {
+  if (config.tls_cert.empty() != config.tls_key.empty()) {
     return std::unexpected(Error{.code = ErrorCode::InvalidArgument,
                                  .sys_errno = 0,
-                                 .message = "admin auth_token is required for non-loopback bind address"});
+                                 .message = "admin tls_cert and tls_key must both be set or both be empty"});
+  }
+  if (config.auth_username.empty() != config.auth_password_hash.empty()) {
+    return std::unexpected(Error{.code = ErrorCode::InvalidArgument,
+                                 .sys_errno = 0,
+                                 .message = "admin auth_username and auth_password_hash must both be set"});
+  }
+  const bool has_password_auth = !config.auth_username.empty() && !config.auth_password_hash.empty();
+  if (has_password_auth && !is_valid_argon2id_phc(config.auth_password_hash)) {
+    return std::unexpected(Error{.code = ErrorCode::InvalidArgument,
+                                 .sys_errno = 0,
+                                 .message = "admin auth_password_hash must be a valid Argon2id PHC string"});
+  }
+  const bool has_token_auth = !config.auth_token.empty();
+  if (!NXDROP_TU::is_loopback_host(config.listen_host) && !has_token_auth && !has_password_auth) {
+    return std::unexpected(Error{
+        .code = ErrorCode::InvalidArgument,
+        .sys_errno = 0,
+        .message = "admin authentication (auth_token or auth_username/auth_password_hash) is required for non-loopback "
+                   "bind address"});
   }
   auto impl = std::make_unique<Impl>(std::move(config));
+  if (impl->tls_enabled && !impl->server->is_valid()) {
+    return std::unexpected(Error{.code = ErrorCode::InvalidArgument,
+                                 .sys_errno = 0,
+                                 .message = "failed to initialize admin HTTPS server (invalid tls_cert or tls_key)"});
+  }
   return std::unique_ptr<AdminServer>(new AdminServer(std::move(impl)));
 }
 

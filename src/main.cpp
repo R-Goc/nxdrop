@@ -1,3 +1,4 @@
+#include <admin/PasswordHash.hpp>
 #include <config/Config.hpp>
 #include <csignal>
 #include <cstdio>
@@ -5,6 +6,8 @@
 #include <exception>
 #include <expected>
 #include <io/IoBackend.hpp>
+#include <iostream>
+#include <optional>
 #include <print>
 #include <span>
 #include <string>
@@ -33,13 +36,18 @@ void install_signal_handlers() noexcept {
   ::sigaction(SIGHUP, &hup_sa, nullptr);
 }
 
-void print_usage() { std::println("Usage: nxdrop [--config <path>] [--validate-config] [--check-backend] [--help]"); }
+void print_usage() {
+  std::println("Usage: nxdrop [--config <path>] [--validate-config] [--check-backend] [--hash-password [password]] "
+               "[--help]");
+}
 
 struct CliOptions {
   bool check_backend{false};
   bool validate_config{false};
+  bool hash_password{false};
   bool show_help{false};
   std::string config_path;
+  std::optional<std::string> hash_password_arg;
 };
 
 [[nodiscard]] std::expected<CliOptions, int> parse_cli_args(std::span<char *const> args) {
@@ -50,6 +58,15 @@ struct CliOptions {
       opts.check_backend = true;
     } else if (arg == "--validate-config") {
       opts.validate_config = true;
+    } else if (arg == "--hash-password") {
+      opts.hash_password = true;
+      if (i + 1 < args.size()) {
+        const std::string_view next_arg(args[i + 1]);
+        if (!next_arg.starts_with('-')) {
+          opts.hash_password_arg = std::string(next_arg);
+          ++i;
+        }
+      }
     } else if (arg == "--config" || arg == "-c") {
       if (i + 1 >= args.size()) {
         std::println(stderr, "Missing path after {}", arg);
@@ -88,6 +105,28 @@ int probe_io_backend(bool check_only) {
   return g_stop_requested != 0 ? 130 : 0;
 }
 
+int run_hash_password(const std::optional<std::string> &password_arg) {
+  std::string password;
+  if (password_arg.has_value()) {
+    password = *password_arg;
+  } else {
+    if (!std::getline(std::cin, password)) {
+      std::println(stderr, "Failed to read password from stdin");
+      return 1;
+    }
+    while (!password.empty() && (password.back() == '\r' || password.back() == '\n')) {
+      password.pop_back();
+    }
+  }
+  const auto hash = nxdrop::hash_password_argon2id(password);
+  if (!hash) {
+    std::println(stderr, "Failed to hash password: {}", hash.error().message);
+    return 1;
+  }
+  std::println("{}", *hash);
+  return 0;
+}
+
 int run(std::span<char *const> args) {
   install_signal_handlers();
 
@@ -98,6 +137,9 @@ int run(std::span<char *const> args) {
   if (opts->show_help) {
     print_usage();
     return 0;
+  }
+  if (opts->hash_password) {
+    return run_hash_password(opts->hash_password_arg);
   }
   if (opts->check_backend) {
     return probe_io_backend(true);

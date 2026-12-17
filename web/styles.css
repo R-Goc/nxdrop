@@ -172,6 +172,10 @@ body {
   color: var(--muted);
 }
 
+.auth-mode-toggle {
+  margin-bottom: 14px;
+}
+
 .auth-form-col {
   display: flex;
   flex-direction: column;

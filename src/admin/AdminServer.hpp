@@ -54,7 +54,12 @@ struct ListUpdateSummary {
 struct AdminServerConfig {
   std::string listen_host{"127.0.0.1"};
   std::uint16_t listen_port{8080};
-  std::string auth_token;
+  std::string auth_token{};         // NOLINT(readability-redundant-member-init)
+  std::string auth_username{};      // NOLINT(readability-redundant-member-init)
+  std::string auth_password_hash{}; // NOLINT(readability-redundant-member-init)
+  std::string tls_cert{};           // NOLINT(readability-redundant-member-init)
+  std::string tls_key{};            // NOLINT(readability-redundant-member-init)
+  std::uint32_t session_ttl_secs{86400};
 
   Metrics *metrics{nullptr};
   QueryLog *query_log{nullptr};

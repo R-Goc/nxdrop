@@ -81,6 +81,11 @@ struct AdminConfig {
   bool enabled{true};
   std::string listen{"127.0.0.1:8080"};
   std::string auth_token;
+  std::string auth_username;
+  std::string auth_password_hash;
+  std::string tls_cert;
+  std::string tls_key;
+  std::uint32_t session_ttl_secs{86400};
   std::string query_log_path;
   std::uint32_t query_log_flush_secs{60};
   bool query_log_compress{true};

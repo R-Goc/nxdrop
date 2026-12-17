@@ -21,6 +21,11 @@
   const state = {
     tab: 'dashboard',
     auth: 'checking',
+    authRequired: false,
+    passwordAuth: false,
+    tokenAuth: false,
+    authMode: 'password',
+    username: '',
     token: localStorage.getItem('nxdrop_token') || '',
     qlPaused: false,
     qlOffset: 0,
@@ -114,17 +119,56 @@
     }
   }
 
+  function updateAuthControls() {
+    const showSignOut = state.auth === 'authenticated' && state.authRequired;
+    $('signOutBtn').classList.toggle('hidden', !showSignOut);
+    $('signOutBtn').title = state.username ? ('Signed in as ' + state.username) : 'Sign out';
+    $('authToggleBtn').classList.toggle('hidden', !state.tokenAuth && state.auth === 'authenticated');
+  }
+
+  function setAuthMode(mode) {
+    const canPassword = state.passwordAuth;
+    const canToken = state.tokenAuth || !canPassword;
+    let next = mode;
+    if (next === 'password' && !canPassword) next = 'token';
+    if (next === 'token' && !canToken) next = 'password';
+    state.authMode = next;
+
+    const showToggle = canPassword && state.tokenAuth;
+    $('authModeToggle').classList.toggle('hidden', !showToggle);
+    $('authModePasswordBtn').classList.toggle('active', next === 'password');
+    $('authModeTokenBtn').classList.toggle('active', next === 'token');
+
+    $('passwordAuthForm').classList.toggle('hidden', next !== 'password');
+    $('authForm').classList.toggle('hidden', next !== 'token');
+
+    if (next === 'password') {
+      $('authReason').innerHTML = 'Sign in with your admin username and password.';
+    } else {
+      $('authReason').innerHTML =
+        'This admin server accepts a Bearer token (<code>admin.auth_token</code> in <code>config.toml</code>).';
+    }
+  }
+
   function showAuthGate(errorMsg = '', allowCancel = false) {
     if (!allowCancel) {
       state.auth = 'unauthenticated';
       $('mainTabs').classList.add('hidden');
       $('mainContent').classList.add('hidden');
-      setConnState('warn', 'Sign in required', 'Enter admin.auth_token to connect');
+      const hint = state.passwordAuth ? 'Sign in to connect' : 'Enter admin.auth_token to connect';
+      setConnState('warn', 'Sign in required', hint);
     }
+    updateAuthControls();
+    setAuthMode(state.passwordAuth ? state.authMode : 'token');
     $('closeAuthBtn').classList.toggle('hidden', !allowCancel);
+    $('closePasswordAuthBtn').classList.toggle('hidden', !allowCancel);
     setAuthError(errorMsg);
     $('authGate').classList.remove('hidden');
-    if (document.activeElement !== $('tokenInput')) {
+    if (state.authMode === 'password') {
+      if (document.activeElement !== $('usernameInput') && document.activeElement !== $('passwordInput')) {
+        ($('usernameInput').value ? $('passwordInput') : $('usernameInput')).focus();
+      }
+    } else if (document.activeElement !== $('tokenInput')) {
       $('tokenInput').focus();
     }
   }
@@ -134,6 +178,99 @@
     setAuthError('');
     $('mainTabs').classList.remove('hidden');
     $('mainContent').classList.remove('hidden');
+    updateAuthControls();
+  }
+
+  async function checkAuthStatus() {
+    setAuthError('');
+    const headers = state.token ? { Authorization: 'Bearer ' + state.token } : {};
+    try {
+      const res = await fetch('/api/auth/status', { headers, credentials: 'same-origin' });
+      if (!res.ok) {
+        return probeAuth(state.token, false);
+      }
+      const status = await res.json();
+      state.authRequired = Boolean(status.auth_required);
+      state.passwordAuth = Boolean(status.password_auth);
+      state.tokenAuth = Boolean(status.token_auth);
+      state.username = status.username || '';
+      if (state.passwordAuth) {
+        state.authMode = 'password';
+      } else {
+        state.authMode = 'token';
+      }
+
+      if (!state.authRequired || status.authenticated) {
+        state.auth = 'authenticated';
+        hideAuthGate();
+        const initialTab = VALID_TABS.has(state.tab) ? state.tab : 'dashboard';
+        setTab(initialTab, false);
+        return true;
+      }
+
+      const staleTokenMsg = (state.token && state.tokenAuth)
+        ? 'Saved Bearer token was rejected. Sign in again.'
+        : '';
+      showAuthGate(staleTokenMsg, false);
+      return false;
+    } catch (err) {
+      setConnState('err', 'Offline', 'Cannot reach admin server');
+      showAuthGate('Cannot reach nxdrop admin server: ' + err.message, false);
+      return false;
+    }
+  }
+
+  async function loginWithPassword(username, password) {
+    const submitBtn = $('passwordSubmitBtn');
+    submitBtn.disabled = true;
+    submitBtn.textContent = 'Signing in...';
+    setAuthError('');
+    try {
+      const res = await fetch('/api/auth/login', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: String(username || '').trim(), password: String(password || '') })
+      });
+      let data = null;
+      try { data = await res.json(); } catch (_) { data = null; }
+      if (!res.ok) {
+        const msg = (data && data.error) ? data.error : ('Sign in failed (HTTP ' + res.status + ')');
+        showAuthGate(msg, false);
+        return false;
+      }
+      state.username = (data && data.username) ? data.username : String(username || '').trim();
+      state.auth = 'authenticated';
+      $('passwordInput').value = '';
+      hideAuthGate();
+      showToast('Signed in as ' + state.username, 'ok');
+      const initialTab = VALID_TABS.has(state.tab) ? state.tab : 'dashboard';
+      setTab(initialTab, false);
+      return true;
+    } catch (err) {
+      setConnState('err', 'Offline', 'Cannot reach admin server');
+      showAuthGate('Cannot reach nxdrop admin server: ' + err.message, false);
+      return false;
+    } finally {
+      submitBtn.disabled = false;
+      submitBtn.textContent = 'Sign in';
+    }
+  }
+
+  async function signOut() {
+    try {
+      await fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin' });
+    } catch (_) {
+      // Ignore network errors while clearing local state.
+    }
+    state.token = '';
+    state.username = '';
+    state.cfgLoaded = false;
+    $('tokenInput').value = '';
+    $('passwordInput').value = '';
+    localStorage.removeItem('nxdrop_token');
+    showToast('Signed out', 'ok');
+    await checkAuthStatus();
   }
 
   async function probeAuth(candidateToken, userSubmitted = false) {
@@ -144,7 +281,7 @@
     const trimmed = String(candidateToken || '').trim();
     const headers = trimmed ? { Authorization: 'Bearer ' + trimmed } : {};
     try {
-      const res = await fetch('/api/stats', { headers });
+      const res = await fetch('/api/stats', { headers, credentials: 'same-origin' });
       if (res.status === 401) {
         state.token = trimmed;
         const msg = userSubmitted
@@ -186,14 +323,14 @@
     if (state.token) {
       headers.Authorization = 'Bearer ' + state.token;
     }
-    const res = await fetch(url, Object.assign({}, opts, { headers }));
+    const res = await fetch(url, Object.assign({ credentials: 'same-origin' }, opts, { headers }));
     let data = null;
     const ct = res.headers.get('content-type') || '';
     if (ct.includes('application/json')) {
       try { data = await res.json(); } catch (_) { data = null; }
     }
     if (res.status === 401) {
-      showAuthGate('Authentication expired or rejected (HTTP 401). Re-enter your Bearer token.', false);
+      showAuthGate('Session expired or authentication rejected (HTTP 401). Please sign in again.', false);
       const err = new Error('Unauthorized (HTTP 401)');
       err.status = 401;
       err.data = data;
@@ -781,6 +918,16 @@
     if (a.auth_token) {
       lines.push('auth_token = ' + tomlQuote(a.auth_token));
     }
+    if (a.tls_cert) {
+      lines.push('tls_cert = ' + tomlQuote(a.tls_cert));
+    }
+    if (a.tls_key) {
+      lines.push('tls_key = ' + tomlQuote(a.tls_key));
+    }
+    const sessionTtl = (a.session_ttl_secs === undefined || a.session_ttl_secs === null)
+      ? 86400
+      : Math.max(60, Number(a.session_ttl_secs));
+    lines.push('session_ttl_secs = ' + sessionTtl);
     if (a.query_log_path) {
       lines.push('query_log_path = ' + tomlQuote(a.query_log_path));
     }
@@ -898,6 +1045,9 @@
     $('cfg_admin_enabled').checked = Boolean(a.enabled);
     $('cfg_admin_listen').value = a.listen || '';
     $('cfg_admin_token').value = '';
+    $('cfg_admin_tls_cert').value = a.tls_cert || '';
+    $('cfg_admin_tls_key').value = a.tls_key || '';
+    $('cfg_admin_session_ttl').value = a.session_ttl_secs ?? 86400;
     $('cfg_admin_qlog_path').value = a.query_log_path || '';
     $('cfg_admin_qlog_flush_secs').value = a.query_log_flush_secs ?? 60;
     $('cfg_admin_qlog_compress').checked = a.query_log_compress !== false;
@@ -990,6 +1140,11 @@
         enabled: $('cfg_admin_enabled').checked,
         listen: $('cfg_admin_listen').value.trim(),
         auth_token: $('cfg_admin_token').value,
+        tls_cert: $('cfg_admin_tls_cert').value.trim(),
+        tls_key: $('cfg_admin_tls_key').value.trim(),
+        session_ttl_secs: $('cfg_admin_session_ttl').value === ''
+          ? 86400
+          : Math.max(60, Number($('cfg_admin_session_ttl').value)),
         query_log_path: $('cfg_admin_qlog_path').value.trim(),
         query_log_flush_secs: $('cfg_admin_qlog_flush_secs').value === ''
           ? 60
@@ -1102,6 +1257,25 @@
   function initEvents() {
     $('themeToggleBtn').addEventListener('click', toggleTheme);
 
+    $('signOutBtn').addEventListener('click', () => {
+      signOut();
+    });
+    $('authModePasswordBtn').addEventListener('click', () => setAuthMode('password'));
+    $('authModeTokenBtn').addEventListener('click', () => setAuthMode('token'));
+    $('togglePasswordVisBtn').addEventListener('click', () => {
+      const inp = $('passwordInput');
+      const showing = inp.type === 'text';
+      inp.type = showing ? 'password' : 'text';
+      $('togglePasswordVisBtn').textContent = showing ? 'Show' : 'Hide';
+    });
+    $('closePasswordAuthBtn').addEventListener('click', () => {
+      if (state.auth === 'authenticated') hideAuthGate();
+    });
+    $('passwordAuthForm').addEventListener('submit', (ev) => {
+      ev.preventDefault();
+      loginWithPassword($('usernameInput').value, $('passwordInput').value);
+    });
+
     $('authToggleBtn').addEventListener('click', () => {
       if ($('authGate').classList.contains('hidden')) {
         $('tokenInput').value = state.token;
@@ -1126,7 +1300,7 @@
       state.cfgLoaded = false;
       setAuthError('');
       showToast('Auth token cleared', 'warn');
-      probeAuth('', false);
+      checkAuthStatus();
     });
     $('authForm').addEventListener('submit', (ev) => {
       ev.preventDefault();
@@ -1135,7 +1309,7 @@
 
     $('refreshBtn').addEventListener('click', () => {
       if (state.auth === 'authenticated') refreshActive();
-      else probeAuth($('tokenInput').value, false);
+      else checkAuthStatus();
     });
 
     document.querySelectorAll('.tab').forEach((btn) => {
@@ -1371,7 +1545,7 @@
 
   const initialTab = location.hash.replace(/^#/, '');
   state.tab = VALID_TABS.has(initialTab) ? initialTab : 'dashboard';
-  probeAuth(state.token, false);
+  checkAuthStatus();
 
   setInterval(() => {
     if (document.hidden || state.auth !== 'authenticated') return;

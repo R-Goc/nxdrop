@@ -1,4 +1,5 @@
 #include <admin/AdminServer.hpp>
+#include <admin/PasswordHash.hpp>
 #include <array>
 #include <catch2/catch_test_macros.hpp>
 #include <cerrno>
@@ -2492,6 +2493,222 @@ TEST_CASE("AdminServer POST /api/cache/clear clears cache and enforces auth", "[
   REQUIRE(cleared2 != nullptr);
   CHECK(cleared2->status == 200);
   CHECK(cleared2->body == R"({"cleared":true,"entries_removed":0})");
+
+  admin.stop();
+}
+
+TEST_CASE("Argon2id password hashing round-trips, rejects wrong/tampered inputs, and validates PHC strings",
+          "[admin][auth][argon2id]") {
+  const auto hash1 = nxdrop::hash_password_argon2id("correct horse battery staple");
+  REQUIRE(hash1.has_value());
+  CHECK(hash1->starts_with("$argon2id$v=19$m=19456,t=2,p=1$"));
+  CHECK(nxdrop::is_valid_argon2id_phc(*hash1));
+  CHECK(nxdrop::verify_password_argon2id("correct horse battery staple", *hash1));
+  CHECK_FALSE(nxdrop::verify_password_argon2id("wrong password", *hash1));
+  CHECK_FALSE(nxdrop::verify_password_argon2id("", *hash1));
+
+  // Random salt ensures two hashes of the same password differ.
+  const auto hash2 = nxdrop::hash_password_argon2id("correct horse battery staple");
+  REQUIRE(hash2.has_value());
+  CHECK(*hash1 != *hash2);
+  CHECK(nxdrop::verify_password_argon2id("correct horse battery staple", *hash2));
+
+  // Tampered hash digest must fail verification.
+  std::string tampered = *hash1;
+  tampered.back() = (tampered.back() == 'A') ? 'B' : 'A';
+  CHECK_FALSE(nxdrop::verify_password_argon2id("correct horse battery staple", tampered));
+
+  // Invalid PHC strings must be rejected by both validator and verifier.
+  CHECK_FALSE(nxdrop::is_valid_argon2id_phc(""));
+  CHECK_FALSE(nxdrop::is_valid_argon2id_phc("plaintext"));
+  CHECK_FALSE(nxdrop::is_valid_argon2id_phc(
+      "$argon2i$v=19$m=19456,t=2,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"));
+  CHECK_FALSE(nxdrop::is_valid_argon2id_phc(
+      "$argon2id$v=18$m=19456,t=2,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"));
+  CHECK_FALSE(nxdrop::is_valid_argon2id_phc(
+      "$argon2id$v=19$m=64,t=2,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"));
+  CHECK_FALSE(nxdrop::is_valid_argon2id_phc(
+      "$argon2id$v=19$m=999999,t=2,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"));
+  CHECK_FALSE(nxdrop::is_valid_argon2id_phc(
+      "$argon2id$v=19$m=19456,t=0,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"));
+  CHECK_FALSE(nxdrop::is_valid_argon2id_phc(
+      "$argon2id$v=19$m=19456,t=17,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"));
+  CHECK_FALSE(nxdrop::is_valid_argon2id_phc(
+      "$argon2id$v=19$m=19456,t=2,p=0$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"));
+  CHECK_FALSE(nxdrop::is_valid_argon2id_phc(
+      "$argon2id$v=19$m=19456,t=2,p=9$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"));
+  CHECK_FALSE(
+      nxdrop::is_valid_argon2id_phc("$argon2id$v=19$m=19456,t=2,p=1$AAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"));
+  CHECK_FALSE(nxdrop::is_valid_argon2id_phc(
+      "$argon2id$v=19$m=19456,t=2,p=1$AAAAAAAAAAAAAAAAAAAAAA==$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="));
+  CHECK_FALSE(nxdrop::verify_password_argon2id(
+      "any", "$argon2id$v=19$m=64,t=2,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"));
+}
+
+TEST_CASE("Config round-trips admin password auth, TLS, and session TTL without leaking hash in JSON",
+          "[config][admin][auth]") {
+  const auto hash_res = nxdrop::hash_password_argon2id("s3cr3t-pass");
+  REQUIRE(hash_res.has_value());
+
+  const std::string toml = std::string(R"(
+[admin]
+enabled = true
+listen = "0.0.0.0:8443"
+auth_username = "routeradmin"
+auth_password_hash = ")") + *hash_res +
+                           R"("
+tls_cert = "/etc/nxdrop/admin-cert.pem"
+tls_key = "/etc/nxdrop/admin-key.pem"
+session_ttl_secs = 7200
+)";
+
+  const auto cfg_res = nxdrop::load_config_from_string(toml);
+  REQUIRE(cfg_res.has_value());
+  CHECK(cfg_res->admin.auth_username == "routeradmin");
+  CHECK(cfg_res->admin.auth_password_hash == *hash_res);
+  CHECK(cfg_res->admin.tls_cert == "/etc/nxdrop/admin-cert.pem");
+  CHECK(cfg_res->admin.tls_key == "/etc/nxdrop/admin-key.pem");
+  CHECK(cfg_res->admin.session_ttl_secs == 7200U);
+
+  const std::string serialized = nxdrop::serialize_config_to_toml(*cfg_res);
+  const auto roundtrip = nxdrop::load_config_from_string(serialized);
+  REQUIRE(roundtrip.has_value());
+  CHECK(roundtrip->admin == cfg_res->admin);
+
+  const std::string json = nxdrop::format_config_json(*cfg_res, "/etc/nxdrop/config.toml", true);
+  CHECK(json.contains(R"("auth_username":"routeradmin")"));
+  CHECK(json.contains(R"("auth_password_configured":true)"));
+  CHECK(json.contains(R"("tls_cert":"/etc/nxdrop/admin-cert.pem")"));
+  CHECK(json.contains(R"("tls_key":"/etc/nxdrop/admin-key.pem")"));
+  CHECK(json.contains(R"("session_ttl_secs":7200)"));
+  CHECK_FALSE(json.contains(*hash_res));
+  CHECK_FALSE(json.contains("auth_password_hash"));
+
+  // Validation error cases.
+  CHECK_FALSE(nxdrop::load_config_from_string("[admin]\nauth_username = \"admin\"\n").has_value());
+  CHECK_FALSE(nxdrop::load_config_from_string("[admin]\nauth_password_hash = \"" + *hash_res + "\"\n").has_value());
+  CHECK_FALSE(
+      nxdrop::load_config_from_string("[admin]\nauth_username = \"admin\"\nauth_password_hash = \"not-a-phc\"\n")
+          .has_value());
+  CHECK_FALSE(nxdrop::load_config_from_string("[admin]\ntls_cert = \"/tmp/cert.pem\"\n").has_value());
+  CHECK_FALSE(nxdrop::load_config_from_string("[admin]\ntls_key = \"/tmp/key.pem\"\n").has_value());
+  CHECK_FALSE(nxdrop::load_config_from_string("[admin]\nsession_ttl_secs = 59\n").has_value());
+  CHECK_FALSE(nxdrop::load_config_from_string("[admin]\nsession_ttl_secs = 2592001\n").has_value());
+}
+
+TEST_CASE(
+    "AdminServer password auth, session cookies, logout, rate limiting, Bearer coexistence, and non-loopback check",
+    "[admin][auth][e2e]") {
+  const auto hash_res = nxdrop::hash_password_argon2id("hunter2-strong");
+  REQUIRE(hash_res.has_value());
+
+  // Non-loopback without any auth must fail; non-loopback with password auth must succeed.
+  const auto no_auth_non_loopback = nxdrop::AdminServer::create(nxdrop::AdminServerConfig{
+      .listen_host = "0.0.0.0",
+      .listen_port = 0,
+  });
+  CHECK_FALSE(no_auth_non_loopback.has_value());
+
+  const auto pass_auth_non_loopback = nxdrop::AdminServer::create(nxdrop::AdminServerConfig{
+      .listen_host = "0.0.0.0",
+      .listen_port = 0,
+      .auth_username = "admin",
+      .auth_password_hash = *hash_res,
+  });
+  CHECK(pass_auth_non_loopback.has_value());
+
+  nxdrop::Metrics metrics(1);
+  auto admin_res = nxdrop::AdminServer::create(nxdrop::AdminServerConfig{
+      .listen_host = "127.0.0.1",
+      .listen_port = 0,
+      .auth_token = "bearer-coexist-tok",
+      .auth_username = "admin",
+      .auth_password_hash = *hash_res,
+      .session_ttl_secs = 3600,
+      .metrics = &metrics,
+  });
+  REQUIRE(admin_res.has_value());
+  auto &admin = **admin_res;
+  REQUIRE(admin.start().has_value());
+
+  httplib::Client cli("127.0.0.1", admin.bound_port());
+
+  // 1. Unauthenticated /api/auth/status reports required methods and authenticated=false.
+  const auto status_unauth = cli.Get("/api/auth/status");
+  REQUIRE(status_unauth != nullptr);
+  CHECK(status_unauth->status == 200);
+  CHECK(status_unauth->body.contains(R"("auth_required":true)"));
+  CHECK(status_unauth->body.contains(R"("password_auth":true)"));
+  CHECK(status_unauth->body.contains(R"("token_auth":true)"));
+  CHECK(status_unauth->body.contains(R"("authenticated":false)"));
+
+  // Unauthenticated /api/stats rejected.
+  const auto stats_unauth = cli.Get("/api/stats");
+  REQUIRE(stats_unauth != nullptr);
+  CHECK(stats_unauth->status == 401);
+
+  // 2. Wrong password rejected with 401.
+  const auto bad_login = cli.Post("/api/auth/login", R"({"username":"admin","password":"wrong"})", "application/json");
+  REQUIRE(bad_login != nullptr);
+  CHECK(bad_login->status == 401);
+
+  // 3. Valid login sets HttpOnly SameSite=Strict session cookie.
+  const auto ok_login =
+      cli.Post("/api/auth/login", R"({"username":"admin","password":"hunter2-strong"})", "application/json");
+  REQUIRE(ok_login != nullptr);
+  CHECK(ok_login->status == 200);
+  CHECK(ok_login->body.contains(R"("authenticated":true)"));
+  CHECK(ok_login->body.contains(R"("username":"admin")"));
+  REQUIRE(ok_login->has_header("Set-Cookie"));
+  const std::string set_cookie = ok_login->get_header_value("Set-Cookie");
+  CHECK(set_cookie.starts_with("nxdrop_session="));
+  CHECK(set_cookie.contains("HttpOnly"));
+  CHECK(set_cookie.contains("SameSite=Strict"));
+  CHECK(set_cookie.contains("Max-Age=3600"));
+
+  const std::size_t semi = set_cookie.find(';');
+  const std::string cookie_pair = (semi == std::string::npos) ? set_cookie : set_cookie.substr(0, semi);
+  const httplib::Headers cookie_hdr{{"Cookie", cookie_pair}};
+
+  // 4. Cookie-authenticated /api/auth/status and /api/stats succeed.
+  const auto status_cookie = cli.Get("/api/auth/status", cookie_hdr);
+  REQUIRE(status_cookie != nullptr);
+  CHECK(status_cookie->status == 200);
+  CHECK(status_cookie->body.contains(R"("authenticated":true)"));
+  CHECK(status_cookie->body.contains(R"("username":"admin")"));
+
+  const auto stats_cookie = cli.Get("/api/stats", cookie_hdr);
+  REQUIRE(stats_cookie != nullptr);
+  CHECK(stats_cookie->status == 200);
+
+  // 5. Bearer token coexists with password auth.
+  const httplib::Headers bearer_hdr{{"Authorization", "Bearer bearer-coexist-tok"}};
+  const auto stats_bearer = cli.Get("/api/stats", bearer_hdr);
+  REQUIRE(stats_bearer != nullptr);
+  CHECK(stats_bearer->status == 200);
+
+  // 6. Logout invalidates session cookie and clears cookie with Max-Age=0.
+  const auto logout_res = cli.Post("/api/auth/logout", cookie_hdr, "", "application/json");
+  REQUIRE(logout_res != nullptr);
+  CHECK(logout_res->status == 200);
+  CHECK(logout_res->body.contains(R"("authenticated":false)"));
+  REQUIRE(logout_res->has_header("Set-Cookie"));
+  CHECK(logout_res->get_header_value("Set-Cookie").contains("Max-Age=0"));
+
+  const auto stats_after_logout = cli.Get("/api/stats", cookie_hdr);
+  REQUIRE(stats_after_logout != nullptr);
+  CHECK(stats_after_logout->status == 401);
+
+  // 7. Per-IP failed-login rate limiting triggers 429 after 10 failures.
+  for (int i = 0; i < 10; ++i) {
+    const auto fail = cli.Post("/api/auth/login", R"({"username":"admin","password":"nope"})", "application/json");
+    REQUIRE(fail != nullptr);
+    CHECK(fail->status == 401);
+  }
+  const auto throttled =
+      cli.Post("/api/auth/login", R"({"username":"admin","password":"hunter2-strong"})", "application/json");
+  REQUIRE(throttled != nullptr);
+  CHECK(throttled->status == 429);
 
   admin.stop();
 }

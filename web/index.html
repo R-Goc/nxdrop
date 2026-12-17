@@ -20,18 +20,36 @@
       </div>
     </div>
     <div class="topbar-actions">
+      <button type="button" class="btn btn-sec hidden" id="signOutBtn">Sign out</button>
       <button type="button" class="btn btn-sec" id="authToggleBtn">Auth</button>
       <button type="button" class="btn btn-sec" id="themeToggleBtn" title="Toggle light/dark theme">Theme</button>
       <button type="button" class="btn btn-sec" id="refreshBtn">Refresh</button>
     </div>
   </header>
 
-  <section class="auth-gate hidden" id="authGate" aria-label="Bearer token authentication">
+  <section class="auth-gate hidden" id="authGate" aria-label="Admin authentication">
     <div class="auth-card">
       <h2 id="authTitle">Sign in to nxdrop</h2>
-      <p class="auth-desc" id="authReason">This admin server requires a Bearer token (<code>admin.auth_token</code> in <code>config.toml</code>).</p>
+      <p class="auth-desc" id="authReason">Sign in to access the nxdrop admin console.</p>
       <div class="banner err hidden" id="authError" role="alert"></div>
-      <form class="auth-form-col" id="authForm">
+      <div class="seg-toggle auth-mode-toggle hidden" id="authModeToggle" role="group" aria-label="Sign-in method">
+        <button type="button" class="seg-btn active" id="authModePasswordBtn" data-auth-mode="password">Password</button>
+        <button type="button" class="seg-btn" id="authModeTokenBtn" data-auth-mode="token">Bearer Token</button>
+      </div>
+      <form class="auth-form-col hidden" id="passwordAuthForm">
+        <label for="usernameInput">Username</label>
+        <input id="usernameInput" type="text" autocomplete="username" placeholder="admin">
+        <label for="passwordInput">Password</label>
+        <div class="token-row">
+          <input id="passwordInput" type="password" autocomplete="current-password" placeholder="Enter password">
+          <button type="button" class="btn btn-sec" id="togglePasswordVisBtn">Show</button>
+        </div>
+        <div class="auth-actions">
+          <button type="submit" class="btn btn-pri" id="passwordSubmitBtn">Sign in</button>
+          <button type="button" class="btn btn-ghost hidden" id="closePasswordAuthBtn">Cancel</button>
+        </div>
+      </form>
+      <form class="auth-form-col hidden" id="authForm">
         <label for="tokenInput">Bearer token</label>
         <div class="token-row">
           <input id="tokenInput" type="password" autocomplete="current-password" placeholder="Paste admin.auth_token">
@@ -463,6 +481,9 @@
               <label>New Auth Token <span class="meta-text" id="cfgTokenHint"></span>
                 <input id="cfg_admin_token" type="password" autocomplete="new-password" placeholder="Leave blank to keep existing token">
               </label>
+              <label>Admin TLS Cert<input id="cfg_admin_tls_cert" type="text" placeholder="/path/to/admin-cert.pem (optional)"></label>
+              <label>Admin TLS Key<input id="cfg_admin_tls_key" type="text" placeholder="/path/to/admin-key.pem (optional)"></label>
+              <label>Session TTL (secs)<input id="cfg_admin_session_ttl" type="number" min="60" max="2592000" placeholder="86400"></label>
               <label>Query Log Path<input id="cfg_admin_qlog_path" type="text" placeholder="/var/log/nxdrop-queries.ndjson (optional)"></label>
               <label>Query Log Flush (secs)<input id="cfg_admin_qlog_flush_secs" type="number" min="0" max="86400" placeholder="60"></label>
               <label class="check-label"><input id="cfg_admin_qlog_compress" type="checkbox"><span>Compress Query Log (.zst)</span></label>

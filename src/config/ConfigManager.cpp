@@ -94,14 +94,20 @@ Result<ConfigSaveResult> ConfigManager::save(std::string_view toml_text) {
   }
 
   const std::scoped_lock lock(mu_);
-  bool preserved_auth_token = false;
+  bool preserved_secrets = false;
   if (next_cfg.admin.auth_token.empty() && !current_.admin.auth_token.empty()) {
     next_cfg.admin.auth_token = current_.admin.auth_token;
-    preserved_auth_token = true;
+    preserved_secrets = true;
+  }
+  if (next_cfg.admin.auth_username.empty() && next_cfg.admin.auth_password_hash.empty() &&
+      !current_.admin.auth_password_hash.empty()) {
+    next_cfg.admin.auth_username = current_.admin.auth_username;
+    next_cfg.admin.auth_password_hash = current_.admin.auth_password_hash;
+    preserved_secrets = true;
   }
 
   if (!config_path_.empty()) {
-    const std::string to_write = preserved_auth_token ? serialize_config_to_toml(next_cfg) : std::string(toml_text);
+    const std::string to_write = preserved_secrets ? serialize_config_to_toml(next_cfg) : std::string(toml_text);
     if (const auto st = save_config_to_file(config_path_, to_write); !st) {
       return std::unexpected(st.error());
     }

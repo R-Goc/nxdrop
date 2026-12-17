@@ -18,6 +18,7 @@ add_custom_command(
 add_library(nxdrop_core STATIC
     "${WEB_UI_GENERATED_HEADER}"
     admin/AdminServer.cpp
+    admin/PasswordHash.cpp
     common/FileUtil.cpp
     config/Config.cpp
     config/ConfigManager.cpp
@@ -66,6 +67,7 @@ target_link_libraries(nxdrop_core PUBLIC
     httplib::httplib
 )
 target_compile_definitions(nxdrop_core PRIVATE PCRE2_CODE_UNIT_WIDTH=8)
+target_compile_definitions(nxdrop_core PUBLIC CPPHTTPLIB_OPENSSL_SUPPORT)
 target_compile_definitions(nxdrop_core PUBLIC $<$<NOT:$<CONFIG:Release>>:NXDROP_ENABLE_SLAB_STATS=1>)
 
 if(Uring_FOUND)
