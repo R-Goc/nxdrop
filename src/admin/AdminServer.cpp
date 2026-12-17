@@ -627,9 +627,9 @@ void append_domain_counts_json(std::string &out, std::span<const std::pair<std::
     }
     const UpstreamHealthSnapshot &h = health[i];
     out += std::format(
-        R"({{"url":"{}","proto":"{}","ewma_us":{:.1f},"samples":{},"consecutive_failures":{},"healthy":{}}})",
+        R"({{"url":"{}","proto":"{}","ewma_us":{:.1f},"samples":{},"consecutive_failures":{},"healthy":{},"fallback":{}}})",
         escape_json_string(h.url), escape_json_string(h.proto), h.ewma_us, h.samples, h.consecutive_failures,
-        h.healthy ? "true" : "false");
+        h.healthy ? "true" : "false", h.fallback ? "true" : "false");
   }
   out.push_back(']');
   return out;

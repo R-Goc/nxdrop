@@ -651,11 +651,21 @@ TransportExchangeFn transport_exchange_fn(TransportProto proto) noexcept {
 }
 
 Result<std::vector<std::byte>> exchange_dns(const UpstreamEndpoint &endpoint, std::span<const std::byte> query_wire,
-                                            std::uint16_t expected_id, int timeout_ms) {
+                                            std::uint16_t expected_id, int timeout_ms,
+                                            std::span<const SocketAddr> bootstrap_servers) {
   const TransportExchangeFn fn = transport_exchange_fn(endpoint.proto);
   if (fn == nullptr) {
     return std::unexpected(
         Error{.code = ErrorCode::NotSupported, .sys_errno = 0, .message = "unsupported transport protocol"});
+  }
+  if (!endpoint.addr.valid() && !bootstrap_servers.empty()) {
+    auto addr_res = resolve_endpoint_addr(endpoint, bootstrap_servers, timeout_ms);
+    if (!addr_res) {
+      return std::unexpected(addr_res.error());
+    }
+    UpstreamEndpoint resolved = endpoint;
+    resolved.addr = *addr_res;
+    return fn(resolved, query_wire, expected_id, timeout_ms);
   }
   return fn(endpoint, query_wire, expected_id, timeout_ms);
 }

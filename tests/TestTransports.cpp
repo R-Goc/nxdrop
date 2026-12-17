@@ -797,3 +797,102 @@ TEST_CASE("EncryptedListener serves DNS responses larger than 4096 bytes over TC
     }
   }
 }
+
+TEST_CASE("ForwardingResolver falls back to fallback upstreams only when all primaries fail", "[resolver][fallback]") {
+  NXDROP_TU::MockUdpUpstream primary_up({198, 51, 100, 10});
+  NXDROP_TU::MockUdpUpstream fallback_up({198, 51, 100, 99});
+
+  auto resolver_res = ForwardingResolver::create(ForwardingResolverConfig{
+      .upstreams = {primary_up.addr},
+      .upstream_timeout_ms = 120,
+      .cache_config = DnsCacheConfig{.shard_count = 1, .max_entries_per_shard = 64},
+      .policy = UpstreamPolicy::Fastest,
+      .fallbacks = {fallback_up.addr},
+  });
+  REQUIRE(resolver_res.has_value());
+  auto resolver = std::move(*resolver_res);
+
+  // 1. Primary succeeds -> fallback must NOT be queried.
+  const auto q1 = NXDROP_TU::make_query(0xC001, "primary-ok.example.com");
+  const auto r1 = resolver->resolve(DnsQueryView{.wire = q1}).sync_wait();
+  REQUIRE(r1.has_value());
+  REQUIRE(std::to_integer<std::uint8_t>(r1->wire.back()) == 10);
+  CHECK(primary_up.hits.load() == 1);
+  CHECK(fallback_up.hits.load() == 0);
+
+  // Verify upstream_health exposes both primary and fallback with fallback flag.
+  const auto health1 = resolver->upstream_health();
+  REQUIRE(health1.size() == 2);
+  CHECK_FALSE(health1[0].fallback);
+  CHECK(health1[0].healthy);
+  CHECK(health1[1].fallback);
+  CHECK(health1[1].healthy);
+
+  // 2. Primary fails -> automatically falls back to fallback_up.
+  primary_up.drop_all.store(true);
+  const auto q2 = NXDROP_TU::make_query(0xC002, "fallback-used.example.com");
+  const auto r2 = resolver->resolve(DnsQueryView{.wire = q2}).sync_wait();
+  REQUIRE(r2.has_value());
+  REQUIRE(std::to_integer<std::uint8_t>(r2->wire.back()) == 99);
+  CHECK(fallback_up.hits.load() == 1);
+
+  const auto health2 = resolver->upstream_health();
+  REQUIRE(health2.size() == 2);
+  CHECK_FALSE(health2[0].healthy);
+  CHECK(health2[0].consecutive_failures >= 1);
+  CHECK(health2[1].fallback);
+  CHECK(health2[1].healthy);
+  CHECK(health2[1].samples == 1);
+
+  // 3. Primary recovers -> fallback is not queried again.
+  primary_up.drop_all.store(false);
+  const auto q3 = NXDROP_TU::make_query(0xC003, "primary-recovered.example.com");
+  const auto r3 = resolver->resolve(DnsQueryView{.wire = q3}).sync_wait();
+  REQUIRE(r3.has_value());
+  REQUIRE(std::to_integer<std::uint8_t>(r3->wire.back()) == 10);
+  CHECK(fallback_up.hits.load() == 1);
+}
+
+TEST_CASE("Bootstrap DNS resolves hostname-based upstreams via configured bootstrap servers",
+          "[transport][bootstrap]") {
+  // IP literal resolves directly without network I/O.
+  const auto literal_res = resolve_hostname_via_bootstrap("127.0.0.1", 853, {}, 100);
+  REQUIRE(literal_res.has_value());
+  REQUIRE(literal_res->size() == 1);
+  CHECK((*literal_res)[0].port() == 853);
+
+  // Mock bootstrap DNS server returns 127.0.0.1 for "upstream.test".
+  NXDROP_TU::MockUdpUpstream bootstrap_srv({127, 0, 0, 1});
+  NXDROP_TU::MockUdpUpstream mock_upstream({203, 0, 113, 42});
+
+  const std::string url = "udp://upstream.test:" + std::to_string(mock_upstream.addr.port());
+  const auto ep_res = parse_upstream_url(url);
+  REQUIRE(ep_res.has_value());
+  CHECK_FALSE(ep_res->addr.valid());
+  CHECK(ep_res->host == "upstream.test");
+
+  auto resolver_res = ForwardingResolver::create(ForwardingResolverConfig{
+      .upstreams = {*ep_res},
+      .upstream_timeout_ms = 1000,
+      .cache_config = DnsCacheConfig{.shard_count = 1, .max_entries_per_shard = 64},
+      .policy = UpstreamPolicy::Fastest,
+      .bootstrap_servers = {bootstrap_srv.addr},
+  });
+  REQUIRE(resolver_res.has_value());
+  auto resolver = std::move(*resolver_res);
+
+  const auto q1 = NXDROP_TU::make_query(0xD001, "app1.example.com");
+  const auto r1 = resolver->resolve(DnsQueryView{.wire = q1}).sync_wait();
+  REQUIRE(r1.has_value());
+  REQUIRE(std::to_integer<std::uint8_t>(r1->wire.back()) == 42);
+  CHECK(bootstrap_srv.hits.load() == 1);
+  CHECK(mock_upstream.hits.load() == 1);
+
+  // Second query reuses the cached bootstrap resolution without hitting bootstrap_srv again.
+  const auto q2 = NXDROP_TU::make_query(0xD002, "app2.example.com");
+  const auto r2 = resolver->resolve(DnsQueryView{.wire = q2}).sync_wait();
+  REQUIRE(r2.has_value());
+  REQUIRE(std::to_integer<std::uint8_t>(r2->wire.back()) == 42);
+  CHECK(bootstrap_srv.hits.load() == 1);
+  CHECK(mock_upstream.hits.load() == 2);
+}

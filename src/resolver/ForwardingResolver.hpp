@@ -30,6 +30,7 @@ struct UpstreamHealthSnapshot {
   std::uint64_t samples{0};
   std::uint32_t consecutive_failures{0};
   bool healthy{true};
+  bool fallback{false};
 };
 
 struct ForwardingResolverConfig {
@@ -39,6 +40,8 @@ struct ForwardingResolverConfig {
   UpstreamPolicy policy{UpstreamPolicy::Fastest};
   std::vector<ConditionalRule> conditional_rules{}; // NOLINT(readability-redundant-member-init)
   ConnectionPoolConfig connection_pool_config{};
+  std::vector<UpstreamEndpoint> fallbacks{};   // NOLINT(readability-redundant-member-init)
+  std::vector<SocketAddr> bootstrap_servers{}; // NOLINT(readability-redundant-member-init)
 };
 
 class ForwardingResolver {

@@ -1,13 +1,25 @@
 #include <transport/UpstreamEndpoint.hpp>
 
+#include <algorithm>
 #include <arpa/inet.h>
 #include <array>
+#include <atomic>
+#include <cctype>
+#include <cerrno>
 #include <charconv>
+#include <chrono>
 #include <cstring>
+#include <dns/DnsMessage.hpp>
+#include <mutex>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <string>
+#include <sys/socket.h>
+#include <unistd.h>
+#include <unordered_map>
 #include <utility>
+#include <vector>
 
 namespace nxdrop {
 namespace {
@@ -117,6 +129,285 @@ namespace NXDROP_TU {
     return std::unexpected(port_res.error());
   }
   return std::pair{host, *port_res};
+}
+
+using BootstrapClock = std::chrono::steady_clock;
+
+constexpr std::size_t kMaxBootstrapCacheEntries = 256;
+constexpr std::uint32_t kDefaultBootstrapTtlSecs = 60;
+constexpr std::uint32_t kMinBootstrapTtlSecs = 1;
+constexpr std::uint32_t kMaxBootstrapTtlSecs = 300;
+constexpr std::size_t kMaxBootstrapUdpPacketSize = 4096;
+
+struct BootstrapFdGuard {
+  int fd{-1};
+  explicit BootstrapFdGuard(int f) noexcept : fd(f) {}
+  ~BootstrapFdGuard() {
+    if (fd >= 0) {
+      ::close(fd);
+    }
+  }
+  BootstrapFdGuard(const BootstrapFdGuard &) = delete;
+  BootstrapFdGuard &operator=(const BootstrapFdGuard &) = delete;
+  BootstrapFdGuard(BootstrapFdGuard &&) = delete;
+  BootstrapFdGuard &operator=(BootstrapFdGuard &&) = delete;
+};
+
+struct BootstrapCacheEntry {
+  std::vector<std::string> ips;
+  BootstrapClock::time_point expires_at{};
+};
+
+struct BootstrapCache {
+  std::mutex mu;
+  std::unordered_map<std::string, BootstrapCacheEntry> entries;
+};
+
+[[nodiscard]] BootstrapCache &bootstrap_cache() {
+  static BootstrapCache cache;
+  return cache;
+}
+
+std::atomic<std::uint16_t> g_bootstrap_txid{0x4200U};
+
+[[nodiscard]] std::string make_bootstrap_cache_key(std::string_view host,
+                                                   std::span<const SocketAddr> bootstrap_servers) {
+  std::string key;
+  key.reserve(host.size() + 1U + (bootstrap_servers.size() * 24U));
+  for (const char c : host) {
+    key.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+  }
+  key.push_back('|');
+  for (const SocketAddr &srv : bootstrap_servers) {
+    key.append(socket_addr_ip_string(srv));
+    key.push_back(':');
+    key.append(std::to_string(srv.port()));
+    key.push_back(',');
+  }
+  return key;
+}
+
+[[nodiscard]] std::vector<SocketAddr> parse_ips_with_port(std::span<const std::string> ips, std::uint16_t port) {
+  std::vector<SocketAddr> out;
+  out.reserve(ips.size());
+  for (const std::string &ip : ips) {
+    if (auto parsed = SocketAddr::parse(ip, port); parsed.has_value()) {
+      out.push_back(*parsed);
+    }
+  }
+  return out;
+}
+
+[[nodiscard]] std::vector<SocketAddr> lookup_bootstrap_cache(const std::string &key, std::uint16_t port) {
+  auto &cache = bootstrap_cache();
+  const auto now = BootstrapClock::now();
+  const std::scoped_lock lock(cache.mu);
+  const auto it = cache.entries.find(key);
+  if (it == cache.entries.end()) {
+    return {};
+  }
+  if (now >= it->second.expires_at) {
+    cache.entries.erase(it);
+    return {};
+  }
+  return parse_ips_with_port(it->second.ips, port);
+}
+
+void store_bootstrap_cache(const std::string &key, std::vector<std::string> ips, std::uint32_t ttl_secs) {
+  const std::uint32_t clamped = std::clamp(ttl_secs, kMinBootstrapTtlSecs, kMaxBootstrapTtlSecs);
+  const auto now = BootstrapClock::now();
+  auto &cache = bootstrap_cache();
+  const std::scoped_lock lock(cache.mu);
+  if (cache.entries.size() >= kMaxBootstrapCacheEntries) {
+    std::erase_if(cache.entries, [now](const auto &kv) { return now >= kv.second.expires_at; });
+    if (cache.entries.size() >= kMaxBootstrapCacheEntries) {
+      cache.entries.clear();
+    }
+  }
+  cache.entries.insert_or_assign(
+      key, BootstrapCacheEntry{.ips = std::move(ips), .expires_at = now + std::chrono::seconds(clamped)});
+}
+
+[[nodiscard]] Result<std::vector<std::byte>> build_bootstrap_dns_query(std::string_view host, std::uint16_t qtype,
+                                                                       std::uint16_t txid) {
+  while (!host.empty() && host.back() == '.') {
+    host.remove_suffix(1);
+  }
+  if (host.empty() || host.size() > kMaxDnsNameLen) {
+    return std::unexpected(
+        Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "invalid hostname for bootstrap DNS"});
+  }
+
+  std::vector<std::byte> wire;
+  wire.reserve(kDnsHeaderSize + host.size() + 6U);
+
+  auto push_u16 = [&wire](std::uint16_t v) {
+    wire.push_back(static_cast<std::byte>((v >> 8U) & 0xFFU));
+    wire.push_back(static_cast<std::byte>(v & 0xFFU));
+  };
+
+  push_u16(txid);
+  push_u16(kDnsFlagRd);
+  push_u16(1U); // QDCOUNT
+  push_u16(0U); // ANCOUNT
+  push_u16(0U); // NSCOUNT
+  push_u16(0U); // ARCOUNT
+
+  std::size_t pos = 0;
+  while (pos < host.size()) {
+    const std::size_t dot = host.find('.', pos);
+    const std::size_t end = (dot == std::string_view::npos) ? host.size() : dot;
+    const std::size_t label_len = end - pos;
+    if (label_len == 0 || label_len > 63U) {
+      return std::unexpected(
+          Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "invalid DNS label in hostname"});
+    }
+    wire.push_back(static_cast<std::byte>(label_len));
+    for (std::size_t i = pos; i < end; ++i) {
+      wire.push_back(static_cast<std::byte>(static_cast<unsigned char>(host[i])));
+    }
+    pos = (dot == std::string_view::npos) ? host.size() : (dot + 1U);
+  }
+  wire.push_back(std::byte{0});
+  push_u16(qtype);
+  push_u16(kDnsClassIn);
+  return wire;
+}
+
+[[nodiscard]] Result<std::vector<std::byte>> exchange_bootstrap_udp(const SocketAddr &server,
+                                                                    std::span<const std::byte> query_wire,
+                                                                    std::uint16_t expected_id, int timeout_ms) {
+  const int raw_fd = ::socket(server.family(), SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+  if (raw_fd < 0) {
+    return std::unexpected(
+        Error{.code = ErrorCode::IoError, .sys_errno = errno, .message = "bootstrap UDP socket creation failed"});
+  }
+  const BootstrapFdGuard guard(raw_fd);
+
+  ssize_t sent = 0;
+  do {
+    sent = ::sendto(guard.fd, query_wire.data(), query_wire.size(), 0, server.raw(), server.len);
+  } while (sent < 0 && errno == EINTR);
+  if (sent < 0 || static_cast<std::size_t>(sent) != query_wire.size()) {
+    return std::unexpected(
+        Error{.code = ErrorCode::IoError, .sys_errno = errno, .message = "bootstrap UDP sendto failed"});
+  }
+
+  const int clamped_timeout = (timeout_ms > 0) ? timeout_ms : 2000;
+  const auto deadline = BootstrapClock::now() + std::chrono::milliseconds(clamped_timeout);
+  std::array<std::byte, kMaxBootstrapUdpPacketSize> recv_buf{};
+
+  while (true) {
+    const auto now = BootstrapClock::now();
+    if (now >= deadline) {
+      return std::unexpected(
+          Error{.code = ErrorCode::WouldBlock, .sys_errno = ETIMEDOUT, .message = "bootstrap DNS timeout"});
+    }
+    const auto rem_ms = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+    pollfd pfd{};
+    pfd.fd = guard.fd;
+    pfd.events = POLLIN;
+    const int rc = ::poll(&pfd, 1, rem_ms > 0 ? static_cast<int>(rem_ms) : 1);
+    if (rc < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      return std::unexpected(
+          Error{.code = ErrorCode::IoError, .sys_errno = errno, .message = "bootstrap UDP poll failed"});
+    }
+    if (rc == 0) {
+      return std::unexpected(
+          Error{.code = ErrorCode::WouldBlock, .sys_errno = ETIMEDOUT, .message = "bootstrap DNS timeout"});
+    }
+
+    ssize_t n = 0;
+    do {
+      n = ::recvfrom(guard.fd, recv_buf.data(), recv_buf.size(), 0, nullptr, nullptr);
+    } while (n < 0 && errno == EINTR);
+    if (n < 0) {
+      if (errno == EAGAIN || errno == EWOULDBLOCK) {
+        continue;
+      }
+      return std::unexpected(
+          Error{.code = ErrorCode::IoError, .sys_errno = errno, .message = "bootstrap UDP recvfrom failed"});
+    }
+
+    const auto resp_span = std::span<const std::byte>(recv_buf.data(), static_cast<std::size_t>(n));
+    DnsHeader hdr{};
+    if (!parse_dns_header(resp_span, hdr) || hdr.id != expected_id || (hdr.flags & kDnsFlagQr) == 0) {
+      continue;
+    }
+    return std::vector<std::byte>(resp_span.begin(), resp_span.end());
+  }
+}
+
+struct BootstrapAnswer {
+  std::vector<std::string> ips;
+  std::uint32_t ttl_secs{kDefaultBootstrapTtlSecs};
+};
+
+[[nodiscard]] Result<BootstrapAnswer> query_bootstrap_qtype(const SocketAddr &server, std::string_view host,
+                                                            std::uint16_t qtype, int timeout_ms) {
+  const std::uint16_t txid = g_bootstrap_txid.fetch_add(1U, std::memory_order_relaxed);
+  auto query = build_bootstrap_dns_query(host, qtype, txid);
+  if (!query) {
+    return std::unexpected(query.error());
+  }
+  auto resp = exchange_bootstrap_udp(server, *query, txid, timeout_ms);
+  if (!resp) {
+    return std::unexpected(resp.error());
+  }
+  DnsHeader hdr{};
+  if (!parse_dns_header(*resp, hdr) || (hdr.flags & kDnsRcodeMask) != kDnsRcodeNoError) {
+    return std::unexpected(
+        Error{.code = ErrorCode::IoError, .sys_errno = 0, .message = "bootstrap DNS returned error rcode"});
+  }
+  BootstrapAnswer ans{};
+  if (const auto st = extract_answer_ips(*resp, ans.ips); !st) {
+    return std::unexpected(st.error());
+  }
+  if (ans.ips.empty()) {
+    return std::unexpected(
+        Error{.code = ErrorCode::NotFound, .sys_errno = 0, .message = "bootstrap DNS returned no IP answers"});
+  }
+  if (const auto ttl = extract_min_ttl(*resp); ttl.has_value() && *ttl > 0) {
+    ans.ttl_secs = *ttl;
+  }
+  return ans;
+}
+
+[[nodiscard]] Result<std::vector<SocketAddr>> resolve_via_getaddrinfo(std::string_view host, std::uint16_t port) {
+  addrinfo hints{};
+  hints.ai_family = AF_UNSPEC;
+  hints.ai_socktype = SOCK_DGRAM;
+
+  const std::string host_str(host);
+  const std::string port_str = std::to_string(port);
+  addrinfo *res = nullptr;
+  if (::getaddrinfo(host_str.c_str(), port_str.c_str(), &hints, &res) != 0 || res == nullptr) {
+    return std::unexpected(
+        Error{.code = ErrorCode::IoError, .sys_errno = 0, .message = "getaddrinfo failed for upstream host"});
+  }
+
+  std::vector<SocketAddr> out;
+  for (const addrinfo *cur = res; cur != nullptr; cur = cur->ai_next) {
+    if (cur->ai_addr == nullptr || cur->ai_addrlen == 0 || cur->ai_addrlen > sizeof(sockaddr_storage)) {
+      continue;
+    }
+    if (cur->ai_family != AF_INET && cur->ai_family != AF_INET6) {
+      continue;
+    }
+    SocketAddr addr{};
+    std::memcpy(&addr.storage, cur->ai_addr, cur->ai_addrlen);
+    addr.len = cur->ai_addrlen;
+    out.push_back(addr);
+  }
+  ::freeaddrinfo(res);
+  if (out.empty()) {
+    return std::unexpected(
+        Error{.code = ErrorCode::IoError, .sys_errno = 0, .message = "getaddrinfo returned no usable addresses"});
+  }
+  return out;
 }
 
 } // namespace NXDROP_TU
@@ -235,7 +526,46 @@ std::string format_upstream_url(const UpstreamEndpoint &endpoint) {
   return out;
 }
 
-Result<SocketAddr> resolve_endpoint_addr(const UpstreamEndpoint &endpoint) {
+Result<std::vector<SocketAddr>> resolve_hostname_via_bootstrap(std::string_view host, std::uint16_t port,
+                                                               std::span<const SocketAddr> bootstrap_servers,
+                                                               int timeout_ms) {
+  if (host.empty() || port == 0) {
+    return std::unexpected(
+        Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "hostname or port is empty"});
+  }
+  if (auto parsed = SocketAddr::parse(host, port); parsed.has_value()) {
+    return std::vector<SocketAddr>{*parsed};
+  }
+
+  if (!bootstrap_servers.empty()) {
+    const std::string cache_key = NXDROP_TU::make_bootstrap_cache_key(host, bootstrap_servers);
+    if (auto cached = NXDROP_TU::lookup_bootstrap_cache(cache_key, port); !cached.empty()) {
+      return cached;
+    }
+
+    for (const SocketAddr &server : bootstrap_servers) {
+      if (!server.valid()) {
+        continue;
+      }
+      for (const std::uint16_t qtype : {kDnsTypeA, kDnsTypeAaaa}) {
+        auto ans = NXDROP_TU::query_bootstrap_qtype(server, host, qtype, timeout_ms);
+        if (!ans) {
+          continue;
+        }
+        auto addrs = NXDROP_TU::parse_ips_with_port(ans->ips, port);
+        if (!addrs.empty()) {
+          NXDROP_TU::store_bootstrap_cache(cache_key, std::move(ans->ips), ans->ttl_secs);
+          return addrs;
+        }
+      }
+    }
+  }
+
+  return NXDROP_TU::resolve_via_getaddrinfo(host, port);
+}
+
+Result<SocketAddr> resolve_endpoint_addr(const UpstreamEndpoint &endpoint,
+                                         std::span<const SocketAddr> bootstrap_servers, int timeout_ms) {
   if (endpoint.addr.valid()) {
     return endpoint.addr;
   }
@@ -243,29 +573,11 @@ Result<SocketAddr> resolve_endpoint_addr(const UpstreamEndpoint &endpoint) {
     return std::unexpected(
         Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "endpoint has neither addr nor host"});
   }
-  if (auto parsed = SocketAddr::parse(endpoint.host, endpoint.port); parsed.has_value()) {
-    return *parsed;
+  auto addrs = resolve_hostname_via_bootstrap(endpoint.host, endpoint.port, bootstrap_servers, timeout_ms);
+  if (!addrs) {
+    return std::unexpected(addrs.error());
   }
-
-  addrinfo hints{};
-  hints.ai_family = AF_UNSPEC;
-  hints.ai_socktype = (endpoint.proto == TransportProto::Udp || endpoint.proto == TransportProto::DoQ ||
-                       endpoint.proto == TransportProto::DoH3)
-                          ? SOCK_DGRAM
-                          : SOCK_STREAM;
-
-  const std::string port_str = std::to_string(endpoint.port);
-  addrinfo *res = nullptr;
-  if (::getaddrinfo(endpoint.host.c_str(), port_str.c_str(), &hints, &res) != 0 || res == nullptr) {
-    return std::unexpected(
-        Error{.code = ErrorCode::IoError, .sys_errno = 0, .message = "getaddrinfo failed for upstream host"});
-  }
-
-  SocketAddr out{};
-  std::memcpy(&out.storage, res->ai_addr, res->ai_addrlen);
-  out.len = res->ai_addrlen;
-  ::freeaddrinfo(res);
-  return out;
+  return addrs->front();
 }
 
 } // namespace nxdrop

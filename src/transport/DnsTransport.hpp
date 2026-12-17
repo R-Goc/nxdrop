@@ -19,7 +19,8 @@ void ensure_quic_crypto_init() noexcept;
 
 [[nodiscard]] Result<std::vector<std::byte>> exchange_dns(const UpstreamEndpoint &endpoint,
                                                           std::span<const std::byte> query_wire,
-                                                          std::uint16_t expected_id, int timeout_ms);
+                                                          std::uint16_t expected_id, int timeout_ms,
+                                                          std::span<const SocketAddr> bootstrap_servers = {});
 
 namespace detail {
 

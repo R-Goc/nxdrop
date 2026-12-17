@@ -75,6 +75,42 @@ namespace NXDROP_TU {
   return {};
 }
 
+[[nodiscard]] Status parse_upstream_endpoint_array(const toml::array &arr, std::string_view err_msg,
+                                                   std::vector<UpstreamEndpoint> &out) {
+  for (const toml::node &elem : arr) {
+    const auto url = elem.value<std::string>();
+    if (!url.has_value()) {
+      return std::unexpected(
+          Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = std::string(err_msg)});
+    }
+    auto ep = parse_upstream_url(*url);
+    if (!ep) {
+      return std::unexpected(ep.error());
+    }
+    out.push_back(std::move(*ep));
+  }
+  return {};
+}
+
+[[nodiscard]] Status parse_bootstrap_array(const toml::array &arr, std::vector<std::string> &out) {
+  for (const toml::node &elem : arr) {
+    const auto entry = elem.value<std::string>();
+    if (!entry.has_value()) {
+      return std::unexpected(Error{.code = ErrorCode::InvalidArgument,
+                                   .sys_errno = 0,
+                                   .message = "upstreams.bootstrap entries must be strings"});
+    }
+    auto addr = parse_host_port(*entry, 53);
+    if (!addr) {
+      return std::unexpected(Error{.code = ErrorCode::InvalidArgument,
+                                   .sys_errno = 0,
+                                   .message = "upstreams.bootstrap entry must be a valid IP or ip:port"});
+    }
+    out.push_back(*entry);
+  }
+  return {};
+}
+
 [[nodiscard]] Status parse_upstreams_table(const toml::table &tbl, UpstreamsConfig &out) {
   if (const auto v = tbl["policy"].value<std::string>(); v.has_value()) {
     const auto pol = parse_upstream_policy(*v);
@@ -92,18 +128,22 @@ namespace NXDROP_TU {
     out.timeout_ms = static_cast<int>(*v);
   }
   if (const toml::array *servers = tbl["servers"].as_array(); servers != nullptr) {
-    for (const toml::node &elem : *servers) {
-      const auto url = elem.value<std::string>();
-      if (!url.has_value()) {
-        return std::unexpected(Error{.code = ErrorCode::InvalidArgument,
-                                     .sys_errno = 0,
-                                     .message = "upstreams.servers entries must be strings"});
-      }
-      auto ep = parse_upstream_url(*url);
-      if (!ep) {
-        return std::unexpected(ep.error());
-      }
-      out.servers.push_back(std::move(*ep));
+    if (const auto st =
+            parse_upstream_endpoint_array(*servers, "upstreams.servers entries must be strings", out.servers);
+        !st) {
+      return st;
+    }
+  }
+  if (const toml::array *fallbacks = tbl["fallbacks"].as_array(); fallbacks != nullptr) {
+    if (const auto st =
+            parse_upstream_endpoint_array(*fallbacks, "upstreams.fallbacks entries must be strings", out.fallbacks);
+        !st) {
+      return st;
+    }
+  }
+  if (const toml::array *bootstrap = tbl["bootstrap"].as_array(); bootstrap != nullptr) {
+    if (const auto st = parse_bootstrap_array(*bootstrap, out.bootstrap); !st) {
+      return st;
     }
   }
   if (const toml::array *conds = tbl["conditional"].as_array(); conds != nullptr) {
@@ -123,18 +163,10 @@ namespace NXDROP_TU {
       }
       ConditionalRule rule;
       rule.domain_suffix = *domain;
-      for (const toml::node &sn : *cservers) {
-        const auto url = sn.value<std::string>();
-        if (!url.has_value()) {
-          return std::unexpected(Error{.code = ErrorCode::InvalidArgument,
-                                       .sys_errno = 0,
-                                       .message = "conditional servers entries must be strings"});
-        }
-        auto ep = parse_upstream_url(*url);
-        if (!ep) {
-          return std::unexpected(ep.error());
-        }
-        rule.upstreams.push_back(std::move(*ep));
+      if (const auto st =
+              parse_upstream_endpoint_array(*cservers, "conditional servers entries must be strings", rule.upstreams);
+          !st) {
+        return st;
       }
       out.conditional.push_back(std::move(rule));
     }
@@ -516,6 +548,12 @@ namespace NXDROP_TU {
   out += std::format("policy = {}\n", toml_quote_string(upstream_policy_name(cfg.upstreams.policy)));
   out += std::format("timeout_ms = {}\n", cfg.upstreams.timeout_ms);
   out += std::format("servers = {}\n", format_toml_endpoint_array(cfg.upstreams.servers));
+  if (!cfg.upstreams.fallbacks.empty()) {
+    out += std::format("fallbacks = {}\n", format_toml_endpoint_array(cfg.upstreams.fallbacks));
+  }
+  if (!cfg.upstreams.bootstrap.empty()) {
+    out += std::format("bootstrap = {}\n", format_toml_string_array(cfg.upstreams.bootstrap));
+  }
   for (const ConditionalRule &rule : cfg.upstreams.conditional) {
     out += "\n[[upstreams.conditional]]\n";
     out += std::format("domain = {}\n", toml_quote_string(rule.domain_suffix));
@@ -871,14 +909,16 @@ std::string format_config_json(const NxdropConfig &cfg, std::string_view config_
   const std::string redacted_toml = NXDROP_TU::serialize_config_to_toml_impl(cfg, true);
 
   return std::format(
-      R"({{"config_path":"{}","writable":{},"server":{{"listen_udp":"{}","workers":{},"reuse_port":{},"block_mode":"{}","tls_cert":"{}","tls_key":"{}","listen_tcp":"{}","listen_dot":"{}","listen_doh":"{}","listen_doq":"{}","listen_doh3":"{}"}},"upstreams":{{"policy":"{}","timeout_ms":{},"servers":{},"conditional":{}}},"cache":{{"shard_count":{},"max_entries_per_shard":{},"stale_grace_secs":{},"stale_reply_ttl_secs":{},"min_ttl_secs":{},"max_ttl_secs":{},"optimistic":{},"optimistic_max_age_secs":{}}},"rules":{{"update_interval_secs":{},"lists_dir":"{}","dhcp_leases_path":"{}","custom_rules":{},"lists":{}}},"clients":{},"admin":{{"enabled":{},"listen":"{}","auth_token_set":{},"auth_username":"{}","auth_password_configured":{},"tls_cert":"{}","tls_key":"{}","session_ttl_secs":{},"query_log_path":"{}","query_log_flush_secs":{},"query_log_compress":{},"query_log_max_bytes":{},"query_log_retention_days":{}}},"toml":"{}"}})",
+      R"({{"config_path":"{}","writable":{},"server":{{"listen_udp":"{}","workers":{},"reuse_port":{},"block_mode":"{}","tls_cert":"{}","tls_key":"{}","listen_tcp":"{}","listen_dot":"{}","listen_doh":"{}","listen_doq":"{}","listen_doh3":"{}"}},"upstreams":{{"policy":"{}","timeout_ms":{},"servers":{},"fallbacks":{},"bootstrap":{},"conditional":{}}},"cache":{{"shard_count":{},"max_entries_per_shard":{},"stale_grace_secs":{},"stale_reply_ttl_secs":{},"min_ttl_secs":{},"max_ttl_secs":{},"optimistic":{},"optimistic_max_age_secs":{}}},"rules":{{"update_interval_secs":{},"lists_dir":"{}","dhcp_leases_path":"{}","custom_rules":{},"lists":{}}},"clients":{},"admin":{{"enabled":{},"listen":"{}","auth_token_set":{},"auth_username":"{}","auth_password_configured":{},"tls_cert":"{}","tls_key":"{}","session_ttl_secs":{},"query_log_path":"{}","query_log_flush_secs":{},"query_log_compress":{},"query_log_max_bytes":{},"query_log_retention_days":{}}},"toml":"{}"}})",
       escape_json_string(config_path), writable ? "true" : "false", escape_json_string(cfg.server.listen_udp),
       cfg.server.workers, cfg.server.reuse_port ? "true" : "false", block_mode_name(cfg.server.block_mode),
       escape_json_string(cfg.server.tls_cert), escape_json_string(cfg.server.tls_key),
       escape_json_string(cfg.server.listen_tcp), escape_json_string(cfg.server.listen_dot),
       escape_json_string(cfg.server.listen_doh), escape_json_string(cfg.server.listen_doq),
       escape_json_string(cfg.server.listen_doh3), upstream_policy_name(cfg.upstreams.policy), cfg.upstreams.timeout_ms,
-      NXDROP_TU::format_json_endpoint_array(cfg.upstreams.servers), cond_json, cfg.cache.shard_count,
+      NXDROP_TU::format_json_endpoint_array(cfg.upstreams.servers),
+      NXDROP_TU::format_json_endpoint_array(cfg.upstreams.fallbacks),
+      NXDROP_TU::format_json_string_array(cfg.upstreams.bootstrap), cond_json, cfg.cache.shard_count,
       cfg.cache.max_entries_per_shard, cfg.cache.stale_grace_secs, cfg.cache.stale_reply_ttl_secs,
       cfg.cache.min_ttl_secs, cfg.cache.max_ttl_secs, cfg.cache.optimistic ? "true" : "false",
       cfg.cache.optimistic_max_age_secs, cfg.rules.update_interval_secs, escape_json_string(cfg.rules.lists_dir),
