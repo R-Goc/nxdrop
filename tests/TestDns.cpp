@@ -293,6 +293,104 @@ TEST_CASE("DnsMessage synthesizes NullIp, NxDomain, and Refused responses with A
   }
 }
 
+TEST_CASE("DnsMessage synthesizes CustomIp responses and custom blocked TTL with AD=0", "[dns][codec]") {
+  std::array<std::byte, 512> out{};
+
+  SECTION("CustomIp returns configured IPv4 and custom TTL for A") {
+    const auto qwire = NXDROP_TU::make_query(0x5555, "ads.example.com", kDnsTypeA, true, true);
+    DnsQuestion q{};
+    REQUIRE(parse_dns_query(qwire, q).has_value());
+
+    const BlockResponseConfig cfg{
+        .mode = BlockMode::CustomIp,
+        .custom_ipv4 = "192.0.2.42",
+        .custom_ipv6 = "2001:db8::42",
+        .ttl_secs = 123,
+    };
+    const auto built = build_blocked_response(qwire, q, cfg, out);
+    REQUIRE(built.has_value());
+    const auto resp = std::span<const std::byte>(out.data(), *built);
+
+    DnsHeader hdr{};
+    REQUIRE(parse_dns_header(resp, hdr).has_value());
+    REQUIRE(hdr.id == 0x5555);
+    REQUIRE((hdr.flags & kDnsFlagAd) == 0);
+    REQUIRE((hdr.flags & kDnsRcodeMask) == kDnsRcodeNoError);
+    REQUIRE(hdr.ancount == 1);
+
+    const auto ttl = extract_min_ttl(resp);
+    REQUIRE(ttl.has_value());
+    REQUIRE(*ttl == 123);
+
+    std::vector<std::string> ips;
+    REQUIRE(extract_answer_ips(resp, ips).has_value());
+    REQUIRE(ips.size() == 1);
+    REQUIRE(ips[0] == "192.0.2.42");
+  }
+
+  SECTION("CustomIp returns configured IPv6 and custom TTL for AAAA") {
+    const auto qwire = NXDROP_TU::make_query(0x6666, "ads.example.com", kDnsTypeAaaa);
+    DnsQuestion q{};
+    REQUIRE(parse_dns_query(qwire, q).has_value());
+
+    const BlockResponseConfig cfg{
+        .mode = BlockMode::CustomIp,
+        .custom_ipv4 = "192.0.2.42",
+        .custom_ipv6 = "2001:db8::42",
+        .ttl_secs = 321,
+    };
+    const auto built = build_blocked_response(qwire, q, cfg, out);
+    REQUIRE(built.has_value());
+    const auto resp = std::span<const std::byte>(out.data(), *built);
+
+    DnsHeader hdr{};
+    REQUIRE(parse_dns_header(resp, hdr).has_value());
+    REQUIRE((hdr.flags & kDnsFlagAd) == 0);
+    REQUIRE((hdr.flags & kDnsRcodeMask) == kDnsRcodeNoError);
+    REQUIRE(hdr.ancount == 1);
+
+    const auto ttl = extract_min_ttl(resp);
+    REQUIRE(ttl.has_value());
+    REQUIRE(*ttl == 321);
+
+    std::vector<std::string> ips;
+    REQUIRE(extract_answer_ips(resp, ips).has_value());
+    REQUIRE(ips.size() == 1);
+    REQUIRE(ips[0] == "2001:db8::42");
+  }
+
+  SECTION("CustomIp returns NODATA when matching family IP is absent or qtype is non-address") {
+    const BlockResponseConfig cfg{
+        .mode = BlockMode::CustomIp,
+        .custom_ipv4 = "192.0.2.42",
+        .custom_ipv6 = "",
+        .ttl_secs = 90,
+    };
+
+    const auto aaaa_wire = NXDROP_TU::make_query(0x7777, "ads.example.com", kDnsTypeAaaa);
+    DnsQuestion aaaa_q{};
+    REQUIRE(parse_dns_query(aaaa_wire, aaaa_q).has_value());
+    const auto aaaa_built = build_blocked_response(aaaa_wire, aaaa_q, cfg, out);
+    REQUIRE(aaaa_built.has_value());
+    DnsHeader aaaa_hdr{};
+    REQUIRE(parse_dns_header(std::span<const std::byte>(out.data(), *aaaa_built), aaaa_hdr).has_value());
+    REQUIRE((aaaa_hdr.flags & kDnsFlagAd) == 0);
+    REQUIRE((aaaa_hdr.flags & kDnsRcodeMask) == kDnsRcodeNoError);
+    REQUIRE(aaaa_hdr.ancount == 0);
+
+    const auto txt_wire = NXDROP_TU::make_query(0x7778, "ads.example.com", kDnsTypeTxt);
+    DnsQuestion txt_q{};
+    REQUIRE(parse_dns_query(txt_wire, txt_q).has_value());
+    const auto txt_built = build_blocked_response(txt_wire, txt_q, cfg, out);
+    REQUIRE(txt_built.has_value());
+    DnsHeader txt_hdr{};
+    REQUIRE(parse_dns_header(std::span<const std::byte>(out.data(), *txt_built), txt_hdr).has_value());
+    REQUIRE((txt_hdr.flags & kDnsFlagAd) == 0);
+    REQUIRE((txt_hdr.flags & kDnsRcodeMask) == kDnsRcodeNoError);
+    REQUIRE(txt_hdr.ancount == 0);
+  }
+}
+
 TEST_CASE("DnsMessage extracts min TTL, rewrites TXID/TTL preserving OPT RR, and extracts CNAMEs", "[dns][codec]") {
   auto resp = NXDROP_TU::make_a_response(0x0102, "example.com", 300, {93, 184, 216, 34}, true, true);
 
@@ -1197,6 +1295,215 @@ TEST_CASE("End-to-end DnsServer optimistic background refresh serves stale insta
   upstream_stop.store(true, std::memory_order_relaxed);
   upstream_thread.join();
   ::close(upstream_fd);
+}
+
+TEST_CASE("DnsServer CustomIp block mode and custom TTL over UDP", "[dns][server]") {
+  const auto lo_zero = SocketAddr::parse("127.0.0.1", 0);
+  REQUIRE(lo_zero.has_value());
+
+  RuleStore rule_store;
+  RuleCompiler compiler;
+  compiler.add_list("||custom-block.example^\n", 0);
+  rule_store.publish(compiler.build(1));
+
+  ResolverBackend dummy_resolver{};
+  dummy_resolver.resolve = [](void *, DnsQueryView q) -> Task<Result<DnsResponse>> {
+    DnsQuestion parsed{};
+    if (!parse_dns_query(q.wire, parsed)) {
+      co_return std::unexpected(Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "bad query"});
+    }
+    co_return DnsResponse{
+        .wire = NXDROP_TU::make_a_response(parsed.id, parsed.qname(), 60, {203, 0, 113, 5}, false, false),
+        .from_cache = false,
+        .stale_hit = false,
+        .needs_refresh = false,
+    };
+  };
+
+  auto server_res = DnsServer::create(
+      DnsServerConfig{
+          .bind_addr = *lo_zero,
+          .reuse_port = false,
+          .block_mode = BlockMode::CustomIp,
+          .io_config = IoBackendConfig{.sq_entries = 64, .cq_entries = 128, .prefer_io_uring = false},
+          .block_ipv4 = "192.0.2.77",
+          .block_ipv6 = "2001:db8::77",
+          .blocked_response_ttl = 321,
+      },
+      dummy_resolver, &rule_store);
+  REQUIRE(server_res.has_value());
+  auto server = std::move(*server_res);
+  const SocketAddr server_addr = server->bound_addr();
+
+  std::thread server_thread([&] { server->run(); });
+
+  const auto a_resp =
+      NXDROP_TU::udp_exchange(server_addr, NXDROP_TU::make_query(0x6101, "custom-block.example", kDnsTypeA));
+  REQUIRE(!a_resp.empty());
+  DnsHeader a_hdr{};
+  REQUIRE(parse_dns_header(a_resp, a_hdr).has_value());
+  REQUIRE((a_hdr.flags & kDnsFlagAd) == 0);
+  REQUIRE((a_hdr.flags & kDnsRcodeMask) == kDnsRcodeNoError);
+  REQUIRE(a_hdr.ancount == 1);
+  const auto a_ttl = extract_min_ttl(a_resp);
+  REQUIRE(a_ttl.has_value());
+  REQUIRE(*a_ttl == 321);
+  std::vector<std::string> a_ips;
+  REQUIRE(extract_answer_ips(a_resp, a_ips).has_value());
+  REQUIRE(a_ips == std::vector<std::string>{"192.0.2.77"});
+
+  const auto aaaa_resp =
+      NXDROP_TU::udp_exchange(server_addr, NXDROP_TU::make_query(0x6102, "custom-block.example", kDnsTypeAaaa));
+  REQUIRE(!aaaa_resp.empty());
+  DnsHeader aaaa_hdr{};
+  REQUIRE(parse_dns_header(aaaa_resp, aaaa_hdr).has_value());
+  REQUIRE((aaaa_hdr.flags & kDnsFlagAd) == 0);
+  REQUIRE((aaaa_hdr.flags & kDnsRcodeMask) == kDnsRcodeNoError);
+  REQUIRE(aaaa_hdr.ancount == 1);
+  const auto aaaa_ttl = extract_min_ttl(aaaa_resp);
+  REQUIRE(aaaa_ttl.has_value());
+  REQUIRE(*aaaa_ttl == 321);
+  std::vector<std::string> aaaa_ips;
+  REQUIRE(extract_answer_ips(aaaa_resp, aaaa_ips).has_value());
+  REQUIRE(aaaa_ips == std::vector<std::string>{"2001:db8::77"});
+
+  server->stop();
+  server_thread.join();
+}
+
+TEST_CASE("DnsServer per-client ratelimit_qps refuses excess queries while isolating other clients", "[dns][server]") {
+  const auto lo_zero = SocketAddr::parse("127.0.0.1", 0);
+  REQUIRE(lo_zero.has_value());
+
+  ResolverBackend ok_resolver{};
+  ok_resolver.resolve = [](void *, DnsQueryView q) -> Task<Result<DnsResponse>> {
+    DnsQuestion parsed{};
+    if (!parse_dns_query(q.wire, parsed)) {
+      co_return std::unexpected(Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "bad query"});
+    }
+    co_return DnsResponse{
+        .wire = NXDROP_TU::make_a_response(parsed.id, parsed.qname(), 60, {203, 0, 113, 9}, false, false),
+        .from_cache = false,
+        .stale_hit = false,
+        .needs_refresh = false,
+    };
+  };
+
+  auto server_res = DnsServer::create(
+      DnsServerConfig{
+          .bind_addr = *lo_zero,
+          .reuse_port = false,
+          .block_mode = BlockMode::NullIp,
+          .io_config = IoBackendConfig{.sq_entries = 64, .cq_entries = 128, .prefer_io_uring = false},
+          .ratelimit_qps = 2,
+      },
+      ok_resolver, nullptr);
+  REQUIRE(server_res.has_value());
+  auto server = std::move(*server_res);
+
+  const auto client_a = SocketAddr::parse("192.0.2.10", 50001);
+  const auto client_b = SocketAddr::parse("192.0.2.20", 50002);
+  REQUIRE(client_a.has_value());
+  REQUIRE(client_b.has_value());
+
+  const auto query_rcode = [&](const SocketAddr &peer, std::uint16_t id) -> std::uint16_t {
+    const auto qwire = NXDROP_TU::make_query(id, "ok.example", kDnsTypeA);
+    std::array<std::byte, 512> resp_buf{};
+    const auto res = server->process_query(qwire, peer, resp_buf);
+    REQUIRE(res.has_value());
+    DnsHeader hdr{};
+    REQUIRE(parse_dns_header(std::span<const std::byte>(resp_buf.data(), *res), hdr).has_value());
+    if ((hdr.flags & kDnsRcodeMask) == kDnsRcodeRefused) {
+      REQUIRE((hdr.flags & kDnsFlagAd) == 0);
+      REQUIRE(hdr.ancount == 0);
+    }
+    return static_cast<std::uint16_t>(hdr.flags & kDnsRcodeMask);
+  };
+
+  // Client A uses up its burst of 2, then 3rd query is REFUSED.
+  REQUIRE(query_rcode(*client_a, 0x7001) == kDnsRcodeNoError);
+  REQUIRE(query_rcode(*client_a, 0x7002) == kDnsRcodeNoError);
+  REQUIRE(query_rcode(*client_a, 0x7003) == kDnsRcodeRefused);
+
+  // Client B has its own bucket and is unaffected.
+  REQUIRE(query_rcode(*client_b, 0x7004) == kDnsRcodeNoError);
+  REQUIRE(query_rcode(*client_b, 0x7005) == kDnsRcodeNoError);
+  REQUIRE(query_rcode(*client_b, 0x7006) == kDnsRcodeRefused);
+}
+
+TEST_CASE("DnsServer enforces allowed_clients, disallowed_clients, and disallowed_domains", "[dns][server]") {
+  const auto lo_zero = SocketAddr::parse("127.0.0.1", 0);
+  REQUIRE(lo_zero.has_value());
+
+  ResolverBackend ok_resolver{};
+  ok_resolver.resolve = [](void *, DnsQueryView q) -> Task<Result<DnsResponse>> {
+    DnsQuestion parsed{};
+    if (!parse_dns_query(q.wire, parsed)) {
+      co_return std::unexpected(Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "bad query"});
+    }
+    co_return DnsResponse{
+        .wire = NXDROP_TU::make_a_response(parsed.id, parsed.qname(), 60, {203, 0, 113, 10}, false, false),
+        .from_cache = false,
+        .stale_hit = false,
+        .needs_refresh = false,
+    };
+  };
+
+  auto server_res = DnsServer::create(
+      DnsServerConfig{
+          .bind_addr = *lo_zero,
+          .reuse_port = false,
+          .block_mode = BlockMode::NullIp,
+          .io_config = IoBackendConfig{.sq_entries = 64, .cq_entries = 128, .prefer_io_uring = false},
+          .allowed_clients = {"10.0.0.0/24", "127.0.0.1"},
+          .disallowed_clients = {"10.0.0.99"},
+          .disallowed_domains = {"Secret.Internal."},
+      },
+      ok_resolver, nullptr);
+  REQUIRE(server_res.has_value());
+  auto server = std::move(*server_res);
+
+  const auto check_query = [&](std::string_view peer_ip, std::string_view qname, std::uint16_t expected_rcode) {
+    const auto peer = SocketAddr::parse(peer_ip, 51234);
+    REQUIRE(peer.has_value());
+    const auto qwire = NXDROP_TU::make_query(0x7100, qname, kDnsTypeA);
+    std::array<std::byte, 512> resp_buf{};
+    const auto res = server->process_query(qwire, *peer, resp_buf);
+    REQUIRE(res.has_value());
+    DnsHeader hdr{};
+    REQUIRE(parse_dns_header(std::span<const std::byte>(resp_buf.data(), *res), hdr).has_value());
+    REQUIRE((hdr.flags & kDnsRcodeMask) == expected_rcode);
+    if (expected_rcode == kDnsRcodeRefused) {
+      REQUIRE((hdr.flags & kDnsFlagAd) == 0);
+      REQUIRE(hdr.ancount == 0);
+    }
+  };
+
+  // Allowed subnet passes for normal domain.
+  check_query("10.0.0.42", "ok.example", kDnsRcodeNoError);
+  // Explicitly disallowed IP inside allowed subnet is refused.
+  check_query("10.0.0.99", "ok.example", kDnsRcodeRefused);
+  // IP outside allowed_clients is refused.
+  check_query("192.0.2.5", "ok.example", kDnsRcodeRefused);
+  // Disallowed domain (exact and subdomain) is refused even for allowed client.
+  check_query("10.0.0.42", "secret.internal", kDnsRcodeRefused);
+  check_query("10.0.0.42", "api.secret.internal", kDnsRcodeRefused);
+  // Non-matching domain sharing suffix characters without dot boundary passes.
+  check_query("10.0.0.42", "mysecret.internal", kDnsRcodeNoError);
+
+  // Verify UDP path also refuses disallowed domains.
+  const SocketAddr server_addr = server->bound_addr();
+  std::thread server_thread([&] { server->run(); });
+  const auto udp_refused =
+      NXDROP_TU::udp_exchange(server_addr, NXDROP_TU::make_query(0x7101, "sub.secret.internal", kDnsTypeA));
+  REQUIRE(!udp_refused.empty());
+  DnsHeader udp_hdr{};
+  REQUIRE(parse_dns_header(udp_refused, udp_hdr).has_value());
+  REQUIRE((udp_hdr.flags & kDnsRcodeMask) == kDnsRcodeRefused);
+  REQUIRE((udp_hdr.flags & kDnsFlagAd) == 0);
+
+  server->stop();
+  server_thread.join();
 }
 
 TEST_CASE("End-to-end DnsServer respects ProtectionController timed, indefinite, and resumed states",

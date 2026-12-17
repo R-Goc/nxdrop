@@ -690,6 +690,11 @@ Status parse_dns_query(std::span<const std::byte> wire, DnsQuestion &out) noexce
 
 Result<std::size_t> build_blocked_response(std::span<const std::byte> query_wire, const DnsQuestion &q, BlockMode mode,
                                            std::span<std::byte> out) noexcept {
+  return build_blocked_response(query_wire, q, BlockResponseConfig{.mode = mode}, out);
+}
+
+Result<std::size_t> build_blocked_response(std::span<const std::byte> query_wire, const DnsQuestion &q,
+                                           const BlockResponseConfig &cfg, std::span<std::byte> out) noexcept {
   if (q.question_end_offset < kDnsHeaderSize || q.question_end_offset > query_wire.size()) {
     return std::unexpected(
         Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "invalid question_end_offset"});
@@ -699,18 +704,34 @@ Result<std::size_t> build_blocked_response(std::span<const std::byte> query_wire
   std::size_t answer_len = 0;
   std::uint16_t ancount = 0;
   std::uint16_t rcode = kDnsRcodeNoError;
+  std::uint16_t rdlen = 0;
+  std::array<std::byte, 16> rdata{};
 
-  if (mode == BlockMode::NullIp) {
+  if (cfg.mode == BlockMode::NullIp) {
     if (q.qclass == kDnsClassIn && q.qtype == kDnsTypeA) {
       answer_len = 16; // 2-byte ptr + 10-byte RR hdr + 4-byte IPv4
       ancount = 1;
+      rdlen = 4;
     } else if (q.qclass == kDnsClassIn && q.qtype == kDnsTypeAaaa) {
       answer_len = 28; // 2-byte ptr + 10-byte RR hdr + 16-byte IPv6
       ancount = 1;
+      rdlen = 16;
     }
-  } else if (mode == BlockMode::NxDomain) {
+  } else if (cfg.mode == BlockMode::CustomIp) {
+    if (q.qclass == kDnsClassIn && q.qtype == kDnsTypeA && !cfg.custom_ipv4.empty() &&
+        ::inet_pton(AF_INET, cfg.custom_ipv4.c_str(), rdata.data()) == 1) {
+      answer_len = 16;
+      ancount = 1;
+      rdlen = 4;
+    } else if (q.qclass == kDnsClassIn && q.qtype == kDnsTypeAaaa && !cfg.custom_ipv6.empty() &&
+               ::inet_pton(AF_INET6, cfg.custom_ipv6.c_str(), rdata.data()) == 1) {
+      answer_len = 28;
+      ancount = 1;
+      rdlen = 16;
+    }
+  } else if (cfg.mode == BlockMode::NxDomain) {
     rcode = kDnsRcodeNxDomain;
-  } else if (mode == BlockMode::Refused) {
+  } else if (cfg.mode == BlockMode::Refused) {
     rcode = kDnsRcodeRefused;
   }
 
@@ -735,13 +756,12 @@ Result<std::size_t> build_blocked_response(std::span<const std::byte> query_wire
   NXDROP_TU::write_u16_be(out, 10, 0);
 
   if (ancount == 1) {
-    const std::uint16_t rdlen = (q.qtype == kDnsTypeA) ? 4U : 16U;
     NXDROP_TU::write_u16_be(out, base_len, 0xC00CU); // pointer to QNAME at offset 12
     NXDROP_TU::write_u16_be(out, base_len + 2, q.qtype);
     NXDROP_TU::write_u16_be(out, base_len + 4, kDnsClassIn);
-    NXDROP_TU::write_u32_be(out, base_len + 6, kDefaultBlockedTtl);
+    NXDROP_TU::write_u32_be(out, base_len + 6, cfg.ttl_secs);
     NXDROP_TU::write_u16_be(out, base_len + 10, rdlen);
-    std::memset(out.data() + base_len + 12, 0, rdlen);
+    std::memcpy(out.data() + base_len + 12, rdata.data(), rdlen);
   }
 
   return total_len;

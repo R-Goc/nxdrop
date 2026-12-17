@@ -21,6 +21,13 @@ struct ServerConfig {
   std::uint32_t workers{0};
   bool reuse_port{true};
   BlockMode block_mode{BlockMode::NullIp};
+  std::string block_ipv4;
+  std::string block_ipv6;
+  std::uint32_t blocked_response_ttl{kDefaultBlockedTtl};
+  std::uint32_t ratelimit_qps{0};
+  std::vector<std::string> allowed_clients;
+  std::vector<std::string> disallowed_clients;
+  std::vector<std::string> disallowed_domains;
   std::string tls_cert;
   std::string tls_key;
   std::string listen_tcp;
@@ -128,6 +135,8 @@ struct NxdropConfig {
     return "nxdomain";
   case BlockMode::Refused:
     return "refused";
+  case BlockMode::CustomIp:
+    return "custom_ip";
   }
   return "null_ip";
 }

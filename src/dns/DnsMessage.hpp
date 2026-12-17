@@ -54,6 +54,16 @@ enum class BlockMode : std::uint8_t {
   NullIp = 0,
   NxDomain,
   Refused,
+  CustomIp,
+};
+
+struct BlockResponseConfig {
+  BlockMode mode{BlockMode::NullIp};
+  std::string custom_ipv4{}; // NOLINT(readability-redundant-member-init)
+  std::string custom_ipv6{}; // NOLINT(readability-redundant-member-init)
+  std::uint32_t ttl_secs{kDefaultBlockedTtl};
+
+  bool operator==(const BlockResponseConfig &) const = default;
 };
 
 struct DnsRewriteSpec {
@@ -94,6 +104,10 @@ struct DnsQuestion {
 
 [[nodiscard]] Result<std::size_t> build_blocked_response(std::span<const std::byte> query_wire, const DnsQuestion &q,
                                                          BlockMode mode, std::span<std::byte> out) noexcept;
+
+[[nodiscard]] Result<std::size_t> build_blocked_response(std::span<const std::byte> query_wire, const DnsQuestion &q,
+                                                         const BlockResponseConfig &cfg,
+                                                         std::span<std::byte> out) noexcept;
 
 [[nodiscard]] Result<std::size_t> build_rewrite_response(std::span<const std::byte> query_wire, const DnsQuestion &q,
                                                          const DnsRewriteSpec &spec, std::span<std::byte> out) noexcept;

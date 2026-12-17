@@ -20,7 +20,14 @@ listen_udp = "0.0.0.0:53"
 listen_tcp = "0.0.0.0:53"
 workers = 0                # 0 = auto-detect CPU cores
 reuse_port = true
-block_mode = "null_ip"     # null_ip | nxdomain | refused
+block_mode = "null_ip"     # null_ip | nxdomain | refused | custom_ip
+# block_ipv4 = "192.168.1.1"
+# block_ipv6 = "fd00::1"
+blocked_response_ttl = 60  # 0..86400 seconds for synthesized blocked answers
+ratelimit_qps = 0          # 0 = disabled; per-client queries/sec limit
+# allowed_clients = ["192.168.1.0/24", "fd00::/8"]
+# disallowed_clients = ["192.168.1.99"]
+# disallowed_domains = ["internal.invalid"]
 # tls_cert = "/etc/nxdrop/cert.pem"
 # tls_key = "/etc/nxdrop/key.pem"
 # listen_dot = "0.0.0.0:853"

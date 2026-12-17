@@ -4,6 +4,7 @@
 #include <arpa/inet.h>
 #include <array>
 #include <bit>
+#include <cctype>
 #include <cerrno>
 #include <chrono>
 #include <cstring>
@@ -145,8 +146,122 @@ void record_query_obs(const DnsServerConfig &cfg, std::chrono::steady_clock::tim
   return resp.stale_hit ? CacheLookupStatus::StaleHit : CacheLookupStatus::Hit;
 }
 
+[[nodiscard]] std::string normalize_domain_entry(std::string_view s) {
+  while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front())) != 0) {
+    s.remove_prefix(1);
+  }
+  while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back())) != 0) {
+    s.remove_suffix(1);
+  }
+  while (!s.empty() && s.back() == '.') {
+    s.remove_suffix(1);
+  }
+  std::string out;
+  out.reserve(s.size());
+  for (const char c : s) {
+    out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+  }
+  return out;
+}
+
+[[nodiscard]] bool matches_domain_suffix(std::string_view qname, std::string_view suffix) noexcept {
+  while (!qname.empty() && qname.back() == '.') {
+    qname.remove_suffix(1);
+  }
+  if (qname.size() == suffix.size()) {
+    return qname == suffix;
+  }
+  if (qname.size() > suffix.size() && qname.ends_with(suffix)) {
+    return qname[qname.size() - suffix.size() - 1] == '.';
+  }
+  return false;
+}
+
 } // namespace NXDROP_TU
 } // namespace
+
+bool DnsServer::ClientAclList::matches(const IpAddr &ip) const noexcept {
+  if (!ip.valid()) {
+    return false;
+  }
+  if (std::ranges::any_of(ips, [&](const IpAddr &entry) noexcept { return entry == ip; })) {
+    return true;
+  }
+  return std::ranges::any_of(cidrs, [&](const CidrPrefix &cidr) noexcept { return cidr.contains(ip); });
+}
+
+bool DnsServer::is_access_denied(const IpAddr &client_ip, std::string_view qname) const noexcept {
+  if (!disallowed_clients_.empty() && disallowed_clients_.matches(client_ip)) {
+    return true;
+  }
+  if (!allowed_clients_.empty() && !allowed_clients_.matches(client_ip)) {
+    return true;
+  }
+  return std::ranges::any_of(disallowed_domains_, [qname](const std::string &dom) noexcept {
+    return NXDROP_TU::matches_domain_suffix(qname, dom);
+  });
+}
+
+bool DnsServer::allow_rate_limit(const IpAddr &client_ip, std::chrono::steady_clock::time_point now) {
+  if (config_.ratelimit_qps == 0 || !client_ip.valid()) {
+    return true;
+  }
+  const auto rate = static_cast<double>(config_.ratelimit_qps);
+  const double capacity = std::max(rate, 1.0);
+
+  const std::scoped_lock lock(ratelimit_mu_);
+  if (const auto it = ratelimit_buckets_.find(client_ip); it != ratelimit_buckets_.end()) {
+    const double elapsed_secs = std::chrono::duration<double>(now - it->second.last_refill).count();
+    if (elapsed_secs > 0.0) {
+      it->second.tokens = std::min(capacity, it->second.tokens + (elapsed_secs * rate));
+      it->second.last_refill = now;
+    }
+    if (it->second.tokens >= 1.0) {
+      it->second.tokens -= 1.0;
+      return true;
+    }
+    return false;
+  }
+
+  if (ratelimit_buckets_.size() >= kMaxRateLimitEntries) {
+    constexpr auto kStaleAge = std::chrono::seconds(60);
+    std::erase_if(ratelimit_buckets_, [&](const auto &kv) { return (now - kv.second.last_refill) >= kStaleAge; });
+    if (ratelimit_buckets_.size() >= kMaxRateLimitEntries) {
+      auto oldest = ratelimit_buckets_.begin();
+      for (auto it = ratelimit_buckets_.begin(); it != ratelimit_buckets_.end(); ++it) {
+        if (it->second.last_refill < oldest->second.last_refill) {
+          oldest = it;
+        }
+      }
+      if (oldest != ratelimit_buckets_.end()) {
+        ratelimit_buckets_.erase(oldest);
+      }
+    }
+  }
+
+  ratelimit_buckets_.emplace(client_ip, RateLimitBucket{.tokens = capacity - 1.0, .last_refill = now});
+  return true;
+}
+
+Result<DnsServer::ClientAclList> DnsServer::parse_client_acl_entries(std::span<const std::string> entries) {
+  ClientAclList list{};
+  for (const std::string &entry : entries) {
+    if (entry.contains('/')) {
+      auto cidr = CidrPrefix::parse(entry);
+      if (!cidr) {
+        return std::unexpected(cidr.error());
+      }
+      list.cidrs.push_back(*cidr);
+    } else {
+      auto ip = IpAddr::parse(entry);
+      if (!ip) {
+        return std::unexpected(ip.error());
+      }
+      list.ips.push_back(*ip);
+    }
+  }
+  return list;
+}
 
 Result<std::unique_ptr<DnsServer>> DnsServer::create(const DnsServerConfig &config, ResolverBackend resolver,
                                                      const RuleStore *rule_store,
@@ -162,6 +277,25 @@ Result<std::unique_ptr<DnsServer>> DnsServer::create(const DnsServerConfig &conf
       resolver.ctx = nullptr;
     }
   };
+
+  auto allowed_acl = parse_client_acl_entries(config.allowed_clients);
+  if (!allowed_acl) {
+    cleanup_resolver();
+    return std::unexpected(allowed_acl.error());
+  }
+  auto disallowed_acl = parse_client_acl_entries(config.disallowed_clients);
+  if (!disallowed_acl) {
+    cleanup_resolver();
+    return std::unexpected(disallowed_acl.error());
+  }
+  std::vector<std::string> disallowed_domains;
+  disallowed_domains.reserve(config.disallowed_domains.size());
+  for (const std::string &dom : config.disallowed_domains) {
+    std::string norm = NXDROP_TU::normalize_domain_entry(dom);
+    if (!norm.empty()) {
+      disallowed_domains.push_back(std::move(norm));
+    }
+  }
 
   auto sock_res = create_udp_socket(config.bind_addr, config.reuse_port);
   if (!sock_res) {
@@ -256,6 +390,15 @@ Result<std::unique_ptr<DnsServer>> DnsServer::create(const DnsServerConfig &conf
 
   auto server = std::unique_ptr<DnsServer>(new DnsServer());
   server->config_ = config;
+  server->block_cfg_ = BlockResponseConfig{
+      .mode = config.block_mode,
+      .custom_ipv4 = config.block_ipv4,
+      .custom_ipv6 = config.block_ipv6,
+      .ttl_secs = config.blocked_response_ttl,
+  };
+  server->allowed_clients_ = std::move(*allowed_acl);
+  server->disallowed_clients_ = std::move(*disallowed_acl);
+  server->disallowed_domains_ = std::move(disallowed_domains);
   server->resolver_ = resolver;
   server->rule_store_ = rule_store;
   server->client_registry_ = client_registry;
@@ -520,13 +663,13 @@ Result<std::size_t> DnsServer::finalize_resolved_response(std::span<const std::b
     if (const auto blocked_cname = NXDROP_TU::find_blocked_cname(snapshot.get(), resp_res->wire, question, client_ctx);
         blocked_cname.has_value()) {
       record_obs(MatchAction::Block, cache_status, false, true, blocked_cname->list_idx, blocked_cname->file_offset);
-      return build_blocked_response(query_wire, question, config_.block_mode, response_buf);
+      return build_blocked_response(query_wire, question, block_cfg_, response_buf);
     }
 
     if (const auto blocked_ip = NXDROP_TU::find_blocked_answer_ip(snapshot.get(), resp_res->wire, question, client_ctx);
         blocked_ip.has_value()) {
       record_obs(MatchAction::Block, cache_status, false, true, blocked_ip->list_idx, blocked_ip->file_offset);
-      return build_blocked_response(query_wire, question, config_.block_mode, response_buf);
+      return build_blocked_response(query_wire, question, block_cfg_, response_buf);
     }
   }
 
@@ -549,6 +692,19 @@ Result<std::size_t> DnsServer::process_query(std::span<const std::byte> query_wi
     return std::unexpected(st.error());
   }
 
+  const IpAddr peer_ip = IpAddr::from_socket_addr(peer);
+  if (is_access_denied(peer_ip, question.qname()) || !allow_rate_limit(peer_ip, started_at)) {
+    const ClientContext refused_ctx{.ip = peer_ip, .name = {}, .tags = {}};
+    NXDROP_TU::record_query_obs(config_, started_at, question, refused_ctx,
+                                NXDROP_TU::QueryObsRecord{.action = MatchAction::Block,
+                                                          .cache_status = CacheLookupStatus::Miss,
+                                                          .upstream_error = false,
+                                                          .has_rule_loc = false,
+                                                          .list_idx = 0,
+                                                          .file_offset = 0});
+    return build_blocked_response(query_wire, question, BlockMode::Refused, response_buf);
+  }
+
   const bool protection_enabled = (config_.protection == nullptr) || config_.protection->is_enabled();
 
   std::shared_ptr<const RuleSnapshot> snapshot;
@@ -556,9 +712,8 @@ Result<std::size_t> DnsServer::process_query(std::span<const std::byte> query_wi
     snapshot = rule_store_->load();
   }
 
-  const ClientContext client_ctx = (client_registry_ != nullptr)
-                                       ? client_registry_->resolve(peer)
-                                       : ClientContext{.ip = IpAddr::from_socket_addr(peer), .name = {}, .tags = {}};
+  const ClientContext client_ctx = (client_registry_ != nullptr) ? client_registry_->resolve(peer)
+                                                                 : ClientContext{.ip = peer_ip, .name = {}, .tags = {}};
 
   if (snapshot != nullptr) {
     const MatchQuery mq{.qname = question.qname(), .qtype = question.qtype, .client = &client_ctx};
@@ -571,7 +726,7 @@ Result<std::size_t> DnsServer::process_query(std::span<const std::byte> query_wi
                                                             .has_rule_loc = true,
                                                             .list_idx = match.list_idx,
                                                             .file_offset = match.file_offset});
-      return build_blocked_response(query_wire, question, config_.block_mode, response_buf);
+      return build_blocked_response(query_wire, question, block_cfg_, response_buf);
     }
     if (match.action == MatchAction::Rewrite && match.rewrite.has_value()) {
       NXDROP_TU::record_query_obs(config_, started_at, question, client_ctx,
@@ -610,6 +765,23 @@ void DnsServer::handle_query(std::span<const std::byte> query_wire, const Socket
     return;
   }
 
+  std::array<std::byte, 4096> reply_buf{};
+  const IpAddr peer_ip = IpAddr::from_socket_addr(peer);
+  if (is_access_denied(peer_ip, question.qname()) || !allow_rate_limit(peer_ip, started_at)) {
+    const ClientContext refused_ctx{.ip = peer_ip, .name = {}, .tags = {}};
+    NXDROP_TU::record_query_obs(config_, started_at, question, refused_ctx,
+                                NXDROP_TU::QueryObsRecord{.action = MatchAction::Block,
+                                                          .cache_status = CacheLookupStatus::Miss,
+                                                          .upstream_error = false,
+                                                          .has_rule_loc = false,
+                                                          .list_idx = 0,
+                                                          .file_offset = 0});
+    if (const auto res = build_blocked_response(query_wire, question, BlockMode::Refused, reply_buf); res.has_value()) {
+      send_reply(std::span<const std::byte>(reply_buf.data(), *res), peer);
+    }
+    return;
+  }
+
   const bool protection_enabled = (config_.protection == nullptr) || config_.protection->is_enabled();
 
   std::shared_ptr<const RuleSnapshot> snapshot;
@@ -617,11 +789,9 @@ void DnsServer::handle_query(std::span<const std::byte> query_wire, const Socket
     snapshot = rule_store_->load();
   }
 
-  const ClientContext client_ctx = (client_registry_ != nullptr)
-                                       ? client_registry_->resolve(peer)
-                                       : ClientContext{.ip = IpAddr::from_socket_addr(peer), .name = {}, .tags = {}};
+  const ClientContext client_ctx = (client_registry_ != nullptr) ? client_registry_->resolve(peer)
+                                                                 : ClientContext{.ip = peer_ip, .name = {}, .tags = {}};
 
-  std::array<std::byte, 4096> reply_buf{};
   if (snapshot != nullptr) {
     const MatchQuery mq{.qname = question.qname(), .qtype = question.qtype, .client = &client_ctx};
     const MatchResult match = snapshot->match(mq);
@@ -633,8 +803,7 @@ void DnsServer::handle_query(std::span<const std::byte> query_wire, const Socket
                                                             .has_rule_loc = true,
                                                             .list_idx = match.list_idx,
                                                             .file_offset = match.file_offset});
-      if (const auto res = build_blocked_response(query_wire, question, config_.block_mode, reply_buf);
-          res.has_value()) {
+      if (const auto res = build_blocked_response(query_wire, question, block_cfg_, reply_buf); res.has_value()) {
         send_reply(std::span<const std::byte>(reply_buf.data(), *res), peer);
       }
       return;
@@ -662,32 +831,19 @@ void DnsServer::handle_query(std::span<const std::byte> query_wire, const Socket
       const CacheLookupStatus cache_status =
           cached_res->stale_hit ? CacheLookupStatus::StaleHit : CacheLookupStatus::Hit;
       const std::span<const std::byte> cached_wire(reply_buf.data(), cached_res->bytes_written);
-      if (const auto blocked_cname = NXDROP_TU::find_blocked_cname(snapshot.get(), cached_wire, question, client_ctx);
-          blocked_cname.has_value()) {
-        NXDROP_TU::record_query_obs(config_, started_at, question, client_ctx,
-                                    NXDROP_TU::QueryObsRecord{.action = MatchAction::Block,
-                                                              .cache_status = cache_status,
-                                                              .upstream_error = false,
-                                                              .has_rule_loc = true,
-                                                              .list_idx = blocked_cname->list_idx,
-                                                              .file_offset = blocked_cname->file_offset});
-        if (const auto res = build_blocked_response(query_wire, question, config_.block_mode, reply_buf);
-            res.has_value()) {
-          send_reply(std::span<const std::byte>(reply_buf.data(), *res), peer);
-        }
-        return;
+      auto blocked_resp = NXDROP_TU::find_blocked_cname(snapshot.get(), cached_wire, question, client_ctx);
+      if (!blocked_resp.has_value()) {
+        blocked_resp = NXDROP_TU::find_blocked_answer_ip(snapshot.get(), cached_wire, question, client_ctx);
       }
-      if (const auto blocked_ip = NXDROP_TU::find_blocked_answer_ip(snapshot.get(), cached_wire, question, client_ctx);
-          blocked_ip.has_value()) {
+      if (blocked_resp.has_value()) {
         NXDROP_TU::record_query_obs(config_, started_at, question, client_ctx,
                                     NXDROP_TU::QueryObsRecord{.action = MatchAction::Block,
                                                               .cache_status = cache_status,
                                                               .upstream_error = false,
                                                               .has_rule_loc = true,
-                                                              .list_idx = blocked_ip->list_idx,
-                                                              .file_offset = blocked_ip->file_offset});
-        if (const auto res = build_blocked_response(query_wire, question, config_.block_mode, reply_buf);
-            res.has_value()) {
+                                                              .list_idx = blocked_resp->list_idx,
+                                                              .file_offset = blocked_resp->file_offset});
+        if (const auto res = build_blocked_response(query_wire, question, block_cfg_, reply_buf); res.has_value()) {
           send_reply(std::span<const std::byte>(reply_buf.data(), *res), peer);
         }
         return;
