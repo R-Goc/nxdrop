@@ -17,8 +17,11 @@
 #include <resolver/ResolverBackend.hpp>
 #include <rules/RuleEngine.hpp>
 #include <span>
+#include <string>
+#include <string_view>
 #include <thread>
 #include <transport/EncryptedListener.hpp>
+#include <unordered_map>
 #include <vector>
 
 namespace nxdrop {
@@ -36,6 +39,13 @@ struct DnsServerConfig {
   QueryLog *query_log{nullptr};
   std::size_t worker_id{0};
   std::uint32_t async_workers{4};
+  std::string block_ipv4{}; // NOLINT(readability-redundant-member-init)
+  std::string block_ipv6{}; // NOLINT(readability-redundant-member-init)
+  std::uint32_t blocked_response_ttl{kDefaultBlockedTtl};
+  std::uint32_t ratelimit_qps{0};
+  std::vector<std::string> allowed_clients{};    // NOLINT(readability-redundant-member-init)
+  std::vector<std::string> disallowed_clients{}; // NOLINT(readability-redundant-member-init)
+  std::vector<std::string> disallowed_domains{}; // NOLINT(readability-redundant-member-init)
 };
 
 class DnsServer {
@@ -83,7 +93,23 @@ private:
     SocketAddr peer{};
   };
 
+  struct ClientAclList {
+    std::vector<IpAddr> ips;
+    std::vector<CidrPrefix> cidrs;
+
+    [[nodiscard]] bool empty() const noexcept { return ips.empty() && cidrs.empty(); }
+    [[nodiscard]] bool matches(const IpAddr &ip) const noexcept;
+  };
+
+  struct RateLimitBucket {
+    double tokens{0.0};
+    std::chrono::steady_clock::time_point last_refill{};
+  };
+
   DnsServer() = default;
+
+  [[nodiscard]] bool is_access_denied(const IpAddr &client_ip, std::string_view qname) const noexcept;
+  [[nodiscard]] bool allow_rate_limit(const IpAddr &client_ip, std::chrono::steady_clock::time_point now);
 
   [[nodiscard]] Status post_recv();
   [[nodiscard]] Status handle_recv_completion(const Completion &c);
@@ -106,8 +132,15 @@ private:
   static constexpr std::uint64_t kWakeupOpTag = 2;
   static constexpr std::uint64_t kSendTagBase = 16;
   static constexpr std::uint16_t kRecvBufGroupId = 1;
+  static constexpr std::size_t kMaxRateLimitEntries = 4096;
 
   DnsServerConfig config_{};
+  BlockResponseConfig block_cfg_{};
+  ClientAclList allowed_clients_{};
+  ClientAclList disallowed_clients_{};
+  std::vector<std::string> disallowed_domains_;
+  std::mutex ratelimit_mu_;
+  std::unordered_map<IpAddr, RateLimitBucket, IpAddrHash> ratelimit_buckets_;
   ResolverBackend resolver_{};
   const RuleStore *rule_store_{nullptr};
   const ClientRegistry *client_registry_{nullptr};

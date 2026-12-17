@@ -11,7 +11,9 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <limits>
 #include <obs/QueryLog.hpp>
+#include <rules/ClientMatcher.hpp>
 #include <span>
 #include <toml++/toml.hpp>
 #include <unistd.h>
@@ -27,6 +29,95 @@ namespace NXDROP_TU {
     out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
   }
   return out;
+}
+
+[[nodiscard]] std::string normalize_acl_domain(std::string_view s) {
+  while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front())) != 0) {
+    s.remove_prefix(1);
+  }
+  while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back())) != 0) {
+    s.remove_suffix(1);
+  }
+  while (!s.empty() && s.back() == '.') {
+    s.remove_suffix(1);
+  }
+  return to_lower_ascii(s);
+}
+
+[[nodiscard]] Status parse_client_acl_array(const toml::table &tbl, std::string_view key,
+                                            std::vector<std::string> &out) {
+  const toml::array *arr = tbl[key].as_array();
+  if (arr == nullptr) {
+    return {};
+  }
+  for (const toml::node &elem : *arr) {
+    const auto s = elem.value<std::string>();
+    if (!s.has_value() || s->empty()) {
+      return std::unexpected(Error{.code = ErrorCode::InvalidArgument,
+                                   .sys_errno = 0,
+                                   .message = "server client access list entries must be non-empty strings"});
+    }
+    if (s->find('/') != std::string::npos) {
+      if (const auto cidr = CidrPrefix::parse(*s); !cidr) {
+        return std::unexpected(cidr.error());
+      }
+    } else {
+      if (const auto ip = IpAddr::parse(*s); !ip) {
+        return std::unexpected(ip.error());
+      }
+    }
+    out.push_back(*s);
+  }
+  return {};
+}
+
+[[nodiscard]] Status parse_domain_acl_array(const toml::table &tbl, std::string_view key,
+                                            std::vector<std::string> &out) {
+  const toml::array *arr = tbl[key].as_array();
+  if (arr == nullptr) {
+    return {};
+  }
+  for (const toml::node &elem : *arr) {
+    const auto s = elem.value<std::string>();
+    if (!s.has_value()) {
+      return std::unexpected(Error{.code = ErrorCode::InvalidArgument,
+                                   .sys_errno = 0,
+                                   .message = "server.disallowed_domains entries must be strings"});
+    }
+    std::string norm = normalize_acl_domain(*s);
+    if (norm.empty()) {
+      return std::unexpected(Error{.code = ErrorCode::InvalidArgument,
+                                   .sys_errno = 0,
+                                   .message = "server.disallowed_domains entries must not be empty"});
+    }
+    out.push_back(std::move(norm));
+  }
+  return {};
+}
+
+[[nodiscard]] Status validate_server_block_config(const ServerConfig &cfg) {
+  if (!cfg.block_ipv4.empty()) {
+    const auto ip = IpAddr::parse(cfg.block_ipv4);
+    if (!ip || ip->family != IpFamily::V4) {
+      return std::unexpected(Error{.code = ErrorCode::InvalidArgument,
+                                   .sys_errno = 0,
+                                   .message = "server.block_ipv4 must be a valid IPv4 address"});
+    }
+  }
+  if (!cfg.block_ipv6.empty()) {
+    const auto ip = IpAddr::parse(cfg.block_ipv6);
+    if (!ip || ip->family != IpFamily::V6) {
+      return std::unexpected(Error{.code = ErrorCode::InvalidArgument,
+                                   .sys_errno = 0,
+                                   .message = "server.block_ipv6 must be a valid IPv6 address"});
+    }
+  }
+  if (cfg.block_mode == BlockMode::CustomIp && cfg.block_ipv4.empty() && cfg.block_ipv6.empty()) {
+    return std::unexpected(Error{.code = ErrorCode::InvalidArgument,
+                                 .sys_errno = 0,
+                                 .message = "server.block_mode = custom_ip requires block_ipv4 and/or block_ipv6"});
+  }
+  return {};
 }
 
 [[nodiscard]] Status parse_server_table(const toml::table &tbl, ServerConfig &out) {
@@ -50,6 +141,40 @@ namespace NXDROP_TU {
           Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "invalid server.block_mode"});
     }
     out.block_mode = *mode;
+  }
+  if (const auto v = tbl["block_ipv4"].value<std::string>(); v.has_value()) {
+    out.block_ipv4 = *v;
+  }
+  if (const auto v = tbl["block_ipv6"].value<std::string>(); v.has_value()) {
+    out.block_ipv6 = *v;
+  }
+  if (const auto v = tbl["blocked_response_ttl"].value<std::int64_t>(); v.has_value()) {
+    constexpr std::int64_t kMaxBlockedResponseTtl = 86400;
+    if (*v < 0 || *v > kMaxBlockedResponseTtl) {
+      return std::unexpected(Error{.code = ErrorCode::InvalidArgument,
+                                   .sys_errno = 0,
+                                   .message = "server.blocked_response_ttl out of range (0..86400)"});
+    }
+    out.blocked_response_ttl = static_cast<std::uint32_t>(*v);
+  }
+  if (const auto v = tbl["ratelimit_qps"].value<std::int64_t>(); v.has_value()) {
+    if (*v < 0 || *v > static_cast<std::int64_t>(std::numeric_limits<std::uint32_t>::max())) {
+      return std::unexpected(
+          Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "server.ratelimit_qps out of range"});
+    }
+    out.ratelimit_qps = static_cast<std::uint32_t>(*v);
+  }
+  if (const auto st = validate_server_block_config(out); !st) {
+    return st;
+  }
+  if (const auto st = parse_client_acl_array(tbl, "allowed_clients", out.allowed_clients); !st) {
+    return st;
+  }
+  if (const auto st = parse_client_acl_array(tbl, "disallowed_clients", out.disallowed_clients); !st) {
+    return st;
+  }
+  if (const auto st = parse_domain_acl_array(tbl, "disallowed_domains", out.disallowed_domains); !st) {
+    return st;
   }
   if (const auto v = tbl["tls_cert"].value<std::string>(); v.has_value()) {
     out.tls_cert = *v;
@@ -490,6 +615,23 @@ namespace NXDROP_TU {
   out += std::format("workers = {}\n", cfg.server.workers);
   out += std::format("reuse_port = {}\n", cfg.server.reuse_port ? "true" : "false");
   out += std::format("block_mode = {}\n", toml_quote_string(block_mode_name(cfg.server.block_mode)));
+  if (!cfg.server.block_ipv4.empty()) {
+    out += std::format("block_ipv4 = {}\n", toml_quote_string(cfg.server.block_ipv4));
+  }
+  if (!cfg.server.block_ipv6.empty()) {
+    out += std::format("block_ipv6 = {}\n", toml_quote_string(cfg.server.block_ipv6));
+  }
+  out += std::format("blocked_response_ttl = {}\n", cfg.server.blocked_response_ttl);
+  out += std::format("ratelimit_qps = {}\n", cfg.server.ratelimit_qps);
+  if (!cfg.server.allowed_clients.empty()) {
+    out += std::format("allowed_clients = {}\n", format_toml_string_array(cfg.server.allowed_clients));
+  }
+  if (!cfg.server.disallowed_clients.empty()) {
+    out += std::format("disallowed_clients = {}\n", format_toml_string_array(cfg.server.disallowed_clients));
+  }
+  if (!cfg.server.disallowed_domains.empty()) {
+    out += std::format("disallowed_domains = {}\n", format_toml_string_array(cfg.server.disallowed_domains));
+  }
   if (!cfg.server.tls_cert.empty()) {
     out += std::format("tls_cert = {}\n", toml_quote_string(cfg.server.tls_cert));
   }
@@ -702,6 +844,9 @@ std::optional<BlockMode> parse_block_mode(std::string_view text) noexcept {
   if (lower == "refused") {
     return BlockMode::Refused;
   }
+  if (lower == "custom_ip" || lower == "custom-ip" || lower == "customip") {
+    return BlockMode::CustomIp;
+  }
   return std::nullopt;
 }
 
@@ -871,13 +1016,18 @@ std::string format_config_json(const NxdropConfig &cfg, std::string_view config_
   const std::string redacted_toml = NXDROP_TU::serialize_config_to_toml_impl(cfg, true);
 
   return std::format(
-      R"({{"config_path":"{}","writable":{},"server":{{"listen_udp":"{}","workers":{},"reuse_port":{},"block_mode":"{}","tls_cert":"{}","tls_key":"{}","listen_tcp":"{}","listen_dot":"{}","listen_doh":"{}","listen_doq":"{}","listen_doh3":"{}"}},"upstreams":{{"policy":"{}","timeout_ms":{},"servers":{},"conditional":{}}},"cache":{{"shard_count":{},"max_entries_per_shard":{},"stale_grace_secs":{},"stale_reply_ttl_secs":{},"min_ttl_secs":{},"max_ttl_secs":{},"optimistic":{},"optimistic_max_age_secs":{}}},"rules":{{"update_interval_secs":{},"lists_dir":"{}","dhcp_leases_path":"{}","custom_rules":{},"lists":{}}},"clients":{},"admin":{{"enabled":{},"listen":"{}","auth_token_set":{},"auth_username":"{}","auth_password_configured":{},"tls_cert":"{}","tls_key":"{}","session_ttl_secs":{},"query_log_path":"{}","query_log_flush_secs":{},"query_log_compress":{},"query_log_max_bytes":{},"query_log_retention_days":{}}},"toml":"{}"}})",
+      R"({{"config_path":"{}","writable":{},"server":{{"listen_udp":"{}","workers":{},"reuse_port":{},"block_mode":"{}","block_ipv4":"{}","block_ipv6":"{}","blocked_response_ttl":{},"ratelimit_qps":{},"allowed_clients":{},"disallowed_clients":{},"disallowed_domains":{},"tls_cert":"{}","tls_key":"{}","listen_tcp":"{}","listen_dot":"{}","listen_doh":"{}","listen_doq":"{}","listen_doh3":"{}"}},"upstreams":{{"policy":"{}","timeout_ms":{},"servers":{},"conditional":{}}},"cache":{{"shard_count":{},"max_entries_per_shard":{},"stale_grace_secs":{},"stale_reply_ttl_secs":{},"min_ttl_secs":{},"max_ttl_secs":{},"optimistic":{},"optimistic_max_age_secs":{}}},"rules":{{"update_interval_secs":{},"lists_dir":"{}","dhcp_leases_path":"{}","custom_rules":{},"lists":{}}},"clients":{},"admin":{{"enabled":{},"listen":"{}","auth_token_set":{},"auth_username":"{}","auth_password_configured":{},"tls_cert":"{}","tls_key":"{}","session_ttl_secs":{},"query_log_path":"{}","query_log_flush_secs":{},"query_log_compress":{},"query_log_max_bytes":{},"query_log_retention_days":{}}},"toml":"{}"}})",
       escape_json_string(config_path), writable ? "true" : "false", escape_json_string(cfg.server.listen_udp),
       cfg.server.workers, cfg.server.reuse_port ? "true" : "false", block_mode_name(cfg.server.block_mode),
-      escape_json_string(cfg.server.tls_cert), escape_json_string(cfg.server.tls_key),
-      escape_json_string(cfg.server.listen_tcp), escape_json_string(cfg.server.listen_dot),
-      escape_json_string(cfg.server.listen_doh), escape_json_string(cfg.server.listen_doq),
-      escape_json_string(cfg.server.listen_doh3), upstream_policy_name(cfg.upstreams.policy), cfg.upstreams.timeout_ms,
+      escape_json_string(cfg.server.block_ipv4), escape_json_string(cfg.server.block_ipv6),
+      cfg.server.blocked_response_ttl, cfg.server.ratelimit_qps,
+      NXDROP_TU::format_json_string_array(cfg.server.allowed_clients),
+      NXDROP_TU::format_json_string_array(cfg.server.disallowed_clients),
+      NXDROP_TU::format_json_string_array(cfg.server.disallowed_domains), escape_json_string(cfg.server.tls_cert),
+      escape_json_string(cfg.server.tls_key), escape_json_string(cfg.server.listen_tcp),
+      escape_json_string(cfg.server.listen_dot), escape_json_string(cfg.server.listen_doh),
+      escape_json_string(cfg.server.listen_doq), escape_json_string(cfg.server.listen_doh3),
+      upstream_policy_name(cfg.upstreams.policy), cfg.upstreams.timeout_ms,
       NXDROP_TU::format_json_endpoint_array(cfg.upstreams.servers), cond_json, cfg.cache.shard_count,
       cfg.cache.max_entries_per_shard, cfg.cache.stale_grace_secs, cfg.cache.stale_reply_ttl_secs,
       cfg.cache.min_ttl_secs, cfg.cache.max_ttl_secs, cfg.cache.optimistic ? "true" : "false",

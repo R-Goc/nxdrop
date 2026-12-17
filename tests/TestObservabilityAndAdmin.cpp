@@ -2712,3 +2712,56 @@ TEST_CASE(
 
   admin.stop();
 }
+
+TEST_CASE("Config parses, validates, and round-trips custom block IP, TTL, rate limit, and ACLs", "[config]") {
+  constexpr std::string_view kAclToml = R"(
+[server]
+listen_udp = "127.0.0.1:5353"
+block_mode = "custom_ip"
+block_ipv4 = "192.0.2.55"
+block_ipv6 = "2001:db8::55"
+blocked_response_ttl = 180
+ratelimit_qps = 25
+allowed_clients = ["192.168.1.0/24", "127.0.0.1"]
+disallowed_clients = ["192.168.1.99", "2001:db8:dead::/48"]
+disallowed_domains = ["Internal.Example.", "corp.invalid"]
+)";
+
+  const auto orig = nxdrop::load_config_from_string(kAclToml);
+  REQUIRE(orig.has_value());
+  CHECK(orig->server.block_mode == nxdrop::BlockMode::CustomIp);
+  CHECK(orig->server.block_ipv4 == "192.0.2.55");
+  CHECK(orig->server.block_ipv6 == "2001:db8::55");
+  CHECK(orig->server.blocked_response_ttl == 180);
+  CHECK(orig->server.ratelimit_qps == 25);
+  CHECK(orig->server.allowed_clients == std::vector<std::string>{"192.168.1.0/24", "127.0.0.1"});
+  CHECK(orig->server.disallowed_clients == std::vector<std::string>{"192.168.1.99", "2001:db8:dead::/48"});
+  CHECK(orig->server.disallowed_domains == std::vector<std::string>{"internal.example", "corp.invalid"});
+
+  const std::string emitted = nxdrop::serialize_config_to_toml(*orig);
+  const auto roundtrip = nxdrop::load_config_from_string(emitted);
+  REQUIRE(roundtrip.has_value());
+  CHECK(roundtrip->server == orig->server);
+
+  const std::string json = nxdrop::format_config_json(*orig, "/etc/nxdrop/config.toml", true);
+  CHECK(json.contains(R"("block_mode":"custom_ip")"));
+  CHECK(json.contains(R"("block_ipv4":"192.0.2.55")"));
+  CHECK(json.contains(R"("block_ipv6":"2001:db8::55")"));
+  CHECK(json.contains(R"("blocked_response_ttl":180)"));
+  CHECK(json.contains(R"("ratelimit_qps":25)"));
+  CHECK(json.contains(R"("allowed_clients":["192.168.1.0/24","127.0.0.1"])"));
+  CHECK(json.contains(R"("disallowed_clients":["192.168.1.99","2001:db8:dead::/48"])"));
+  CHECK(json.contains(R"("disallowed_domains":["internal.example","corp.invalid"])"));
+
+  // Validation errors:
+  CHECK_FALSE(nxdrop::load_config_from_string("[server]\nblock_mode = \"custom_ip\"\n").has_value());
+  CHECK_FALSE(nxdrop::load_config_from_string("[server]\nblock_ipv4 = \"not-an-ip\"\n").has_value());
+  CHECK_FALSE(nxdrop::load_config_from_string("[server]\nblock_ipv4 = \"2001:db8::1\"\n").has_value());
+  CHECK_FALSE(nxdrop::load_config_from_string("[server]\nblock_ipv6 = \"192.0.2.1\"\n").has_value());
+  CHECK_FALSE(nxdrop::load_config_from_string("[server]\nblocked_response_ttl = -1\n").has_value());
+  CHECK_FALSE(nxdrop::load_config_from_string("[server]\nblocked_response_ttl = 86401\n").has_value());
+  CHECK_FALSE(nxdrop::load_config_from_string("[server]\nratelimit_qps = -1\n").has_value());
+  CHECK_FALSE(nxdrop::load_config_from_string("[server]\nallowed_clients = [\"not-an-ip\"]\n").has_value());
+  CHECK_FALSE(nxdrop::load_config_from_string("[server]\ndisallowed_clients = [\"10.0.0.0/99\"]\n").has_value());
+  CHECK_FALSE(nxdrop::load_config_from_string("[server]\ndisallowed_domains = [\"...\"]\n").has_value());
+}

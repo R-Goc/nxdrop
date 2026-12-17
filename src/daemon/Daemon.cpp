@@ -273,6 +273,13 @@ int run_daemon(const NxdropConfig &cfg, const std::string &config_path, DaemonSi
     scfg.bind_addr = *udp_addr;
     scfg.reuse_port = cfg.server.reuse_port || worker_count > 1U;
     scfg.block_mode = cfg.server.block_mode;
+    scfg.block_ipv4 = cfg.server.block_ipv4;
+    scfg.block_ipv6 = cfg.server.block_ipv6;
+    scfg.blocked_response_ttl = cfg.server.blocked_response_ttl;
+    scfg.ratelimit_qps = cfg.server.ratelimit_qps;
+    scfg.allowed_clients = cfg.server.allowed_clients;
+    scfg.disallowed_clients = cfg.server.disallowed_clients;
+    scfg.disallowed_domains = cfg.server.disallowed_domains;
     scfg.metrics = &metrics;
     scfg.query_log = &query_log;
     scfg.worker_id = i;
