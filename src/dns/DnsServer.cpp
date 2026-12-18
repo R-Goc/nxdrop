@@ -49,7 +49,7 @@ void record_query_obs(const DnsServerConfig &cfg, std::chrono::steady_clock::tim
       cfg.metrics->inc_upstream_errors(cfg.worker_id);
     }
   }
-  if (cfg.query_log != nullptr) {
+  if (cfg.query_log != nullptr || cfg.stats_collector != nullptr) {
     const auto now_ms =
         std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch())
             .count();
@@ -62,19 +62,25 @@ void record_query_obs(const DnsServerConfig &cfg, std::chrono::steady_clock::tim
         client_ip = std::string_view(ip_buf.data());
       }
     }
-    cfg.query_log->record(cfg.worker_id, QueryLogRecordView{
-                                             .timestamp_ms = now_ms,
-                                             .client_ip = client_ip,
-                                             .qname = question.qname(),
-                                             .qtype = question.qtype,
-                                             .action = rec.action,
-                                             .cache_status = rec.cache_status,
-                                             .latency_us = elapsed_us,
-                                             .list_idx = rec.list_idx,
-                                             .file_offset = rec.file_offset,
-                                             .rule_text = {},
-                                             .has_rule_loc = rec.has_rule_loc,
-                                         });
+    if (cfg.stats_collector != nullptr) {
+      const std::string_view client_label = !client_ctx.name.empty() ? std::string_view(client_ctx.name) : client_ip;
+      cfg.stats_collector->record(now_ms, question.qname(), client_label, rec.action, rec.cache_status, elapsed_us);
+    }
+    if (cfg.query_log != nullptr) {
+      cfg.query_log->record(cfg.worker_id, QueryLogRecordView{
+                                               .timestamp_ms = now_ms,
+                                               .client_ip = client_ip,
+                                               .qname = question.qname(),
+                                               .qtype = question.qtype,
+                                               .action = rec.action,
+                                               .cache_status = rec.cache_status,
+                                               .latency_us = elapsed_us,
+                                               .list_idx = rec.list_idx,
+                                               .file_offset = rec.file_offset,
+                                               .rule_text = {},
+                                               .has_rule_loc = rec.has_rule_loc,
+                                           });
+    }
   }
 }
 

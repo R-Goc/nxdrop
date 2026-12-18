@@ -15,6 +15,7 @@
 #include <mutex>
 #include <obs/Metrics.hpp>
 #include <obs/QueryLog.hpp>
+#include <obs/StatsCollector.hpp>
 #include <resolver/ResolverBackend.hpp>
 #include <rules/RuleEngine.hpp>
 #include <span>
@@ -85,6 +86,7 @@ struct DnsServerConfig {
   std::vector<EncryptedListenerConfig> encrypted_listeners{}; // NOLINT(readability-redundant-member-init)
   Metrics *metrics{nullptr};
   QueryLog *query_log{nullptr};
+  StatsCollector *stats_collector{nullptr};
   ProtectionController *protection{nullptr};
   std::size_t worker_id{0};
   std::uint32_t async_workers{4};

@@ -2,6 +2,7 @@
 
 #include <admin/AdminServer.hpp>
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <config/ConfigManager.hpp>
 #include <cstdio>
@@ -9,6 +10,7 @@
 #include <memory>
 #include <obs/Metrics.hpp>
 #include <obs/QueryLog.hpp>
+#include <obs/StatsCollector.hpp>
 #include <print>
 #include <resolver/ForwardingResolver.hpp>
 #include <rules/ClientMatcher.hpp>
@@ -105,9 +107,9 @@ void maybe_reload_dhcp_leases(ClientRegistry &registry, const std::string &path)
 }
 
 [[nodiscard]] Result<std::unique_ptr<AdminServer>>
-start_admin_server(const AdminConfig &admin_cfg, Metrics &metrics, QueryLog &query_log, RuleAnnotator *annotator,
-                   RuleStore &rule_store, ForwardingResolver *resolver, ProtectionController *protection,
-                   RuleManager &rule_manager, ConfigManager &config_manager) {
+start_admin_server(const AdminConfig &admin_cfg, Metrics &metrics, QueryLog &query_log, StatsCollector &stats_collector,
+                   RuleAnnotator *annotator, RuleStore &rule_store, ForwardingResolver *resolver,
+                   ProtectionController *protection, RuleManager &rule_manager, ConfigManager &config_manager) {
   auto hp = split_host_port(admin_cfg.listen, 8080);
   if (!hp) {
     std::println(stderr, "nxdrop: invalid admin.listen: {}", hp.error().message);
@@ -124,6 +126,7 @@ start_admin_server(const AdminConfig &admin_cfg, Metrics &metrics, QueryLog &que
       .session_ttl_secs = admin_cfg.session_ttl_secs,
       .metrics = &metrics,
       .query_log = &query_log,
+      .stats_collector = &stats_collector,
       .query_log_path = admin_cfg.query_log_path,
       .annotator = annotator,
       .rule_store = &rule_store,
@@ -152,8 +155,10 @@ start_admin_server(const AdminConfig &admin_cfg, Metrics &metrics, QueryLog &que
 }
 
 void run_signal_and_dhcp_loop(DaemonSignals signals, ClientRegistry &client_registry, const std::string &dhcp_path,
-                              RuleManager &rule_manager, const RuleStore &rule_store) {
+                              RuleManager &rule_manager, const RuleStore &rule_store, StatsCollector &stats_collector,
+                              const std::string &stats_path) {
   auto last_dhcp_check = std::chrono::steady_clock::now();
+  auto last_stats_save = last_dhcp_check;
   while (signals.stop_requested == nullptr || *signals.stop_requested == 0) {
     if (signals.reload_requested != nullptr && *signals.reload_requested != 0) {
       *signals.reload_requested = 0;
@@ -169,6 +174,12 @@ void run_signal_and_dhcp_loop(DaemonSignals signals, ClientRegistry &client_regi
     if (now - last_dhcp_check >= std::chrono::seconds(1)) {
       last_dhcp_check = now;
       maybe_reload_dhcp_leases(client_registry, dhcp_path);
+    }
+    if (!stats_path.empty() && now - last_stats_save >= std::chrono::seconds(60)) {
+      last_stats_save = now;
+      if (const auto st = stats_collector.save_to_file(stats_path); !st) {
+        std::println(stderr, "nxdrop: warning: failed to save stats to '{}': {}", stats_path, st.error().message);
+      }
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
   }
@@ -266,6 +277,13 @@ int run_daemon(const NxdropConfig &cfg, const std::string &config_path, DaemonSi
 
   Metrics metrics(worker_count);
   QueryLog query_log(QueryLog::kDefaultCapacity, worker_count);
+  StatsCollector stats_collector;
+  if (!cfg.admin.stats_path.empty()) {
+    if (const auto st = stats_collector.load_from_file(cfg.admin.stats_path); !st && st.error().sys_errno != ENOENT) {
+      std::println(stderr, "nxdrop: warning: failed to load stats from '{}': {}", cfg.admin.stats_path,
+                   st.error().message);
+    }
+  }
   ProtectionController protection;
   ConfigManager config_manager(cfg, config_path, resolver.get(), &rule_manager, &rule_store, &list_scheduler,
                                &validate_daemon_config);
@@ -273,8 +291,9 @@ int run_daemon(const NxdropConfig &cfg, const std::string &config_path, DaemonSi
 
   std::unique_ptr<AdminServer> admin_server;
   if (cfg.admin.enabled) {
-    auto admin_res = NXDROP_TU::start_admin_server(cfg.admin, metrics, query_log, annotator.get(), rule_store,
-                                                   resolver.get(), &protection, rule_manager, config_manager);
+    auto admin_res =
+        NXDROP_TU::start_admin_server(cfg.admin, metrics, query_log, stats_collector, annotator.get(), rule_store,
+                                      resolver.get(), &protection, rule_manager, config_manager);
     if (!admin_res) {
       return 1;
     }
@@ -297,6 +316,7 @@ int run_daemon(const NxdropConfig &cfg, const std::string &config_path, DaemonSi
     scfg.disallowed_domains = cfg.server.disallowed_domains;
     scfg.metrics = &metrics;
     scfg.query_log = &query_log;
+    scfg.stats_collector = &stats_collector;
     scfg.protection = &protection;
     scfg.worker_id = i;
     if (i == 0) {
@@ -335,7 +355,8 @@ int run_daemon(const NxdropConfig &cfg, const std::string &config_path, DaemonSi
   std::println("nxdrop running (workers={}, udp={}, io_backend={}, rules={})", worker_count, cfg.server.listen_udp,
                workers.front()->io_backend_name(), rule_store.load()->rule_count);
 
-  NXDROP_TU::run_signal_and_dhcp_loop(signals, client_registry, cfg.rules.dhcp_leases_path, rule_manager, rule_store);
+  NXDROP_TU::run_signal_and_dhcp_loop(signals, client_registry, cfg.rules.dhcp_leases_path, rule_manager, rule_store,
+                                      stats_collector, cfg.admin.stats_path);
 
   list_scheduler.stop();
   if (admin_server) {
@@ -350,6 +371,12 @@ int run_daemon(const NxdropConfig &cfg, const std::string &config_path, DaemonSi
     }
   }
   query_log_flusher.stop();
+  if (!cfg.admin.stats_path.empty()) {
+    if (const auto st = stats_collector.save_to_file(cfg.admin.stats_path); !st) {
+      std::println(stderr, "nxdrop: warning: failed to save stats on shutdown to '{}': {}", cfg.admin.stats_path,
+                   st.error().message);
+    }
+  }
   return 0;
 }
 

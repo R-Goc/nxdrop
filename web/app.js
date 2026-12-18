@@ -492,104 +492,166 @@
   }
 
   // --- Dashboard ---
+  function formatHourLabel(ms) {
+    if (!ms) return '';
+    const d = new Date(ms);
+    return String(d.getHours()).padStart(2, '0') + ':00';
+  }
+
   function renderTimeline(buckets) {
     const wrap = $('timelineWrap');
+    const meta = $('tsSummaryMeta');
     if (!buckets || !buckets.length) {
-      wrap.innerHTML = '<div class="empty-state">No query timeline data yet.</div>';
+      if (meta) meta.textContent = 'Last 24 hours';
+      wrap.innerHTML = '<div class="empty-state">No query time-series data yet.</div>';
       return;
     }
+
+    const totalQ = buckets.reduce((acc, b) => acc + Number(b.queries !== undefined ? b.queries : (b.total || 0)), 0);
+    const totalB = buckets.reduce((acc, b) => acc + Number(b.blocked || 0), 0);
+    const blockPct = totalQ > 0 ? ((totalB / totalQ) * 100).toFixed(1) : '0.0';
+    if (meta) {
+      meta.textContent = fmtNum(totalQ) + ' queries · ' + fmtNum(totalB) + ' blocked (' + blockPct + '%) over ' + buckets.length + 'h';
+    }
+
     const W = 760;
-    const H = 160;
-    const padL = 36;
-    const padR = 10;
-    const padT = 10;
-    const padB = 22;
+    const H = 176;
+    const padL = 42;
+    const padR = 12;
+    const padT = 12;
+    const padB = 24;
     const plotW = W - padL - padR;
     const plotH = H - padT - padB;
 
-    const maxTotal = Math.max(1, ...buckets.map((b) => Math.max(b.total || 0, (b.blocked || 0) + (b.cached || 0))));
-    const step = plotW / buckets.length;
-    const barW = Math.max(4, Math.min(28, step * 0.72));
+    const series = buckets.map((b) => ({
+      ts: b.hour_ms || b.ts_ms || 0,
+      queries: Number(b.queries !== undefined ? b.queries : (b.total || 0)),
+      blocked: Number(b.blocked || 0),
+      rewritten: Number(b.rewritten || 0),
+      cacheHits: Number(b.cache_hits !== undefined ? b.cache_hits : (b.cached || 0)),
+      avgLatUs: Number(b.avg_latency_us || 0)
+    }));
+
+    const maxVal = Math.max(1, ...series.map((s) => Math.max(s.queries, s.blocked)));
+    const step = plotW / series.length;
+    const barW = Math.max(4, Math.min(20, step * 0.68));
     const offset = (step - barW) / 2;
 
     const parts = [];
-    parts.push('<svg class="chart-svg" viewBox="0 0 ' + W + ' ' + H + '" preserveAspectRatio="none" role="img" aria-label="Traffic timeline">');
-    [0, 0.5, 1].forEach((f) => {
+    parts.push('<svg class="chart-svg" viewBox="0 0 ' + W + ' ' + H + '" preserveAspectRatio="xMidYMid meet" role="img" aria-label="24-hour Queries vs Blocked chart">');
+    [0, 0.25, 0.5, 0.75, 1].forEach((f) => {
       const y = (padT + plotH * (1 - f)).toFixed(1);
-      const val = Math.round(maxTotal * f);
+      const val = Math.round(maxVal * f);
       parts.push('<line class="chart-grid" x1="' + padL + '" y1="' + y + '" x2="' + (W - padR) + '" y2="' + y + '"></line>');
-      parts.push('<text class="chart-axis" x="' + (padL - 5) + '" y="' + (Number(y) + 3) + '" text-anchor="end">' + esc(val) + '</text>');
+      if (f === 0 || f === 0.5 || f === 1) {
+        parts.push('<text class="chart-axis" x="' + (padL - 6) + '" y="' + (Number(y) + 3) + '" text-anchor="end">' + esc(val) + '</text>');
+      }
     });
 
-    buckets.forEach((b, i) => {
-      const total = Number(b.total || 0);
-      const blocked = Number(b.blocked || 0);
-      const cached = Number(b.cached || 0);
-      const allowed = Math.max(0, total - blocked - cached);
-      const x = (padL + i * step + offset).toFixed(1);
-      let yCur = padT + plotH;
+    const qPts = [];
+    const bPts = [];
 
-      const timeStr = b.ts_ms ? new Date(b.ts_ms).toLocaleTimeString() : ('Bucket ' + (i + 1));
-      const tip = timeStr + ' — Total: ' + total + ', Allowed: ' + allowed + ', Cached: ' + cached + ', Blocked: ' + blocked;
+    series.forEach((s, i) => {
+      const cx = padL + i * step + step / 2;
+      const x = (padL + i * step + offset).toFixed(1);
+      const baseBottom = padT + plotH;
+
+      const qH = s.queries > 0 ? Math.max(1.5, (s.queries / maxVal) * plotH) : 0;
+      const bH = s.blocked > 0 ? Math.max(1.5, (s.blocked / maxVal) * plotH) : 0;
+      const qY = baseBottom - qH;
+      const bY = baseBottom - bH;
+
+      qPts.push(cx.toFixed(1) + ',' + qY.toFixed(1));
+      bPts.push(cx.toFixed(1) + ',' + bY.toFixed(1));
+
+      const label = s.ts ? new Date(s.ts).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : ('Hour ' + (i + 1));
+      const latTxt = s.avgLatUs > 0 ? ((s.avgLatUs / 1000).toFixed(2) + ' ms avg') : '-';
+      const tip = label + ' — Queries: ' + s.queries + ', Blocked: ' + s.blocked + ', Cache hits: ' + s.cacheHits + ', Latency: ' + latTxt;
 
       parts.push('<g><title>' + esc(tip) + '</title>');
-      const segs = [
-        { val: allowed, cls: 'bar-allow' },
-        { val: cached, cls: 'bar-cache' },
-        { val: blocked, cls: 'bar-block' }
-      ];
-      segs.forEach((s) => {
-        if (s.val <= 0) return;
-        const h = (s.val / maxTotal) * plotH;
-        yCur -= h;
-        parts.push('<rect class="' + s.cls + '" x="' + x + '" y="' + yCur.toFixed(1) + '" width="' + barW.toFixed(1) + '" height="' + Math.max(1, h).toFixed(1) + '"></rect>');
-      });
+      if (qH > 0) {
+        parts.push('<rect class="bar-allow" x="' + x + '" y="' + qY.toFixed(1) + '" width="' + barW.toFixed(1) + '" height="' + qH.toFixed(1) + '" rx="1.5"></rect>');
+      }
+      if (bH > 0) {
+        parts.push('<rect class="bar-block" x="' + x + '" y="' + bY.toFixed(1) + '" width="' + barW.toFixed(1) + '" height="' + bH.toFixed(1) + '" rx="1.5"></rect>');
+      }
       parts.push('</g>');
+
+      const tickEvery = Math.max(1, Math.ceil(series.length / 6));
+      if (i % tickEvery === 0 || i === series.length - 1) {
+        const lbl = formatHourLabel(s.ts);
+        if (lbl) {
+          parts.push('<text class="chart-axis" x="' + cx.toFixed(1) + '" y="' + (H - 6) + '" text-anchor="middle">' + esc(lbl) + '</text>');
+        }
+      }
     });
 
-    const firstTs = buckets[0].ts_ms ? new Date(buckets[0].ts_ms).toLocaleTimeString() : '';
-    const lastTs = buckets[buckets.length - 1].ts_ms ? new Date(buckets[buckets.length - 1].ts_ms).toLocaleTimeString() : '';
-    if (firstTs) {
-      parts.push('<text class="chart-axis" x="' + padL + '" y="' + (H - 5) + '">' + esc(firstTs) + '</text>');
-    }
-    if (lastTs && buckets.length > 1) {
-      parts.push('<text class="chart-axis" x="' + (W - padR) + '" y="' + (H - 5) + '" text-anchor="end">' + esc(lastTs) + '</text>');
+    if (series.length > 1) {
+      parts.push('<polyline class="ts-line-queries" points="' + qPts.join(' ') + '"></polyline>');
+      parts.push('<polyline class="ts-line-blocked" points="' + bPts.join(' ') + '"></polyline>');
     }
     parts.push('</svg>');
     wrap.innerHTML = parts.join('');
   }
 
-  function renderRankList(containerId, items, actionKind) {
-    const el = $(containerId);
+  function renderPctCell(count, total, fillClass) {
+    const rawPct = total > 0 ? (Number(count || 0) / total) * 100 : 0;
+    const widthPct = Math.max(rawPct > 0 ? 2 : 0, Math.min(100, rawPct));
+    const label = rawPct >= 10 ? rawPct.toFixed(0) + '%' : rawPct.toFixed(1) + '%';
+    return '<div class="pct-cell">' +
+      '<div class="pct-bar-bg"><div class="pct-bar-fill ' + fillClass + '" style="width:' + widthPct.toFixed(1) + '%"></div></div>' +
+      '<span class="pct-label">' + esc(label) + '</span>' +
+    '</div>';
+  }
+
+  function renderTopDomainTable(tbodyId, items, actionKind) {
+    const tbody = $(tbodyId);
+    if (!tbody) return;
     if (!items || !items.length) {
-      el.innerHTML = '<div class="empty-state">None yet.</div>';
+      tbody.innerHTML = '<tr><td colspan="4" class="empty-cell">None yet.</td></tr>';
       return;
     }
-    const maxCount = Math.max(1, ...items.map((x) => Number(x.count || 0)));
+    const total = items.reduce((acc, x) => acc + Number(x.count || 0), 0);
     const isAllow = actionKind === 'allow';
     const btnCls = isAllow ? 'btn btn-ok btn-sm' : 'btn btn-danger btn-sm';
     const btnLabel = isAllow ? 'Allow' : 'Block';
-    const barCls = isAllow ? 'rank-bar-fill danger' : 'rank-bar-fill';
+    const fillCls = isAllow ? 'danger' : '';
 
-    el.innerHTML = items.map((item) => {
-      const pct = Math.max(2, Math.round((Number(item.count || 0) / maxCount) * 100));
+    tbody.innerHTML = items.map((item) => {
       const rule = isAllow ? ('@@||' + item.domain + '^') : ('||' + item.domain + '^');
-      return '<div class="rank-item">' +
-        '<div class="rank-meta">' +
-          '<span class="rank-domain" title="' + esc(item.domain) + '">' + esc(item.domain) + '</span>' +
-          '<div class="rank-bar-bg"><div class="' + barCls + '" style="width:' + pct + '%"></div></div>' +
-        '</div>' +
-        '<span class="rank-count">' + esc(fmtNum(item.count)) + '</span>' +
-        '<button type="button" class="' + btnCls + '" data-quick-rule="' + esc(rule) + '">' + btnLabel + '</button>' +
-      '</div>';
+      return '<tr>' +
+        '<td class="rank-domain-cell" title="' + esc(item.domain) + '">' + esc(item.domain) + '</td>' +
+        '<td>' + renderPctCell(item.count, total, fillCls) + '</td>' +
+        '<td class="num">' + esc(fmtNum(item.count)) + '</td>' +
+        '<td class="num"><button type="button" class="' + btnCls + '" data-quick-rule="' + esc(rule) + '">' + btnLabel + '</button></td>' +
+      '</tr>';
+    }).join('');
+  }
+
+  function renderTopClientsTable(items) {
+    const tbody = $('topClientsBody');
+    if (!tbody) return;
+    if (!items || !items.length) {
+      tbody.innerHTML = '<tr><td colspan="3" class="empty-cell">None yet.</td></tr>';
+      return;
+    }
+    const total = items.reduce((acc, c) => acc + Number(c.count || 0), 0);
+    tbody.innerHTML = items.map((c) => {
+      const label = c.client || c.client_ip || '-';
+      return '<tr>' +
+        '<td class="rank-domain-cell" title="' + esc(label) + '">' + esc(label) + '</td>' +
+        '<td>' + renderPctCell(c.count, total, 'client') + '</td>' +
+        '<td class="num">' + esc(fmtNum(c.count)) + '</td>' +
+      '</tr>';
     }).join('');
   }
 
   async function refreshDashboard() {
     try {
-      const [stats, summary] = await Promise.all([
+      const [stats, summary, ts] = await Promise.all([
         apiFetch('/api/stats'),
-        apiFetch('/api/stats/summary')
+        apiFetch('/api/stats/summary'),
+        apiFetch('/api/stats/timeseries?hours=24&top=10').catch(() => null)
       ]);
 
       const total = Number(stats.queries_total || 0);
@@ -645,16 +707,11 @@
         '</tr>';
       }).join('') : '<tr><td colspan="6" class="empty-cell">No upstreams reported.</td></tr>';
 
-      renderTimeline(summary.timeline || []);
-      renderRankList('topBlockedList', summary.top_blocked || [], 'allow');
-      renderRankList('topQueriedList', summary.top_queried || [], 'block');
-
-      const clients = summary.top_clients || [];
-      $('topClientsBody').innerHTML = clients.length ? clients.map((c) =>
-        '<tr><td><code>' + esc(c.client_ip) + '</code></td>' +
-        '<td class="num">' + esc(fmtNum(c.count)) + '</td>' +
-        '<td class="num">' + esc(fmtNum(c.blocked)) + '</td></tr>'
-      ).join('') : '<tr><td colspan="3" class="empty-cell">None yet.</td></tr>';
+      const useTs = ts && Array.isArray(ts.buckets) && ts.buckets.length > 0;
+      renderTimeline(useTs ? ts.buckets : (summary.timeline || []));
+      renderTopDomainTable('topBlockedBody', useTs ? (ts.top_blocked || []) : (summary.top_blocked || []), 'allow');
+      renderTopDomainTable('topQueriedBody', useTs ? (ts.top_queried || []) : (summary.top_queried || []), 'block');
+      renderTopClientsTable(useTs ? (ts.top_clients || []) : (summary.top_clients || []));
 
       const qtypes = summary.qtypes || [];
       $('qtypesBody').innerHTML = qtypes.length ? qtypes.map((qt) =>

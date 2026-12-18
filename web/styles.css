@@ -387,9 +387,21 @@ body {
 
 .chart-grid { stroke: var(--border); stroke-width: 1; stroke-dasharray: 2 3; }
 .chart-axis { fill: var(--muted); font-size: 10px; font-family: var(--mono); }
-.bar-allow { fill: var(--accent); }
+.bar-allow { fill: var(--accent); opacity: 0.78; }
 .bar-cache { fill: var(--ok); }
-.bar-block { fill: var(--danger); }
+.bar-block { fill: var(--danger); opacity: 0.92; }
+.bar-allow:hover, .bar-block:hover { opacity: 1; }
+.ts-line-queries { fill: none; stroke: var(--accent); stroke-width: 1.75; stroke-linejoin: round; stroke-linecap: round; }
+.ts-line-blocked { fill: none; stroke: var(--danger); stroke-width: 1.75; stroke-linejoin: round; stroke-linecap: round; }
+
+.pct-col { width: 120px; }
+.pct-cell { display: flex; align-items: center; gap: 6px; }
+.pct-bar-bg { flex: 1; min-width: 48px; height: 6px; border-radius: 99px; background: var(--code-bg); overflow: hidden; }
+.pct-bar-fill { height: 100%; border-radius: 99px; background: var(--accent); }
+.pct-bar-fill.danger { background: var(--danger); }
+.pct-bar-fill.client { background: var(--info); }
+.pct-label { font-family: var(--mono); font-size: 11px; color: var(--muted); width: 34px; text-align: right; font-variant-numeric: tabular-nums; }
+.rank-domain-cell { max-width: 240px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-family: var(--mono); font-size: 12px; }
 
 /* Pool strip */
 .pool-strip {

@@ -33,6 +33,7 @@ add_library(nxdrop_core STATIC
     io/SocketUtil.cpp
     obs/Metrics.cpp
     obs/QueryLog.cpp
+    obs/StatsCollector.cpp
     resolver/ForwardingResolver.cpp
     rules/BinaryFuseFilter.cpp
     rules/ClientMatcher.cpp

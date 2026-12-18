@@ -1070,6 +1070,35 @@ struct AdminServer::Impl {
     res.set_content(NXDROP_TU::compute_stats_summary_json(entries), "application/json");
   }
 
+  void handle_stats_timeseries(const httplib::Request &req, httplib::Response &res) const {
+    if (!check_auth(req, res)) {
+      return;
+    }
+    std::size_t hours = StatsCollector::kDefaultHours;
+    if (req.has_param("hours")) {
+      const std::string param = req.get_param_value("hours");
+      std::size_t parsed = 0;
+      const auto [ptr, ec] = std::from_chars(param.data(), param.data() + param.size(), parsed);
+      if (ec == std::errc{} && ptr == param.data() + param.size()) {
+        hours = std::clamp<std::size_t>(parsed, 1, StatsCollector::kMaxHours);
+      }
+    }
+    std::size_t top_n = StatsCollector::kDefaultTopN;
+    if (req.has_param("top")) {
+      const std::string param = req.get_param_value("top");
+      std::size_t parsed = 0;
+      const auto [ptr, ec] = std::from_chars(param.data(), param.data() + param.size(), parsed);
+      if (ec == std::errc{} && ptr == param.data() + param.size()) {
+        top_n = std::clamp<std::size_t>(parsed, 1, 100);
+      }
+    }
+    const std::string body = (config.stats_collector != nullptr)
+                                 ? config.stats_collector->format_json(hours, top_n)
+                                 : R"({"buckets":[],"top_queried":[],"top_blocked":[],"top_clients":[]})";
+    res.status = 200;
+    res.set_content(body, "application/json");
+  }
+
   void annotate_entries(std::vector<QueryLogEntry> &entries) const {
     if (config.annotator == nullptr || entries.empty()) {
       return;
@@ -1655,6 +1684,8 @@ struct AdminServer::Impl {
     server->Get("/api/stats", [this](const httplib::Request &req, httplib::Response &res) { handle_stats(req, res); });
     server->Get("/api/stats/summary",
                 [this](const httplib::Request &req, httplib::Response &res) { handle_stats_summary(req, res); });
+    server->Get("/api/stats/timeseries",
+                [this](const httplib::Request &req, httplib::Response &res) { handle_stats_timeseries(req, res); });
     server->Get("/api/querylog",
                 [this](const httplib::Request &req, httplib::Response &res) { handle_querylog(req, res); });
     server->Post("/api/upstream-mode",

@@ -126,15 +126,17 @@
 
       <section class="panel">
         <div class="panel-head">
-          <h2>Traffic Timeline</h2>
+          <div>
+            <h2>24-Hour Queries vs Blocked</h2>
+            <span class="meta-text" id="tsSummaryMeta">Last 24 hours</span>
+          </div>
           <div class="legend">
-            <span><i class="dot dot-allow"></i>Allowed</span>
-            <span><i class="dot dot-cache"></i>Cached</span>
+            <span><i class="dot dot-allow"></i>Queries</span>
             <span><i class="dot dot-block"></i>Blocked</span>
           </div>
         </div>
         <div class="chart-wrap" id="timelineWrap">
-          <div class="empty-state">No query timeline data yet.</div>
+          <div class="empty-state">No query time-series data yet.</div>
         </div>
       </section>
 
@@ -179,17 +181,27 @@
       <div class="analytics-grid">
         <section class="panel">
           <div class="panel-head"><h2>Top Blocked Domains</h2></div>
-          <div class="rank-list" id="topBlockedList"><div class="empty-state">None yet.</div></div>
+          <div class="tbl-wrap">
+            <table>
+              <thead><tr><th>Domain</th><th class="pct-col">Share</th><th class="num">Count</th><th class="num">Action</th></tr></thead>
+              <tbody id="topBlockedBody"><tr><td colspan="4" class="empty-cell">None yet.</td></tr></tbody>
+            </table>
+          </div>
         </section>
         <section class="panel">
           <div class="panel-head"><h2>Top Queried Domains</h2></div>
-          <div class="rank-list" id="topQueriedList"><div class="empty-state">None yet.</div></div>
+          <div class="tbl-wrap">
+            <table>
+              <thead><tr><th>Domain</th><th class="pct-col">Share</th><th class="num">Count</th><th class="num">Action</th></tr></thead>
+              <tbody id="topQueriedBody"><tr><td colspan="4" class="empty-cell">None yet.</td></tr></tbody>
+            </table>
+          </div>
         </section>
         <section class="panel">
           <div class="panel-head"><h2>Top Clients</h2></div>
           <div class="tbl-wrap">
             <table>
-              <thead><tr><th>Client IP</th><th class="num">Queries</th><th class="num">Blocked</th></tr></thead>
+              <thead><tr><th>Client</th><th class="pct-col">Share</th><th class="num">Queries</th></tr></thead>
               <tbody id="topClientsBody"><tr><td colspan="3" class="empty-cell">None yet.</td></tr></tbody>
             </table>
           </div>

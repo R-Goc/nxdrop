@@ -100,6 +100,7 @@ struct AdminConfig {
   bool query_log_compress{true};
   std::uint64_t query_log_max_bytes{0};
   std::uint32_t query_log_retention_days{30};
+  std::string stats_path;
 
   bool operator==(const AdminConfig &) const = default;
 };

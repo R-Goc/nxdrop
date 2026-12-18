@@ -16,6 +16,7 @@
 #include <limits>
 #include <obs/Metrics.hpp>
 #include <obs/QueryLog.hpp>
+#include <obs/StatsCollector.hpp>
 #include <resolver/ForwardingResolver.hpp>
 #include <rules/ListFetcher.hpp>
 #include <rules/RuleAnnotator.hpp>
@@ -2926,4 +2927,155 @@ disallowed_domains = ["Internal.Example.", "corp.invalid"]
   CHECK_FALSE(nxdrop::load_config_from_string("[server]\nallowed_clients = [\"not-an-ip\"]\n").has_value());
   CHECK_FALSE(nxdrop::load_config_from_string("[server]\ndisallowed_clients = [\"10.0.0.0/99\"]\n").has_value());
   CHECK_FALSE(nxdrop::load_config_from_string("[server]\ndisallowed_domains = [\"...\"]\n").has_value());
+}
+
+TEST_CASE("StatsCollector tracks hourly buckets, Top-N rankings, bounded cardinality, and persistence",
+          "[obs][stats]") {
+  const auto now_ms =
+      std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch())
+          .count();
+  const std::int64_t hour_ms = nxdrop::StatsCollector::kHourMs;
+  const std::int64_t cur_hour_ms = (now_ms / hour_ms) * hour_ms;
+
+  nxdrop::StatsCollector stats(32);
+
+  // Two queries in previous hour, three queries in current hour.
+  stats.record(cur_hour_ms - hour_ms + 1000, "example.com", "192.168.1.10", nxdrop::MatchAction::Allow,
+               nxdrop::CacheLookupStatus::Hit, 200);
+  stats.record(cur_hour_ms - hour_ms + 2000, "ads.example.com.", "192.168.1.10", nxdrop::MatchAction::Block,
+               nxdrop::CacheLookupStatus::Miss, 400);
+
+  stats.record(cur_hour_ms + 1000, "example.com", "192.168.1.10", nxdrop::MatchAction::Allow,
+               nxdrop::CacheLookupStatus::StaleHit, 100);
+  stats.record(cur_hour_ms + 2000, "example.com", "kids-tablet", nxdrop::MatchAction::Rewrite,
+               nxdrop::CacheLookupStatus::Miss, 300);
+  stats.record(cur_hour_ms + 3000, "ads.example.com", "kids-tablet", nxdrop::MatchAction::Block,
+               nxdrop::CacheLookupStatus::Miss, 500);
+
+  const auto snap = stats.snapshot(24, 10, cur_hour_ms + 5000);
+  REQUIRE(snap.buckets.size() == 24);
+  const auto &prev_b = snap.buckets[22];
+  const auto &cur_b = snap.buckets[23];
+  CHECK(prev_b.queries == 2);
+  CHECK(prev_b.blocked == 1);
+  CHECK(prev_b.rewritten == 0);
+  CHECK(prev_b.cache_hits == 1);
+  CHECK(prev_b.latency_us_sum == 600);
+
+  CHECK(cur_b.queries == 3);
+  CHECK(cur_b.blocked == 1);
+  CHECK(cur_b.rewritten == 1);
+  CHECK(cur_b.cache_hits == 1);
+  CHECK(cur_b.latency_us_sum == 900);
+
+  REQUIRE(snap.top_queried.size() == 2);
+  CHECK(snap.top_queried[0].key == "example.com");
+  CHECK(snap.top_queried[0].count == 3);
+  CHECK(snap.top_queried[1].key == "ads.example.com");
+  CHECK(snap.top_queried[1].count == 2);
+
+  REQUIRE(snap.top_blocked.size() == 1);
+  CHECK(snap.top_blocked[0].key == "ads.example.com");
+  CHECK(snap.top_blocked[0].count == 2);
+
+  REQUIRE(snap.top_clients.size() == 2);
+  CHECK(snap.top_clients[0].key == "192.168.1.10");
+  CHECK(snap.top_clients[0].count == 3);
+  CHECK(snap.top_clients[1].key == "kids-tablet");
+  CHECK(snap.top_clients[1].count == 2);
+
+  // Persistence round-trip.
+  const NXDROP_TU::TempFileGuard tmp("stats_collector.bin");
+  REQUIRE(stats.save_to_file(tmp.path.string()).has_value());
+
+  nxdrop::StatsCollector reloaded(32);
+  REQUIRE(reloaded.load_from_file(tmp.path.string()).has_value());
+  const auto rsnap = reloaded.snapshot(24, 10, cur_hour_ms + 5000);
+  CHECK(rsnap.buckets == snap.buckets);
+  CHECK(rsnap.top_queried == snap.top_queried);
+  CHECK(rsnap.top_blocked == snap.top_blocked);
+  CHECK(rsnap.top_clients == snap.top_clients);
+
+  // High-cardinality flood must stay bounded and preserve heavy hitter exact count.
+  nxdrop::StatsCollector bounded(16);
+  for (int i = 0; i < 20; ++i) {
+    bounded.record(cur_hour_ms + i, "popular.example", "10.0.0.1", nxdrop::MatchAction::Allow,
+                   nxdrop::CacheLookupStatus::Miss, 100);
+  }
+  for (int i = 0; i < 500; ++i) {
+    bounded.record(cur_hour_ms + i, "rand-" + std::to_string(i) + ".example", "10.0.0." + std::to_string(i),
+                   nxdrop::MatchAction::Block, nxdrop::CacheLookupStatus::Miss, 50);
+  }
+  const auto bsnap = bounded.snapshot(24, 100, cur_hour_ms + 1000);
+  CHECK(bsnap.top_queried.size() <= 16);
+  CHECK(bsnap.top_blocked.size() <= 16);
+  CHECK(bsnap.top_clients.size() <= 16);
+  REQUIRE_FALSE(bsnap.top_queried.empty());
+  CHECK(bsnap.top_queried[0].key == "popular.example");
+  CHECK(bsnap.top_queried[0].count == 20);
+  CHECK(bsnap.buckets.back().queries == 520);
+  CHECK(bsnap.buckets.back().blocked == 500);
+}
+
+TEST_CASE("AdminServer serves authenticated GET /api/stats/timeseries", "[admin][stats]") {
+  nxdrop::StatsCollector stats;
+  const auto now_ms =
+      std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch())
+          .count();
+  stats.record(now_ms, "api.example.com", "192.168.1.42", nxdrop::MatchAction::Allow, nxdrop::CacheLookupStatus::Hit,
+               250);
+  stats.record(now_ms, "tracker.example.com", "192.168.1.42", nxdrop::MatchAction::Block,
+               nxdrop::CacheLookupStatus::Miss, 150);
+
+  auto srv_res = nxdrop::AdminServer::create(nxdrop::AdminServerConfig{
+      .listen_host = "127.0.0.1",
+      .listen_port = 0,
+      .auth_token = "secret-ts-token",
+      .stats_collector = &stats,
+  });
+  REQUIRE(srv_res.has_value());
+  REQUIRE((*srv_res)->start().has_value());
+  const std::uint16_t port = (*srv_res)->bound_port();
+
+  httplib::Client cli("127.0.0.1", port);
+  auto unauth = cli.Get("/api/stats/timeseries?hours=6&top=5");
+  REQUIRE(unauth);
+  CHECK(unauth->status == 401);
+
+  httplib::Headers hdrs{{"Authorization", "Bearer secret-ts-token"}};
+  auto res = cli.Get("/api/stats/timeseries?hours=6&top=5", hdrs);
+  REQUIRE(res);
+  CHECK(res->status == 200);
+  CHECK(res->body.contains(R"("buckets":[)"));
+  CHECK(res->body.contains(R"("hour_ms":)"));
+  CHECK(res->body.contains(R"("queries":2)"));
+  CHECK(res->body.contains(R"("blocked":1)"));
+  CHECK(res->body.contains(R"("cache_hits":1)"));
+  CHECK(res->body.contains(R"("avg_latency_us":200)"));
+  CHECK(res->body.contains(R"("top_queried":[)"));
+  CHECK(res->body.contains(R"("domain":"api.example.com")"));
+  CHECK(res->body.contains(R"("top_blocked":[{"domain":"tracker.example.com","count":1}])"));
+  CHECK(res->body.contains(R"("top_clients":[{"client":"192.168.1.42","count":2}])"));
+
+  (*srv_res)->stop();
+}
+
+TEST_CASE("Config round-trips admin.stats_path in TOML and JSON", "[config][stats]") {
+  const auto cfg = nxdrop::load_config_from_string(R"(
+[admin]
+enabled = true
+listen = "127.0.0.1:8080"
+stats_path = "/var/lib/nxdrop/stats.bin"
+)");
+  REQUIRE(cfg.has_value());
+  CHECK(cfg->admin.stats_path == "/var/lib/nxdrop/stats.bin");
+
+  const std::string emitted = nxdrop::serialize_config_to_toml(*cfg);
+  CHECK(emitted.contains(R"(stats_path = "/var/lib/nxdrop/stats.bin")"));
+  const auto reparsed = nxdrop::load_config_from_string(emitted);
+  REQUIRE(reparsed.has_value());
+  CHECK(reparsed->admin.stats_path == "/var/lib/nxdrop/stats.bin");
+
+  const std::string json = nxdrop::format_config_json(*cfg, "/etc/nxdrop/config.toml", true);
+  CHECK(json.contains(R"("stats_path":"/var/lib/nxdrop/stats.bin")"));
 }
