@@ -14,6 +14,7 @@
 #include <limits>
 #include <obs/QueryLog.hpp>
 #include <rules/ClientMatcher.hpp>
+#include <rules/ServiceCatalog.hpp>
 #include <span>
 #include <toml++/toml.hpp>
 #include <unistd.h>
@@ -364,6 +365,45 @@ namespace NXDROP_TU {
   return {};
 }
 
+[[nodiscard]] Status parse_rules_services_fields(const toml::table &tbl, RulesConfig &out) {
+  if (const toml::array *services = tbl["blocked_services"].as_array(); services != nullptr) {
+    for (const toml::node &elem : *services) {
+      const auto svc = elem.value<std::string>();
+      if (!svc.has_value() || svc->empty()) {
+        return std::unexpected(Error{.code = ErrorCode::InvalidArgument,
+                                     .sys_errno = 0,
+                                     .message = "rules.blocked_services entries must be non-empty strings"});
+      }
+      if (find_blocked_service(*svc) == nullptr) {
+        return std::unexpected(Error{.code = ErrorCode::InvalidArgument,
+                                     .sys_errno = 0,
+                                     .message = std::format("unknown blocked service id '{}'", *svc)});
+      }
+      out.blocked_services.push_back(*svc);
+    }
+  }
+  if (const auto v = tbl["safe_search_enabled"].value<bool>(); v.has_value()) {
+    out.safe_search_enabled = *v;
+  }
+  if (const toml::array *engines = tbl["safe_search_engines"].as_array(); engines != nullptr) {
+    for (const toml::node &elem : *engines) {
+      const auto eng = elem.value<std::string>();
+      if (!eng.has_value() || eng->empty()) {
+        return std::unexpected(Error{.code = ErrorCode::InvalidArgument,
+                                     .sys_errno = 0,
+                                     .message = "rules.safe_search_engines entries must be non-empty strings"});
+      }
+      if (find_safe_search_engine(*eng) == nullptr) {
+        return std::unexpected(Error{.code = ErrorCode::InvalidArgument,
+                                     .sys_errno = 0,
+                                     .message = std::format("unknown safe search engine id '{}'", *eng)});
+      }
+      out.safe_search_engines.push_back(*eng);
+    }
+  }
+  return {};
+}
+
 [[nodiscard]] Status parse_rules_table(const toml::table &tbl, RulesConfig &out) {
   if (const auto v = tbl["update_interval_secs"].value<std::int64_t>(); v.has_value()) {
     constexpr std::int64_t kMaxUpdateIntervalSecs = 2592000;
@@ -390,6 +430,9 @@ namespace NXDROP_TU {
       }
       out.custom_rules.push_back(*rule);
     }
+  }
+  if (const auto st = parse_rules_services_fields(tbl, out); !st) {
+    return st;
   }
   if (const toml::array *lists = tbl["lists"].as_array(); lists != nullptr) {
     for (const toml::node &node : *lists) {
@@ -756,6 +799,13 @@ void append_toml_admin_section(const AdminConfig &admin, bool redact_auth_token,
     out += std::format("dhcp_leases_path = {}\n", toml_quote_string(cfg.rules.dhcp_leases_path));
   }
   out += std::format("custom_rules = {}\n", format_toml_string_array(cfg.rules.custom_rules));
+  if (!cfg.rules.blocked_services.empty()) {
+    out += std::format("blocked_services = {}\n", format_toml_string_array(cfg.rules.blocked_services));
+  }
+  out += std::format("safe_search_enabled = {}\n", cfg.rules.safe_search_enabled ? "true" : "false");
+  if (!cfg.rules.safe_search_engines.empty()) {
+    out += std::format("safe_search_engines = {}\n", format_toml_string_array(cfg.rules.safe_search_engines));
+  }
   for (const FilterListConfig &fl : cfg.rules.lists) {
     out += "\n[[rules.lists]]\n";
     if (!fl.name.empty()) {
@@ -1063,7 +1113,7 @@ std::string format_config_json(const NxdropConfig &cfg, std::string_view config_
   const std::string redacted_toml = NXDROP_TU::serialize_config_to_toml_impl(cfg, true);
 
   return std::format(
-      R"({{"config_path":"{}","writable":{},"server":{{"listen_udp":"{}","workers":{},"reuse_port":{},"block_mode":"{}","block_ipv4":"{}","block_ipv6":"{}","blocked_response_ttl":{},"ratelimit_qps":{},"allowed_clients":{},"disallowed_clients":{},"disallowed_domains":{},"tls_cert":"{}","tls_key":"{}","listen_tcp":"{}","listen_dot":"{}","listen_doh":"{}","listen_doq":"{}","listen_doh3":"{}"}},"upstreams":{{"policy":"{}","timeout_ms":{},"servers":{},"fallbacks":{},"bootstrap":{},"conditional":{}}},"cache":{{"shard_count":{},"max_entries_per_shard":{},"stale_grace_secs":{},"stale_reply_ttl_secs":{},"min_ttl_secs":{},"max_ttl_secs":{},"optimistic":{},"optimistic_max_age_secs":{}}},"rules":{{"update_interval_secs":{},"lists_dir":"{}","dhcp_leases_path":"{}","custom_rules":{},"lists":{}}},"clients":{},"admin":{{"enabled":{},"listen":"{}","auth_token_set":{},"auth_username":"{}","auth_password_configured":{},"tls_cert":"{}","tls_key":"{}","session_ttl_secs":{},"query_log_path":"{}","query_log_flush_secs":{},"query_log_compress":{},"query_log_max_bytes":{},"query_log_retention_days":{},"stats_path":"{}"}},"toml":"{}"}})",
+      R"({{"config_path":"{}","writable":{},"server":{{"listen_udp":"{}","workers":{},"reuse_port":{},"block_mode":"{}","block_ipv4":"{}","block_ipv6":"{}","blocked_response_ttl":{},"ratelimit_qps":{},"allowed_clients":{},"disallowed_clients":{},"disallowed_domains":{},"tls_cert":"{}","tls_key":"{}","listen_tcp":"{}","listen_dot":"{}","listen_doh":"{}","listen_doq":"{}","listen_doh3":"{}"}},"upstreams":{{"policy":"{}","timeout_ms":{},"servers":{},"fallbacks":{},"bootstrap":{},"conditional":{}}},"cache":{{"shard_count":{},"max_entries_per_shard":{},"stale_grace_secs":{},"stale_reply_ttl_secs":{},"min_ttl_secs":{},"max_ttl_secs":{},"optimistic":{},"optimistic_max_age_secs":{}}},"rules":{{"update_interval_secs":{},"lists_dir":"{}","dhcp_leases_path":"{}","custom_rules":{},"blocked_services":{},"safe_search_enabled":{},"safe_search_engines":{},"lists":{}}},"clients":{},"admin":{{"enabled":{},"listen":"{}","auth_token_set":{},"auth_username":"{}","auth_password_configured":{},"tls_cert":"{}","tls_key":"{}","session_ttl_secs":{},"query_log_path":"{}","query_log_flush_secs":{},"query_log_compress":{},"query_log_max_bytes":{},"query_log_retention_days":{},"stats_path":"{}"}},"toml":"{}"}})",
       escape_json_string(config_path), writable ? "true" : "false", escape_json_string(cfg.server.listen_udp),
       cfg.server.workers, cfg.server.reuse_port ? "true" : "false", block_mode_name(cfg.server.block_mode),
       escape_json_string(cfg.server.block_ipv4), escape_json_string(cfg.server.block_ipv6),
@@ -1082,7 +1132,9 @@ std::string format_config_json(const NxdropConfig &cfg, std::string_view config_
       cfg.cache.min_ttl_secs, cfg.cache.max_ttl_secs, cfg.cache.optimistic ? "true" : "false",
       cfg.cache.optimistic_max_age_secs, cfg.rules.update_interval_secs, escape_json_string(cfg.rules.lists_dir),
       escape_json_string(cfg.rules.dhcp_leases_path), NXDROP_TU::format_json_string_array(cfg.rules.custom_rules),
-      lists_json, clients_json, cfg.admin.enabled ? "true" : "false", escape_json_string(cfg.admin.listen),
+      NXDROP_TU::format_json_string_array(cfg.rules.blocked_services), cfg.rules.safe_search_enabled ? "true" : "false",
+      NXDROP_TU::format_json_string_array(cfg.rules.safe_search_engines), lists_json, clients_json,
+      cfg.admin.enabled ? "true" : "false", escape_json_string(cfg.admin.listen),
       !cfg.admin.auth_token.empty() ? "true" : "false", escape_json_string(cfg.admin.auth_username),
       !cfg.admin.auth_password_hash.empty() ? "true" : "false", escape_json_string(cfg.admin.tls_cert),
       escape_json_string(cfg.admin.tls_key), cfg.admin.session_ttl_secs, escape_json_string(cfg.admin.query_log_path),

@@ -485,6 +485,45 @@ std::optional<std::uint16_t> parse_dns_rcode_name(std::string_view name) noexcep
   return std::nullopt;
 }
 
+namespace {
+
+[[nodiscard]] std::optional<std::string> normalize_dnsrewrite_rdata(std::uint16_t rrtype, std::string_view val_sv) {
+  if (rrtype == kDnsTypeA || rrtype == kDnsTypeAaaa) {
+    const auto ip = IpAddr::parse(val_sv);
+    const IpFamily expected = (rrtype == kDnsTypeA) ? IpFamily::V4 : IpFamily::V6;
+    if (!ip.has_value() || ip->family != expected) {
+      return std::nullopt;
+    }
+    return ip->to_string();
+  }
+  if (rrtype == kDnsTypeCname || rrtype == kDnsTypePtr || rrtype == kDnsTypeNs) {
+    if (!NXDROP_TU::is_valid_domain_name(val_sv)) {
+      return std::nullopt;
+    }
+    return NXDROP_TU::normalize_domain(val_sv);
+  }
+  if (rrtype == kDnsTypeMx || rrtype == kDnsTypeHttps || rrtype == kDnsTypeSvcb) {
+    const auto toks = NXDROP_TU::split_whitespace(val_sv);
+    if ((rrtype == kDnsTypeMx && toks.size() != 2) || toks.size() < 2) {
+      return std::nullopt;
+    }
+    const auto num = NXDROP_TU::parse_u16_decimal(toks[0]);
+    if (!num.has_value() || (toks[1] != "." && !NXDROP_TU::is_valid_domain_name(toks[1]))) {
+      return std::nullopt;
+    }
+    std::string out =
+        std::to_string(*num) + " " + (toks[1] == "." ? std::string(".") : NXDROP_TU::normalize_domain(toks[1]));
+    for (std::size_t i = 2; i < toks.size(); ++i) {
+      out.push_back(' ');
+      out += toks[i];
+    }
+    return out;
+  }
+  return std::string(val_sv);
+}
+
+} // namespace
+
 std::optional<DnsRewriteSpec> parse_dnsrewrite_value(std::string_view value) {
   const std::string_view trimmed = NXDROP_TU::trim_ascii(value);
   if (trimmed.empty()) {
@@ -531,59 +570,12 @@ std::optional<DnsRewriteSpec> parse_dnsrewrite_value(std::string_view value) {
     return std::nullopt;
   }
 
-  std::string norm_val;
-  if (*rrtype == kDnsTypeA) {
-    const auto ip = IpAddr::parse(val_sv);
-    if (!ip.has_value() || ip->family != IpFamily::V4) {
-      return std::nullopt;
-    }
-    norm_val = ip->to_string();
-  } else if (*rrtype == kDnsTypeAaaa) {
-    const auto ip = IpAddr::parse(val_sv);
-    if (!ip.has_value() || ip->family != IpFamily::V6) {
-      return std::nullopt;
-    }
-    norm_val = ip->to_string();
-  } else if (*rrtype == kDnsTypeCname || *rrtype == kDnsTypePtr || *rrtype == kDnsTypeNs) {
-    if (!NXDROP_TU::is_valid_domain_name(val_sv)) {
-      return std::nullopt;
-    }
-    norm_val = NXDROP_TU::normalize_domain(val_sv);
-  } else if (*rrtype == kDnsTypeMx) {
-    const auto toks = NXDROP_TU::split_whitespace(val_sv);
-    if (toks.size() != 2) {
-      return std::nullopt;
-    }
-    const auto pref = NXDROP_TU::parse_u16_decimal(toks[0]);
-    if (!pref.has_value()) {
-      return std::nullopt;
-    }
-    if (toks[1] != "." && !NXDROP_TU::is_valid_domain_name(toks[1])) {
-      return std::nullopt;
-    }
-    norm_val = std::to_string(*pref) + " " + (toks[1] == "." ? std::string(".") : NXDROP_TU::normalize_domain(toks[1]));
-  } else if (*rrtype == kDnsTypeHttps || *rrtype == kDnsTypeSvcb) {
-    const auto toks = NXDROP_TU::split_whitespace(val_sv);
-    if (toks.size() < 2) {
-      return std::nullopt;
-    }
-    const auto prio = NXDROP_TU::parse_u16_decimal(toks[0]);
-    if (!prio.has_value()) {
-      return std::nullopt;
-    }
-    if (toks[1] != "." && !NXDROP_TU::is_valid_domain_name(toks[1])) {
-      return std::nullopt;
-    }
-    norm_val = std::to_string(*prio) + " " + (toks[1] == "." ? std::string(".") : NXDROP_TU::normalize_domain(toks[1]));
-    for (std::size_t i = 2; i < toks.size(); ++i) {
-      norm_val.push_back(' ');
-      norm_val += toks[i];
-    }
-  } else {
-    norm_val = std::string(val_sv);
+  auto norm_val = normalize_dnsrewrite_rdata(*rrtype, val_sv);
+  if (!norm_val.has_value()) {
+    return std::nullopt;
   }
 
-  return DnsRewriteSpec{.rcode = *rcode, .rrtype = *rrtype, .value = std::move(norm_val)};
+  return DnsRewriteSpec{.rcode = *rcode, .rrtype = *rrtype, .value = std::move(*norm_val)};
 }
 
 std::vector<ParsedRule> parse_rule_line(std::string_view line, std::uint16_t list_idx, std::uint64_t file_offset) {

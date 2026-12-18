@@ -31,11 +31,20 @@ struct ConfigSaveResult {
   std::uint32_t rule_count{0};
 };
 
+struct ServicesState {
+  std::vector<std::string> blocked_services;
+  bool safe_search_enabled{false};
+  std::vector<std::string> safe_search_engines;
+};
+
 struct RulesOverview {
   std::uint64_t generation{0};
   std::uint32_t rule_count{0};
   std::vector<FilterListConfig> lists;
   std::vector<std::string> custom_rules;
+  std::vector<std::string> blocked_services;
+  bool safe_search_enabled{false};
+  std::vector<std::string> safe_search_engines;
   std::uint32_t update_interval_secs{3600};
   std::int64_t last_update_check_ms{0};
   std::int64_t last_update_changed_ms{0};
@@ -83,6 +92,7 @@ struct AdminServerConfig {
       on_add_list{};                                                       // NOLINT(readability-redundant-member-init)
   std::function<Result<RulesOverview>(std::string_view)> on_remove_list{}; // NOLINT(readability-redundant-member-init)
   std::function<Result<ListUpdateSummary>()> on_check_updates{};           // NOLINT(readability-redundant-member-init)
+  std::function<Status(const ServicesState &)> on_set_services{};          // NOLINT(readability-redundant-member-init)
   std::function<std::size_t()> on_clear_cache{};                           // NOLINT(readability-redundant-member-init)
 };
 

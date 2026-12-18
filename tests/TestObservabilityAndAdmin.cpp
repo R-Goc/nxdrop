@@ -21,6 +21,7 @@
 #include <rules/ListFetcher.hpp>
 #include <rules/RuleAnnotator.hpp>
 #include <rules/RuleEngine.hpp>
+#include <rules/RuleManager.hpp>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -946,6 +947,9 @@ TEST_CASE("AdminServer extended API: stats summary, querylog filters, rules CRUD
                 .rule_count = snap->rule_count,
                 .lists = lists,
                 .custom_rules = custom_rules,
+                .blocked_services = {},
+                .safe_search_enabled = false,
+                .safe_search_engines = {},
             };
           },
       .on_remove_rule = [&](std::string_view rule) -> nxdrop::Status {
@@ -1330,6 +1334,9 @@ TEST_CASE("AdminServer list catalog, add/remove lists, and ETag-aware check-upda
         .rule_count = snap->rule_count,
         .lists = lists,
         .custom_rules = {},
+        .blocked_services = {},
+        .safe_search_enabled = false,
+        .safe_search_engines = {},
         .update_interval_secs = 3600,
         .last_update_check_ms = last_check_ms,
         .last_update_changed_ms = last_changed_ms,
@@ -3042,7 +3049,7 @@ TEST_CASE("AdminServer serves authenticated GET /api/stats/timeseries", "[admin]
   REQUIRE(unauth);
   CHECK(unauth->status == 401);
 
-  httplib::Headers hdrs{{"Authorization", "Bearer secret-ts-token"}};
+  const httplib::Headers hdrs{{"Authorization", "Bearer secret-ts-token"}};
   auto res = cli.Get("/api/stats/timeseries?hours=6&top=5", hdrs);
   REQUIRE(res);
   CHECK(res->status == 200);
@@ -3078,4 +3085,127 @@ stats_path = "/var/lib/nxdrop/stats.bin"
 
   const std::string json = nxdrop::format_config_json(*cfg, "/etc/nxdrop/config.toml", true);
   CHECK(json.contains(R"("stats_path":"/var/lib/nxdrop/stats.bin")"));
+}
+
+TEST_CASE("Config round-trips and validates blocked services and Safe Search settings", "[config][services]") {
+  constexpr std::string_view kServicesToml = R"(
+[server]
+listen_udp = "127.0.0.1:5353"
+
+[rules]
+blocked_services = ["tiktok", "roblox"]
+safe_search_enabled = true
+safe_search_engines = ["google", "bing"]
+)";
+
+  const auto orig = nxdrop::load_config_from_string(kServicesToml);
+  REQUIRE(orig.has_value());
+  CHECK(orig->rules.blocked_services == std::vector<std::string>{"tiktok", "roblox"});
+  CHECK(orig->rules.safe_search_enabled == true);
+  CHECK(orig->rules.safe_search_engines == std::vector<std::string>{"google", "bing"});
+
+  const std::string emitted = nxdrop::serialize_config_to_toml(*orig);
+  const auto roundtrip = nxdrop::load_config_from_string(emitted);
+  REQUIRE(roundtrip.has_value());
+  CHECK(roundtrip->rules.blocked_services == orig->rules.blocked_services);
+  CHECK(roundtrip->rules.safe_search_enabled == orig->rules.safe_search_enabled);
+  CHECK(roundtrip->rules.safe_search_engines == orig->rules.safe_search_engines);
+
+  const std::string json = nxdrop::format_config_json(*orig, "/etc/nxdrop/config.toml", true);
+  CHECK(json.contains(R"("blocked_services":["tiktok","roblox"])"));
+  CHECK(json.contains(R"("safe_search_enabled":true)"));
+  CHECK(json.contains(R"("safe_search_engines":["google","bing"])"));
+
+  // Validation errors:
+  CHECK_FALSE(nxdrop::load_config_from_string("[rules]\nblocked_services = [\"unknown_svc\"]\n").has_value());
+  CHECK_FALSE(nxdrop::load_config_from_string("[rules]\nblocked_services = [\"\"]\n").has_value());
+  CHECK_FALSE(nxdrop::load_config_from_string("[rules]\nsafe_search_engines = [\"unknown_engine\"]\n").has_value());
+  CHECK_FALSE(nxdrop::load_config_from_string("[rules]\nsafe_search_engines = [\"\"]\n").has_value());
+}
+
+TEST_CASE("AdminServer GET and POST /api/services manage blocked services and Safe Search live", "[admin][services]") {
+  nxdrop::RuleStore store;
+  nxdrop::RuleManager mgr({}, {}, "", 0, &store, nullptr);
+  REQUIRE(mgr.reload().has_value());
+
+  int persist_calls = 0;
+  mgr.set_persist_callback([&] { ++persist_calls; });
+
+  auto server_res = nxdrop::AdminServer::create(nxdrop::AdminServerConfig{
+      .listen_host = "127.0.0.1",
+      .listen_port = 0,
+      .auth_token = "svc-secret",
+      .rule_store = &store,
+      .on_get_rules = [&mgr] { return mgr.overview(); },
+      .on_set_services =
+          [&mgr](const nxdrop::ServicesState &s) {
+            return mgr.set_services(s.blocked_services, s.safe_search_enabled, s.safe_search_engines);
+          },
+  });
+  REQUIRE(server_res.has_value());
+  nxdrop::AdminServer &admin = **server_res;
+  REQUIRE(admin.start().has_value());
+
+  httplib::Client cli("127.0.0.1", admin.bound_port());
+  const httplib::Headers auth_hdr = {{"Authorization", "Bearer svc-secret"}};
+
+  // Unauthenticated calls are rejected.
+  const auto unauth_get = cli.Get("/api/services");
+  REQUIRE(unauth_get != nullptr);
+  CHECK(unauth_get->status == 401);
+  const auto unauth_post = cli.Post("/api/services", R"({"blocked_services":["tiktok"]})", "application/json");
+  REQUIRE(unauth_post != nullptr);
+  CHECK(unauth_post->status == 401);
+
+  // Initial GET returns full catalog with disabled flags.
+  const auto get1 = cli.Get("/api/services", auth_hdr);
+  REQUIRE(get1 != nullptr);
+  CHECK(get1->status == 200);
+  CHECK(get1->body.contains(R"("id":"tiktok","name":"TikTok","category":"Social","enabled":false)"));
+  CHECK(get1->body.contains(R"("id":"epic_games","name":"Epic Games","category":"Gaming","enabled":false)"));
+  CHECK(get1->body.contains(R"("safe_search_enabled":false)"));
+  CHECK(get1->body.contains(R"("safe_search_engines":[])"));
+
+  // POST updates RuleManager live and invokes persist callback.
+  const auto post1 =
+      cli.Post("/api/services", auth_hdr,
+               R"({"blocked_services":["tiktok"],"safe_search_enabled":true,"safe_search_engines":["google"]})",
+               "application/json");
+  REQUIRE(post1 != nullptr);
+  CHECK(post1->status == 200);
+  CHECK(post1->body.contains(R"("id":"tiktok","name":"TikTok","category":"Social","enabled":true)"));
+  CHECK(post1->body.contains(R"("blocked_services":["tiktok"])"));
+  CHECK(post1->body.contains(R"("safe_search_enabled":true)"));
+  CHECK(post1->body.contains(R"("safe_search_engines":["google"])"));
+  CHECK(persist_calls == 1);
+
+  const auto snap = store.load();
+  CHECK(snap->match("www.tiktok.com").action == nxdrop::MatchAction::Block);
+  const auto google = snap->match(nxdrop::MatchQuery{.qname = "www.google.com", .qtype = nxdrop::kDnsTypeA});
+  REQUIRE(google.action == nxdrop::MatchAction::Rewrite);
+  REQUIRE(google.rewrite == nxdrop::DnsRewriteSpec{.rcode = nxdrop::kDnsRcodeNoError,
+                                                   .rrtype = nxdrop::kDnsTypeCname,
+                                                   .value = "forcesafesearch.google.com"});
+
+  // GET /api/rules/test identifies blocked_services and safe_search list names.
+  const auto test_svc = cli.Get("/api/rules/test?domain=www.tiktok.com&qtype=A", auth_hdr);
+  REQUIRE(test_svc != nullptr);
+  CHECK(test_svc->status == 200);
+  CHECK(test_svc->body.contains(R"("list_name":"blocked_services")"));
+
+  const auto test_ss = cli.Get("/api/rules/test?domain=www.google.com&qtype=A", auth_hdr);
+  REQUIRE(test_ss != nullptr);
+  CHECK(test_ss->status == 200);
+  CHECK(test_ss->body.contains(R"("list_name":"safe_search")"));
+
+  // Invalid payloads are rejected with 400 and leave state intact.
+  CHECK(cli.Post("/api/services", auth_hdr, R"({"blocked_services":["no_such_svc"]})", "application/json")->status ==
+        400);
+  CHECK(cli.Post("/api/services", auth_hdr, R"({"safe_search_engines":["no_such_eng"]})", "application/json")->status ==
+        400);
+  CHECK(cli.Post("/api/services", auth_hdr, R"({"safe_search_enabled":"yes"})", "application/json")->status == 400);
+  CHECK(cli.Post("/api/services", auth_hdr, R"({"blocked_services":[123]})", "application/json")->status == 400);
+  CHECK(persist_calls == 1);
+
+  admin.stop();
 }

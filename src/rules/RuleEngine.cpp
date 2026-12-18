@@ -995,7 +995,7 @@ void match_tier2(const RuleSnapshot &snap, const ShortcutIndex &index, std::uint
   std::array<std::uint32_t, 64> seen{};
   std::size_t seen_count = 0;
 
-  const auto done = [&]() noexcept {
+  const auto done = [&] noexcept {
     if (best.priority == MatchPriority::ImportantAllow) {
       return true;
     }
@@ -1257,18 +1257,53 @@ std::shared_ptr<const RuleSnapshot> RuleCompiler::build_impl(std::uint64_t gener
   std::vector<std::string> tier3_override_sources;
   std::uint32_t active_rules = 0;
 
+  const auto is_filtered_out = [&badfilter_keys](const CompactRule &r,
+                                                 std::array<char, kMaxDnsNameLen + 16> &canon_buf) noexcept {
+    if ((r.flags & kRuleFlagBadfilter) != 0U) {
+      return true;
+    }
+    if (badfilter_keys.empty()) {
+      return false;
+    }
+    const std::string_view ckey = r.canonical_key.empty()
+                                      ? NXDROP_TU::canonical_key_for_plain(r.kind, r.flags, r.pattern, canon_buf)
+                                      : r.canonical_key;
+    return badfilter_keys.contains(ckey);
+  };
+
+  const auto register_regex_rule = [&](std::uint32_t rule_idx, std::uint8_t prio, bool has_rw, bool is_override,
+                                       std::string &regex_src) {
+    if (!rule_candidates.empty()) {
+      const auto cand_start = static_cast<std::uint32_t>(all_candidates.size());
+      for (const std::uint64_t key : rule_candidates) {
+        all_candidates.push_back(key);
+        ++key_freq[key];
+      }
+      pending_tier2.push_back(NXDROP_TU::PendingShortcutRule{
+          .rule_idx = rule_idx,
+          .cand_start = cand_start,
+          .cand_count = static_cast<std::uint32_t>(rule_candidates.size()),
+          .priority = prio,
+          .is_override = is_override,
+      });
+      snap->tier2_max_priority = std::max(snap->tier2_max_priority, prio);
+      snap->has_tier2_rewrites = snap->has_tier2_rewrites || has_rw;
+      return;
+    }
+    snap->tier3_fallback_indices.push_back(rule_idx);
+    tier3_all_sources.push_back(regex_src);
+    if (is_override) {
+      snap->tier3_override_indices.push_back(rule_idx);
+      tier3_override_sources.push_back(std::move(regex_src));
+    }
+    snap->tier3_max_priority = std::max(snap->tier3_max_priority, prio);
+    snap->has_tier3_rewrites = snap->has_tier3_rewrites || has_rw;
+  };
+
   std::array<char, kMaxDnsNameLen + 16> canon_buf{};
   for (const CompactRule &r : rules) {
-    if ((r.flags & kRuleFlagBadfilter) != 0U) {
+    if (is_filtered_out(r, canon_buf)) {
       continue;
-    }
-    if (!badfilter_keys.empty()) {
-      const std::string_view ckey = r.canonical_key.empty()
-                                        ? NXDROP_TU::canonical_key_for_plain(r.kind, r.flags, r.pattern, canon_buf)
-                                        : r.canonical_key;
-      if (badfilter_keys.contains(ckey)) {
-        continue;
-      }
     }
 
     std::uint32_t mod_idx = kNoModifierIdx;
@@ -1320,36 +1355,7 @@ std::shared_ptr<const RuleSnapshot> RuleCompiler::build_impl(std::uint64_t gener
         .file_offset = r.file_offset,
     });
     ++active_rules;
-
-    if (!rule_candidates.empty()) {
-      const auto cand_start = static_cast<std::uint32_t>(all_candidates.size());
-      for (const std::uint64_t key : rule_candidates) {
-        all_candidates.push_back(key);
-        ++key_freq[key];
-      }
-      pending_tier2.push_back(NXDROP_TU::PendingShortcutRule{
-          .rule_idx = rule_idx,
-          .cand_start = cand_start,
-          .cand_count = static_cast<std::uint32_t>(rule_candidates.size()),
-          .priority = prio,
-          .is_override = is_override,
-      });
-      snap->tier2_max_priority = std::max(snap->tier2_max_priority, prio);
-      if (has_rw) {
-        snap->has_tier2_rewrites = true;
-      }
-    } else {
-      snap->tier3_fallback_indices.push_back(rule_idx);
-      tier3_all_sources.push_back(regex_src);
-      if (is_override) {
-        snap->tier3_override_indices.push_back(rule_idx);
-        tier3_override_sources.push_back(std::move(regex_src));
-      }
-      snap->tier3_max_priority = std::max(snap->tier3_max_priority, prio);
-      if (has_rw) {
-        snap->has_tier3_rewrites = true;
-      }
-    }
+    register_regex_rule(rule_idx, prio, has_rw, is_override, regex_src);
   }
 
   badfilter_keys.clear();

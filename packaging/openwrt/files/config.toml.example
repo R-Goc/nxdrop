@@ -76,6 +76,14 @@ custom_rules = [
     "||ads.example.com^",
     "@@||safe.example.com^",
 ]
+# Built-in blocked services (youtube, tiktok, instagram, facebook, twitter,
+# discord, reddit, twitch, netflix, roblox, snapchat, whatsapp, telegram,
+# steam, epic_games, spotify):
+# blocked_services = ["tiktok", "roblox"]
+# Safe Search enforcement (empty safe_search_engines enables all supported engines:
+# google, bing, youtube, duckduckgo, pixabay, yandex):
+safe_search_enabled = false
+# safe_search_engines = ["google", "bing", "youtube", "duckduckgo", "pixabay", "yandex"]
 
 [[rules.lists]]
 name = "hagezi-pro"

@@ -22,7 +22,9 @@ namespace nxdrop {
 class RuleManager {
 public:
   RuleManager(std::vector<FilterListConfig> lists, std::vector<std::string> custom_rules, std::string lists_dir,
-              std::uint32_t update_interval_secs, RuleStore *store, RuleAnnotator *annotator);
+              std::uint32_t update_interval_secs, RuleStore *store, RuleAnnotator *annotator,
+              std::vector<std::string> blocked_services = {}, bool safe_search_enabled = false,
+              std::vector<std::string> safe_search_engines = {});
 
   void set_persist_callback(std::function<void()> cb);
   void set_update_interval_secs(std::uint32_t secs);
@@ -33,6 +35,8 @@ public:
   [[nodiscard]] Status add_custom_rule(std::string_view rule);
   [[nodiscard]] Status remove_custom_rule(std::string_view rule);
   [[nodiscard]] Status set_rules(std::vector<FilterListConfig> lists, std::vector<std::string> custom_rules);
+  [[nodiscard]] Status set_services(std::vector<std::string> blocked_services, bool safe_search_enabled,
+                                    std::vector<std::string> safe_search_engines, bool persist = true);
   [[nodiscard]] Result<RulesOverview> add_filter_list(FilterListConfig fl);
   [[nodiscard]] Result<RulesOverview> remove_filter_list(std::string_view name);
   [[nodiscard]] Result<ListUpdateSummary> check_for_updates();
@@ -47,6 +51,9 @@ private:
   mutable std::mutex mu_;
   std::vector<FilterListConfig> lists_;
   std::vector<std::string> custom_rules_;
+  std::vector<std::string> blocked_services_;
+  bool safe_search_enabled_{false};
+  std::vector<std::string> safe_search_engines_;
   std::string lists_dir_;
   std::uint32_t update_interval_secs_{3600};
   std::int64_t last_update_check_ms_{0};

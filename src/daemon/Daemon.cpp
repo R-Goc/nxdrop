@@ -141,6 +141,11 @@ start_admin_server(const AdminConfig &admin_cfg, Metrics &metrics, QueryLog &que
       .on_add_list = [&rule_manager](const FilterListConfig &fl) { return rule_manager.add_filter_list(fl); },
       .on_remove_list = [&rule_manager](std::string_view name) { return rule_manager.remove_filter_list(name); },
       .on_check_updates = [&rule_manager] { return rule_manager.check_for_updates(); },
+      .on_set_services =
+          [&rule_manager](const ServicesState &state) {
+            return rule_manager.set_services(state.blocked_services, state.safe_search_enabled,
+                                             state.safe_search_engines);
+          },
       .on_clear_cache = [resolver] { return (resolver != nullptr) ? resolver->clear_cache() : std::size_t{0}; },
   });
   if (!admin_res) {
@@ -155,8 +160,8 @@ start_admin_server(const AdminConfig &admin_cfg, Metrics &metrics, QueryLog &que
 }
 
 void run_signal_and_dhcp_loop(DaemonSignals signals, ClientRegistry &client_registry, const std::string &dhcp_path,
-                              RuleManager &rule_manager, const RuleStore &rule_store, StatsCollector &stats_collector,
-                              const std::string &stats_path) {
+                              RuleManager &rule_manager, const RuleStore &rule_store,
+                              const StatsCollector &stats_collector, const std::string &stats_path) {
   auto last_dhcp_check = std::chrono::steady_clock::now();
   auto last_stats_save = last_dhcp_check;
   while (signals.stop_requested == nullptr || *signals.stop_requested == 0) {
@@ -264,7 +269,8 @@ int run_daemon(const NxdropConfig &cfg, const std::string &config_path, DaemonSi
   RuleStore rule_store;
   const std::string lists_dir = resolve_lists_dir(cfg.rules.lists_dir, config_path);
   RuleManager rule_manager(cfg.rules.lists, cfg.rules.custom_rules, lists_dir, cfg.rules.update_interval_secs,
-                           &rule_store, annotator.get());
+                           &rule_store, annotator.get(), cfg.rules.blocked_services, cfg.rules.safe_search_enabled,
+                           cfg.rules.safe_search_engines);
   if (const auto st = rule_manager.reload(); !st) {
     std::println(stderr, "nxdrop: failed to load initial rules: {}", st.error().message);
     return 1;

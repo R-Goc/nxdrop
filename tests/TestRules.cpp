@@ -14,6 +14,7 @@
 #include <rules/RuleEngine.hpp>
 #include <rules/RuleManager.hpp>
 #include <rules/RuleParser.hpp>
+#include <rules/ServiceCatalog.hpp>
 #include <string>
 #include <string_view>
 #include <unistd.h>
@@ -725,4 +726,123 @@ TEST_CASE("FilterListConfig enabled and whitelist flags round-trip in TOML/JSON 
   REQUIRE(snap->match("allowed-by-list.example.com").action == MatchAction::Allow);
 
   std::filesystem::remove_all(tmp_dir);
+}
+
+TEST_CASE("ServiceCatalog exposes required blocked services and Safe Search engines", "[rules][services]") {
+  const auto services = blocked_service_catalog();
+  REQUIRE(services.size() >= 16);
+
+  const std::vector<std::string_view> required_services = {
+      "youtube", "tiktok", "instagram", "facebook", "twitter",  "discord", "reddit",     "twitch",
+      "netflix", "roblox", "snapchat",  "whatsapp", "telegram", "steam",   "epic_games", "spotify",
+  };
+  for (const std::string_view id : required_services) {
+    const BlockedServiceInfo *info = find_blocked_service(id);
+    REQUIRE(info != nullptr);
+    CHECK(info->id == id);
+    CHECK_FALSE(info->name.empty());
+    CHECK_FALSE(info->category.empty());
+    CHECK_FALSE(info->rules.empty());
+    for (const std::string_view rule : info->rules) {
+      CHECK(rule.starts_with("||"));
+      CHECK(rule.ends_with('^'));
+    }
+  }
+  CHECK(find_blocked_service("nonexistent_service") == nullptr);
+
+  const auto engines = safe_search_engine_catalog();
+  REQUIRE(engines.size() == 6);
+  const std::vector<std::pair<std::string_view, std::string_view>> required_engines = {
+      {"google", "forcesafesearch.google.com"}, {"bing", "strict.bing.com"},
+      {"youtube", "restrict.youtube.com"},      {"duckduckgo", "safe.duckduckgo.com"},
+      {"pixabay", "safesearch.pixabay.com"},    {"yandex", "familysearch.yandex.ru"},
+  };
+  for (const auto &[id, target] : required_engines) {
+    const SafeSearchEngineInfo *eng = find_safe_search_engine(id);
+    REQUIRE(eng != nullptr);
+    CHECK(eng->id == id);
+    CHECK(eng->target == target);
+    CHECK_FALSE(eng->rules.empty());
+  }
+  CHECK(find_safe_search_engine("nonexistent_engine") == nullptr);
+}
+
+TEST_CASE("RuleManager compiles blocked services and Safe Search presets into Tier 1", "[rules][services]") {
+  RuleStore store;
+  RuleManager mgr({}, {}, "", 0, &store, nullptr);
+  REQUIRE(mgr.reload().has_value());
+
+  // Initially nothing is blocked or rewritten.
+  CHECK(store.load()->match("www.tiktok.com").action == MatchAction::Allow);
+  CHECK(store.load()->match("www.google.com").action == MatchAction::Allow);
+
+  // Enable tiktok block + Safe Search (empty engines => all supported engines).
+  REQUIRE(mgr.set_services({"tiktok", "tiktok"}, true, {}).has_value());
+  {
+    const auto ov = mgr.overview();
+    CHECK(ov.blocked_services == std::vector<std::string>{"tiktok"});
+    CHECK(ov.safe_search_enabled == true);
+    CHECK(ov.safe_search_engines.empty());
+
+    const auto snap = store.load();
+    CHECK(snap->match("tiktok.com").action == MatchAction::Block);
+    CHECK(snap->match("www.tiktok.com").action == MatchAction::Block);
+    CHECK(snap->match("example.com").action == MatchAction::Allow);
+
+    const auto google = snap->match(MatchQuery{.qname = "www.google.com", .qtype = kDnsTypeA});
+    REQUIRE(google.action == MatchAction::Rewrite);
+    REQUIRE(google.rewrite ==
+            DnsRewriteSpec{.rcode = kDnsRcodeNoError, .rrtype = kDnsTypeCname, .value = "forcesafesearch.google.com"});
+    // Unrelated Google subdomains are not rewritten.
+    CHECK(snap->match(MatchQuery{.qname = "mail.google.com", .qtype = kDnsTypeA}).action == MatchAction::Allow);
+
+    const auto bing = snap->match(MatchQuery{.qname = "www.bing.com", .qtype = kDnsTypeA});
+    REQUIRE(bing.action == MatchAction::Rewrite);
+    REQUIRE(bing.rewrite ==
+            DnsRewriteSpec{.rcode = kDnsRcodeNoError, .rrtype = kDnsTypeCname, .value = "strict.bing.com"});
+
+    const auto yt = snap->match(MatchQuery{.qname = "www.youtube.com", .qtype = kDnsTypeA});
+    REQUIRE(yt.action == MatchAction::Rewrite);
+    REQUIRE(yt.rewrite ==
+            DnsRewriteSpec{.rcode = kDnsRcodeNoError, .rrtype = kDnsTypeCname, .value = "restrict.youtube.com"});
+
+    const auto ddg = snap->match(MatchQuery{.qname = "www.duckduckgo.com", .qtype = kDnsTypeA});
+    REQUIRE(ddg.action == MatchAction::Rewrite);
+    REQUIRE(ddg.rewrite ==
+            DnsRewriteSpec{.rcode = kDnsRcodeNoError, .rrtype = kDnsTypeCname, .value = "safe.duckduckgo.com"});
+
+    const auto pixabay = snap->match(MatchQuery{.qname = "www.pixabay.com", .qtype = kDnsTypeA});
+    REQUIRE(pixabay.action == MatchAction::Rewrite);
+    REQUIRE(pixabay.rewrite ==
+            DnsRewriteSpec{.rcode = kDnsRcodeNoError, .rrtype = kDnsTypeCname, .value = "safesearch.pixabay.com"});
+
+    const auto yandex = snap->match(MatchQuery{.qname = "www.yandex.com", .qtype = kDnsTypeA});
+    REQUIRE(yandex.action == MatchAction::Rewrite);
+    REQUIRE(yandex.rewrite ==
+            DnsRewriteSpec{.rcode = kDnsRcodeNoError, .rrtype = kDnsTypeCname, .value = "familysearch.yandex.ru"});
+  }
+
+  // Blocking youtube takes precedence over Safe Search youtube rewrite.
+  REQUIRE(mgr.set_services({"youtube"}, true, {"google", "youtube"}).has_value());
+  {
+    const auto snap = store.load();
+    CHECK(snap->match("www.youtube.com").action == MatchAction::Block);
+    CHECK(snap->match(MatchQuery{.qname = "www.google.com", .qtype = kDnsTypeA}).action == MatchAction::Rewrite);
+    CHECK(snap->match(MatchQuery{.qname = "www.bing.com", .qtype = kDnsTypeA}).action == MatchAction::Allow);
+    CHECK(snap->match("www.tiktok.com").action == MatchAction::Allow);
+  }
+
+  // Unknown service or engine ID fails without mutating current state.
+  const auto bad_svc = mgr.set_services({"nope"}, true, {});
+  REQUIRE_FALSE(bad_svc.has_value());
+  CHECK(bad_svc.error().code == ErrorCode::InvalidArgument);
+  const auto bad_eng = mgr.set_services({}, true, {"nope"});
+  REQUIRE_FALSE(bad_eng.has_value());
+  CHECK(bad_eng.error().code == ErrorCode::InvalidArgument);
+  CHECK(store.load()->match("www.youtube.com").action == MatchAction::Block);
+
+  // Disabling all restores clean state atomically.
+  REQUIRE(mgr.set_services({}, false, {}).has_value());
+  CHECK(store.load()->match("www.youtube.com").action == MatchAction::Allow);
+  CHECK(store.load()->match(MatchQuery{.qname = "www.google.com", .qtype = kDnsTypeA}).action == MatchAction::Allow);
 }

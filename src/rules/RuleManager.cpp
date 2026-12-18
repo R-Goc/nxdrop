@@ -9,6 +9,7 @@
 #include <format>
 #include <print>
 #include <rules/ListFetcher.hpp>
+#include <rules/ServiceCatalog.hpp>
 #include <utility>
 
 #ifdef __GLIBC__
@@ -32,6 +33,38 @@ namespace NXDROP_TU {
     sv.remove_suffix(1);
   }
   return sv;
+}
+
+[[nodiscard]] Result<std::vector<std::string>> validate_and_dedupe_services(std::vector<std::string> raw) {
+  std::vector<std::string> out;
+  out.reserve(raw.size());
+  for (std::string &id : raw) {
+    if (find_blocked_service(id) == nullptr) {
+      return std::unexpected(Error{.code = ErrorCode::InvalidArgument,
+                                   .sys_errno = 0,
+                                   .message = std::format("unknown blocked service id '{}'", id)});
+    }
+    if (std::ranges::find(out, id) == out.end()) {
+      out.push_back(std::move(id));
+    }
+  }
+  return out;
+}
+
+[[nodiscard]] Result<std::vector<std::string>> validate_and_dedupe_engines(std::vector<std::string> raw) {
+  std::vector<std::string> out;
+  out.reserve(raw.size());
+  for (std::string &id : raw) {
+    if (find_safe_search_engine(id) == nullptr) {
+      return std::unexpected(Error{.code = ErrorCode::InvalidArgument,
+                                   .sys_errno = 0,
+                                   .message = std::format("unknown safe search engine id '{}'", id)});
+    }
+    if (std::ranges::find(out, id) == out.end()) {
+      out.push_back(std::move(id));
+    }
+  }
+  return out;
 }
 
 } // namespace NXDROP_TU
@@ -72,9 +105,12 @@ std::string sanitize_list_filename(std::string_view name) {
 
 RuleManager::RuleManager(std::vector<FilterListConfig> lists, std::vector<std::string> custom_rules,
                          std::string lists_dir, std::uint32_t update_interval_secs, RuleStore *store,
-                         RuleAnnotator *annotator)
-    : lists_(std::move(lists)), custom_rules_(std::move(custom_rules)), lists_dir_(std::move(lists_dir)),
-      update_interval_secs_(update_interval_secs), store_(store), annotator_(annotator) {
+                         RuleAnnotator *annotator, std::vector<std::string> blocked_services, bool safe_search_enabled,
+                         std::vector<std::string> safe_search_engines)
+    : lists_(std::move(lists)), custom_rules_(std::move(custom_rules)), blocked_services_(std::move(blocked_services)),
+      safe_search_enabled_(safe_search_enabled), safe_search_engines_(std::move(safe_search_engines)),
+      lists_dir_(std::move(lists_dir)), update_interval_secs_(update_interval_secs), store_(store),
+      annotator_(annotator) {
   if (update_interval_secs_ > 0) {
     next_update_check_ms_ = NXDROP_TU::now_epoch_ms() + (static_cast<std::int64_t>(update_interval_secs_) * 1000);
   }
@@ -127,6 +163,36 @@ Status RuleManager::set_rules(std::vector<FilterListConfig> lists, std::vector<s
   lists_ = std::move(lists);
   custom_rules_ = std::move(custom_rules);
   return reload_locked();
+}
+
+Status RuleManager::set_services(std::vector<std::string> blocked_services, bool safe_search_enabled,
+                                 std::vector<std::string> safe_search_engines, bool persist) {
+  auto valid_services = NXDROP_TU::validate_and_dedupe_services(std::move(blocked_services));
+  if (!valid_services) {
+    return std::unexpected(valid_services.error());
+  }
+  auto valid_engines = NXDROP_TU::validate_and_dedupe_engines(std::move(safe_search_engines));
+  if (!valid_engines) {
+    return std::unexpected(valid_engines.error());
+  }
+
+  std::function<void()> persist_cb;
+  {
+    const std::scoped_lock lock(mu_);
+    blocked_services_ = std::move(*valid_services);
+    safe_search_enabled_ = safe_search_enabled;
+    safe_search_engines_ = std::move(*valid_engines);
+    if (const auto st = compile_and_publish_locked(); !st) {
+      return std::unexpected(st.error());
+    }
+    if (persist) {
+      persist_cb = on_persist_;
+    }
+  }
+  if (persist_cb) {
+    persist_cb();
+  }
+  return {};
 }
 
 Result<RulesOverview> RuleManager::add_filter_list(FilterListConfig fl) {
@@ -277,6 +343,9 @@ RulesOverview RuleManager::overview_locked() const {
   RulesOverview out;
   out.lists = lists_;
   out.custom_rules = custom_rules_;
+  out.blocked_services = blocked_services_;
+  out.safe_search_enabled = safe_search_enabled_;
+  out.safe_search_engines = safe_search_engines_;
   out.update_interval_secs = update_interval_secs_;
   out.last_update_check_ms = last_update_check_ms_;
   out.last_update_changed_ms = last_update_changed_ms_;
@@ -320,6 +389,41 @@ Status RuleManager::compile_and_publish_locked() {
     const std::uint16_t custom_list_idx = list_idx;
     for (const std::string &rule : custom_rules_) {
       compiler.add_list(rule, custom_list_idx);
+    }
+
+    const auto services_list_idx = static_cast<std::uint16_t>(custom_list_idx + 1U);
+    for (const std::string &svc_id : blocked_services_) {
+      const BlockedServiceInfo *svc = find_blocked_service(svc_id);
+      if (svc == nullptr) {
+        continue;
+      }
+      for (const std::string_view rule : svc->rules) {
+        compiler.add_list(rule, services_list_idx);
+      }
+    }
+
+    if (safe_search_enabled_) {
+      const auto safe_search_list_idx = static_cast<std::uint16_t>(custom_list_idx + 2U);
+      const auto add_engine = [&](const SafeSearchEngineInfo &eng) {
+        // Explicit service blocks take precedence over Safe Search rewrites (e.g. youtube).
+        if (std::ranges::find(blocked_services_, eng.id) != blocked_services_.end()) {
+          return;
+        }
+        for (const std::string_view rule : eng.rules) {
+          compiler.add_list(rule, safe_search_list_idx);
+        }
+      };
+      if (safe_search_engines_.empty()) {
+        for (const SafeSearchEngineInfo &eng : safe_search_engine_catalog()) {
+          add_engine(eng);
+        }
+      } else {
+        for (const std::string &eng_id : safe_search_engines_) {
+          if (const SafeSearchEngineInfo *eng = find_safe_search_engine(eng_id); eng != nullptr) {
+            add_engine(*eng);
+          }
+        }
+      }
     }
 
     const std::uint64_t next_gen = ++generation_;
