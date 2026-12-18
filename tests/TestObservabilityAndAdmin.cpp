@@ -3401,3 +3401,127 @@ servers = ["udp://1.1.1.1:53"]
 
   admin.stop();
 }
+
+TEST_CASE("AdminServer rejects invalid custom rules with 400 and resolves ClientRegistry in GET /api/rules/test",
+          "[admin][rules][clients][e2e]") {
+  const NXDROP_TU::TempFileGuard kids_list("admin_kids_list.txt");
+  NXDROP_TU::write_file_contents(kids_list.path, "||kids-only.test^\n");
+  const NXDROP_TU::TempFileGuard global_list("admin_global_list.txt");
+  NXDROP_TU::write_file_contents(global_list.path, "||global-block.test^\n");
+
+  const std::vector<nxdrop::FilterListConfig> lists{
+      nxdrop::FilterListConfig{
+          .name = "global",
+          .path = global_list.path.string(),
+          .url = {},
+          .enabled = true,
+          .whitelist = false,
+          .clients = {},
+          .tags = {},
+      },
+      nxdrop::FilterListConfig{
+          .name = "kids",
+          .path = kids_list.path.string(),
+          .url = {},
+          .enabled = true,
+          .whitelist = false,
+          .clients = {},
+          .tags = {"kids"},
+      },
+  };
+
+  nxdrop::RuleStore store;
+  nxdrop::RuleManager rule_manager(lists, {}, "", 0, &store, nullptr);
+  int persist_calls = 0;
+  rule_manager.set_persist_callback([&persist_calls] { ++persist_calls; });
+  REQUIRE(rule_manager.reload().has_value());
+
+  nxdrop::ClientRegistry client_registry;
+  client_registry.replace_static_clients({
+      nxdrop::ClientDefinition{
+          .name = "kid-tablet",
+          .ips = {*nxdrop::IpAddr::parse("192.168.1.50")},
+          .cidrs = {},
+          .tags = {"kids"},
+          .filtering_enabled = true,
+      },
+      nxdrop::ClientDefinition{
+          .name = "bypass-box",
+          .ips = {*nxdrop::IpAddr::parse("192.168.1.60")},
+          .cidrs = {},
+          .tags = {"kids"},
+          .filtering_enabled = false,
+      },
+      nxdrop::ClientDefinition{
+          .name = "adult-laptop",
+          .ips = {*nxdrop::IpAddr::parse("192.168.1.70")},
+          .cidrs = {},
+          .tags = {"adult"},
+          .filtering_enabled = true,
+      },
+  });
+
+  auto admin_res = nxdrop::AdminServer::create(nxdrop::AdminServerConfig{
+      .listen_host = "127.0.0.1",
+      .listen_port = 0,
+      .auth_token = "tester-secret",
+      .rule_store = &store,
+      .client_registry = &client_registry,
+      .on_add_rule = [&rule_manager](std::string_view rule) { return rule_manager.add_custom_rule(rule); },
+      .on_get_rules = [&rule_manager] { return rule_manager.overview(); },
+      .on_remove_rule = [&rule_manager](std::string_view rule) { return rule_manager.remove_custom_rule(rule); },
+  });
+  REQUIRE(admin_res.has_value());
+  auto &admin = **admin_res;
+  REQUIRE(admin.start().has_value());
+
+  httplib::Client cli("127.0.0.1", admin.bound_port());
+  const httplib::Headers auth_hdr{{"Authorization", "Bearer tester-secret"}};
+
+  // POST /api/rules rejects malformed $dnsrewrite with HTTP 400 and does not persist.
+  const auto bad_rw = cli.Post("/api/rules", auth_hdr, R"({"rule":"||bad-rw.lan^$dnsrewrite=NOERROR;A;not-an-ip"})",
+                               "application/json");
+  REQUIRE(bad_rw != nullptr);
+  CHECK(bad_rw->status == 400);
+  CHECK(persist_calls == 0);
+
+  // Valid custom rule succeeds and persists.
+  const auto ok_rw = cli.Post("/api/rules", auth_hdr, R"({"rule":"||good-rw.lan^$dnsrewrite=NOERROR;A;10.0.0.5"})",
+                              "application/json");
+  REQUIRE(ok_rw != nullptr);
+  CHECK(ok_rw->status == 200);
+  CHECK(persist_calls == 1);
+
+  // GET /api/rules/test resolves tagged client by IP and by static client name.
+  const auto kid_ip = cli.Get("/api/rules/test?domain=kids-only.test&qtype=A&client=192.168.1.50", auth_hdr);
+  REQUIRE(kid_ip != nullptr);
+  CHECK(kid_ip->status == 200);
+  CHECK(kid_ip->body.contains(R"("action":"block")"));
+  CHECK(kid_ip->body.contains(R"("list_name":"kids")"));
+
+  const auto kid_name = cli.Get("/api/rules/test?domain=kids-only.test&qtype=A&client=kid-tablet", auth_hdr);
+  REQUIRE(kid_name != nullptr);
+  CHECK(kid_name->status == 200);
+  CHECK(kid_name->body.contains(R"("action":"block")"));
+  CHECK(kid_name->body.contains(R"("list_name":"kids")"));
+
+  const auto adult_ip = cli.Get("/api/rules/test?domain=kids-only.test&qtype=A&client=192.168.1.70", auth_hdr);
+  REQUIRE(adult_ip != nullptr);
+  CHECK(adult_ip->status == 200);
+  CHECK(adult_ip->body.contains(R"("action":"allow")"));
+
+  // Client with filtering_enabled = false short-circuits to allow by both IP and name.
+  const auto bypass_ip = cli.Get("/api/rules/test?domain=global-block.test&qtype=A&client=192.168.1.60", auth_hdr);
+  REQUIRE(bypass_ip != nullptr);
+  CHECK(bypass_ip->status == 200);
+  CHECK(bypass_ip->body.contains(R"("action":"allow")"));
+  CHECK(bypass_ip->body.contains(R"("has_rule_loc":false)"));
+
+  const auto bypass_name = cli.Get("/api/rules/test?domain=kids-only.test&qtype=A&client=BYPASS-BOX", auth_hdr);
+  REQUIRE(bypass_name != nullptr);
+  CHECK(bypass_name->status == 200);
+  CHECK(bypass_name->body.contains(R"("action":"allow")"));
+  CHECK(bypass_name->body.contains(R"("has_rule_loc":false)"));
+
+  admin.stop();
+}

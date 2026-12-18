@@ -1610,7 +1610,7 @@ struct AdminServer::Impl {
       return;
     }
     if (const auto st = config.on_add_rule(rule); !st) {
-      res.status = 500;
+      res.status = (st.error().code == ErrorCode::InvalidArgument) ? 400 : 500;
       res.set_content(std::format(R"({{"error":"{}"}})", escape_json_string(st.error().message)), "application/json");
       return;
     }
@@ -1940,23 +1940,46 @@ struct AdminServer::Impl {
     ClientContext client_ctx{};
     const ClientContext *client_ptr = nullptr;
     if (req.has_param("client")) {
-      const std::string_view client_raw = NXDROP_TU::trim_ascii(req.get_param_value("client"));
+      const std::string client_val = req.get_param_value("client");
+      const std::string_view client_raw = NXDROP_TU::trim_ascii(client_val);
       if (!client_raw.empty()) {
         if (const auto parsed_ip = IpAddr::parse(client_raw); parsed_ip.has_value()) {
-          client_ctx.ip = *parsed_ip;
+          if (config.client_registry != nullptr) {
+            client_ctx = config.client_registry->resolve(*parsed_ip);
+          } else {
+            client_ctx.ip = *parsed_ip;
+          }
         } else {
           client_ctx.name = std::string(client_raw);
+          if (config.client_registry != nullptr) {
+            for (const ClientDefinition &def : config.client_registry->list_clients()) {
+              if (!NXDROP_TU::iequals_ascii(def.name, client_raw)) {
+                continue;
+              }
+              client_ctx.name = def.name;
+              if (!def.filtering_enabled) {
+                client_ctx.filtering_enabled = false;
+              }
+              for (const std::string &tag : def.tags) {
+                if (!client_ctx.has_tag(tag)) {
+                  client_ctx.tags.push_back(tag);
+                }
+              }
+            }
+          }
         }
         client_ptr = &client_ctx;
       }
     }
 
-    const auto snap = config.rule_store->load();
     MatchResult match{};
     bool has_rule_loc = false;
-    if (snap != nullptr) {
-      match = snap->match(MatchQuery{.qname = domain, .qtype = qtype, .client = client_ptr});
-      has_rule_loc = (match != snap->default_result);
+    if (client_ctx.filtering_enabled) {
+      const auto snap = config.rule_store->load();
+      if (snap != nullptr) {
+        match = snap->match(MatchQuery{.qname = domain, .qtype = qtype, .client = client_ptr});
+        has_rule_loc = (match != snap->default_result);
+      }
     }
 
     std::string rule_text;

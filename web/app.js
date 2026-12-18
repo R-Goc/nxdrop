@@ -562,6 +562,16 @@
     const qPts = [];
     const bPts = [];
 
+    const tickIndices = new Set();
+    const tickCount = Math.min(series.length, 6);
+    if (tickCount === 1) {
+      tickIndices.add(0);
+    } else {
+      for (let k = 0; k < tickCount; k++) {
+        tickIndices.add(Math.round((k * (series.length - 1)) / (tickCount - 1)));
+      }
+    }
+
     series.forEach((s, i) => {
       const cx = padL + i * step + step / 2;
       const x = (padL + i * step + offset).toFixed(1);
@@ -588,8 +598,7 @@
       }
       parts.push('</g>');
 
-      const tickEvery = Math.max(1, Math.ceil(series.length / 6));
-      if (i % tickEvery === 0 || i === series.length - 1) {
+      if (tickIndices.has(i)) {
         const lbl = formatHourLabel(s.ts);
         if (lbl) {
           parts.push('<text class="chart-axis" x="' + cx.toFixed(1) + '" y="' + (H - 6) + '" text-anchor="middle">' + esc(lbl) + '</text>');
@@ -1188,7 +1197,9 @@
   // --- Clients ---
   function resetClientForm() {
     $('clientFormTitle').textContent = 'Add Static Client Override';
-    $('clientName').value = '';
+    const nameInp = $('clientName');
+    nameInp.value = '';
+    nameInp.readOnly = false;
     $('clientIps').value = '';
     $('clientCidrs').value = '';
     $('clientTags').value = '';
@@ -1200,13 +1211,15 @@
     $('clientFormTitle').textContent = isEdit
       ? ('Edit Static Client: ' + client.name)
       : 'Add Static Client Override';
-    $('clientName').value = client.name || '';
+    const nameInp = $('clientName');
+    nameInp.value = client.name || '';
+    nameInp.readOnly = Boolean(isEdit);
     $('clientIps').value = (client.ips || []).join(', ');
     $('clientCidrs').value = (client.cidrs || []).join(', ');
     $('clientTags').value = (client.tags || []).join(', ');
     $('clientFilteringEnabled').checked = client.filtering_enabled !== false;
     $('clientCancelEditBtn').classList.toggle('hidden', !isEdit);
-    $('clientName').focus();
+    (isEdit ? $('clientIps') : nameInp).focus();
   }
 
   function renderClients(data) {
@@ -1324,6 +1337,22 @@
     lines.push('workers = ' + Math.max(0, Number(s.workers || 0)));
     lines.push('reuse_port = ' + (s.reuse_port ? 'true' : 'false'));
     lines.push('block_mode = ' + tomlQuote(s.block_mode || 'null_ip'));
+    if (s.block_ipv4) lines.push('block_ipv4 = ' + tomlQuote(s.block_ipv4));
+    if (s.block_ipv6) lines.push('block_ipv6 = ' + tomlQuote(s.block_ipv6));
+    const blockedTtl = (s.blocked_response_ttl === undefined || s.blocked_response_ttl === null)
+      ? 60
+      : Math.max(0, Number(s.blocked_response_ttl));
+    lines.push('blocked_response_ttl = ' + blockedTtl);
+    lines.push('ratelimit_qps = ' + Math.max(0, Number(s.ratelimit_qps || 0)));
+    if (s.allowed_clients && s.allowed_clients.length) {
+      lines.push('allowed_clients = ' + tomlStrArray(s.allowed_clients));
+    }
+    if (s.disallowed_clients && s.disallowed_clients.length) {
+      lines.push('disallowed_clients = ' + tomlStrArray(s.disallowed_clients));
+    }
+    if (s.disallowed_domains && s.disallowed_domains.length) {
+      lines.push('disallowed_domains = ' + tomlStrArray(s.disallowed_domains));
+    }
     if (s.tls_cert) lines.push('tls_cert = ' + tomlQuote(s.tls_cert));
     if (s.tls_key) lines.push('tls_key = ' + tomlQuote(s.tls_key));
     if (s.listen_tcp) lines.push('listen_tcp = ' + tomlQuote(s.listen_tcp));
@@ -1338,6 +1367,12 @@
     lines.push('policy = ' + tomlQuote(u.policy || 'fastest'));
     lines.push('timeout_ms = ' + Math.max(1, Number(u.timeout_ms || 2000)));
     lines.push('servers = ' + tomlStrArray(u.servers || []));
+    if (u.fallbacks && u.fallbacks.length) {
+      lines.push('fallbacks = ' + tomlStrArray(u.fallbacks));
+    }
+    if (u.bootstrap && u.bootstrap.length) {
+      lines.push('bootstrap = ' + tomlStrArray(u.bootstrap));
+    }
     (u.conditional || []).forEach((c) => {
       if (!c.domain) return;
       lines.push('');
@@ -1385,6 +1420,8 @@
       if (fl.name) lines.push('name = ' + tomlQuote(fl.name));
       lines.push('path = ' + tomlQuote(fl.path));
       if (fl.url) lines.push('url = ' + tomlQuote(fl.url));
+      if (fl.enabled === false) lines.push('enabled = false');
+      if (fl.whitelist === true) lines.push('whitelist = true');
       if (fl.clients && fl.clients.length) lines.push('clients = ' + tomlStrArray(fl.clients));
       if (fl.tags && fl.tags.length) lines.push('tags = ' + tomlStrArray(fl.tags));
     });
@@ -1431,6 +1468,9 @@
       ? 30
       : Math.max(0, Number(a.query_log_retention_days));
     lines.push('query_log_retention_days = ' + retentionDays);
+    if (a.stats_path) {
+      lines.push('stats_path = ' + tomlQuote(a.stats_path));
+    }
     return lines.join('\n') + '\n';
   }
 
@@ -1438,12 +1478,26 @@
     const row = document.createElement('div');
     row.className = 'dyn-row';
     fields.forEach((f) => {
-      const inp = document.createElement('input');
-      inp.type = 'text';
-      inp.placeholder = f.placeholder || '';
-      inp.value = f.value || '';
-      inp.dataset.field = f.name;
-      row.appendChild(inp);
+      if (f.type === 'checkbox') {
+        const lbl = document.createElement('label');
+        lbl.className = 'dyn-check';
+        const inp = document.createElement('input');
+        inp.type = 'checkbox';
+        inp.checked = Boolean(f.checked);
+        inp.dataset.field = f.name;
+        const txt = document.createElement('span');
+        txt.textContent = f.label || f.name;
+        lbl.appendChild(inp);
+        lbl.appendChild(txt);
+        row.appendChild(lbl);
+      } else {
+        const inp = document.createElement('input');
+        inp.type = 'text';
+        inp.placeholder = f.placeholder || '';
+        inp.value = f.value || '';
+        inp.dataset.field = f.name;
+        row.appendChild(inp);
+      }
     });
     const del = document.createElement('button');
     del.type = 'button';
@@ -1467,20 +1521,25 @@
     ]));
   }
 
-  function addFilterListRow(name = '', path = '', url = '') {
+  function addFilterListRow(name = '', path = '', url = '', enabled = true, whitelist = false, clients = [], tags = []) {
     $('cfgListsWrap').appendChild(makeDynRow([
       { name: 'name', placeholder: 'Name', value: name },
       { name: 'path', placeholder: 'Local file path', value: path },
-      { name: 'url', placeholder: 'Source URL (optional)', value: url }
+      { name: 'url', placeholder: 'Source URL (optional)', value: url },
+      { name: 'clients', placeholder: 'Clients (comma-sep)', value: (clients || []).join(', ') },
+      { name: 'tags', placeholder: 'Tags (comma-sep)', value: (tags || []).join(', ') },
+      { name: 'enabled', type: 'checkbox', label: 'Enabled', checked: enabled !== false },
+      { name: 'whitelist', type: 'checkbox', label: 'Allowlist', checked: whitelist === true }
     ]));
   }
 
-  function addClientRow(name = '', ips = [], cidrs = [], tags = []) {
+  function addClientRow(name = '', ips = [], cidrs = [], tags = [], filteringEnabled = true) {
     $('cfgClientsWrap').appendChild(makeDynRow([
       { name: 'name', placeholder: 'Client name', value: name },
       { name: 'ips', placeholder: 'IPs (comma-sep)', value: (ips || []).join(', ') },
       { name: 'cidrs', placeholder: 'CIDRs (comma-sep)', value: (cidrs || []).join(', ') },
-      { name: 'tags', placeholder: 'Tags (comma-sep)', value: (tags || []).join(', ') }
+      { name: 'tags', placeholder: 'Tags (comma-sep)', value: (tags || []).join(', ') },
+      { name: 'filtering_enabled', type: 'checkbox', label: 'Filter', checked: filteringEnabled !== false }
     ]));
   }
 
@@ -1495,6 +1554,13 @@
     $('cfg_workers').value = s.workers ?? 0;
     $('cfg_reuse_port').checked = Boolean(s.reuse_port);
     $('cfg_block_mode').value = s.block_mode || 'null_ip';
+    $('cfg_block_ipv4').value = s.block_ipv4 || '';
+    $('cfg_block_ipv6').value = s.block_ipv6 || '';
+    $('cfg_blocked_response_ttl').value = s.blocked_response_ttl ?? 60;
+    $('cfg_ratelimit_qps').value = s.ratelimit_qps ?? 0;
+    $('cfg_allowed_clients').value = (s.allowed_clients || []).join(', ');
+    $('cfg_disallowed_clients').value = (s.disallowed_clients || []).join(', ');
+    $('cfg_disallowed_domains').value = (s.disallowed_domains || []).join(', ');
     $('cfg_tls_cert').value = s.tls_cert || '';
     $('cfg_tls_key').value = s.tls_key || '';
     $('cfg_listen_dot').value = s.listen_dot || '';
@@ -1505,6 +1571,8 @@
     const u = data.upstreams || {};
     $('cfg_up_policy').value = u.policy || 'fastest';
     $('cfg_up_timeout').value = u.timeout_ms ?? 2000;
+    $('cfg_up_fallbacks').value = (u.fallbacks || []).join(', ');
+    $('cfg_up_bootstrap').value = (u.bootstrap || []).join(', ');
     $('cfgUpstreamsList').innerHTML = '';
     (u.servers || []).forEach((srv) => addUpstreamRow(srv));
     $('cfgCondList').innerHTML = '';
@@ -1525,19 +1593,21 @@
     $('cfg_rules_lists_dir').value = r.lists_dir || '';
     $('cfg_dhcp_leases').value = r.dhcp_leases_path || '';
     $('cfgListsWrap').innerHTML = '';
-    (r.lists || []).forEach((fl) => addFilterListRow(fl.name, fl.path, fl.url));
+    (r.lists || []).forEach((fl) => addFilterListRow(fl.name, fl.path, fl.url, fl.enabled, fl.whitelist, fl.clients, fl.tags));
     $('cfg_custom_rules').value = (r.custom_rules || []).join('\n');
     state.cfgBlockedServices = Array.isArray(r.blocked_services) ? r.blocked_services.slice() : [];
     state.cfgSafeSearchEnabled = Boolean(r.safe_search_enabled);
     state.cfgSafeSearchEngines = Array.isArray(r.safe_search_engines) ? r.safe_search_engines.slice() : [];
 
     $('cfgClientsWrap').innerHTML = '';
-    (data.clients || []).forEach((cl) => addClientRow(cl.name, cl.ips, cl.cidrs, cl.tags));
+    (data.clients || []).forEach((cl) => addClientRow(cl.name, cl.ips, cl.cidrs, cl.tags, cl.filtering_enabled));
 
     const a = data.admin || {};
     $('cfg_admin_enabled').checked = Boolean(a.enabled);
     $('cfg_admin_listen').value = a.listen || '';
     $('cfg_admin_token').value = '';
+    $('cfg_admin_auth_username').value = a.auth_username || '';
+    $('cfgPasswordAuthHint').textContent = a.auth_password_configured ? '(password configured)' : '(not configured)';
     $('cfg_admin_tls_cert').value = a.tls_cert || '';
     $('cfg_admin_tls_key').value = a.tls_key || '';
     $('cfg_admin_session_ttl').value = a.session_ttl_secs ?? 86400;
@@ -1546,6 +1616,7 @@
     $('cfg_admin_qlog_compress').checked = a.query_log_compress !== false;
     $('cfg_admin_qlog_max_bytes').value = a.query_log_max_bytes ?? 0;
     $('cfg_admin_qlog_retention_days').value = a.query_log_retention_days ?? 30;
+    $('cfg_admin_stats_path').value = a.stats_path || '';
     state.cfgAuthTokenSet = Boolean(a.auth_token_set);
     $('cfgTokenHint').textContent = state.cfgAuthTokenSet ? '(currently set)' : '(not set)';
 
@@ -1569,7 +1640,11 @@
       .map((row) => ({
         name: row.querySelector('[data-field="name"]').value.trim(),
         path: row.querySelector('[data-field="path"]').value.trim(),
-        url: row.querySelector('[data-field="url"]').value.trim()
+        url: row.querySelector('[data-field="url"]').value.trim(),
+        enabled: row.querySelector('[data-field="enabled"]').checked,
+        whitelist: row.querySelector('[data-field="whitelist"]').checked,
+        clients: splitCsv(row.querySelector('[data-field="clients"]').value),
+        tags: splitCsv(row.querySelector('[data-field="tags"]').value)
       }))
       .filter((fl) => fl.path);
 
@@ -1583,7 +1658,8 @@
         name: row.querySelector('[data-field="name"]').value.trim(),
         ips: splitCsv(row.querySelector('[data-field="ips"]').value),
         cidrs: splitCsv(row.querySelector('[data-field="cidrs"]').value),
-        tags: splitCsv(row.querySelector('[data-field="tags"]').value)
+        tags: splitCsv(row.querySelector('[data-field="tags"]').value),
+        filtering_enabled: row.querySelector('[data-field="filtering_enabled"]').checked
       }))
       .filter((cl) => cl.name);
 
@@ -1594,6 +1670,15 @@
         workers: Number($('cfg_workers').value || 0),
         reuse_port: $('cfg_reuse_port').checked,
         block_mode: $('cfg_block_mode').value,
+        block_ipv4: $('cfg_block_ipv4').value.trim(),
+        block_ipv6: $('cfg_block_ipv6').value.trim(),
+        blocked_response_ttl: $('cfg_blocked_response_ttl').value === ''
+          ? 60
+          : Math.max(0, Number($('cfg_blocked_response_ttl').value)),
+        ratelimit_qps: Math.max(0, Number($('cfg_ratelimit_qps').value || 0)),
+        allowed_clients: splitCsv($('cfg_allowed_clients').value),
+        disallowed_clients: splitCsv($('cfg_disallowed_clients').value),
+        disallowed_domains: splitCsv($('cfg_disallowed_domains').value),
         tls_cert: $('cfg_tls_cert').value.trim(),
         tls_key: $('cfg_tls_key').value.trim(),
         listen_dot: $('cfg_listen_dot').value.trim(),
@@ -1605,6 +1690,8 @@
         policy: $('cfg_up_policy').value,
         timeout_ms: Number($('cfg_up_timeout').value || 2000),
         servers: upServers,
+        fallbacks: splitCsv($('cfg_up_fallbacks').value),
+        bootstrap: splitCsv($('cfg_up_bootstrap').value),
         conditional
       },
       cache: {
@@ -1649,7 +1736,8 @@
         query_log_max_bytes: Math.max(0, Number($('cfg_admin_qlog_max_bytes').value || 0)),
         query_log_retention_days: $('cfg_admin_qlog_retention_days').value === ''
           ? 30
-          : Math.max(0, Number($('cfg_admin_qlog_retention_days').value))
+          : Math.max(0, Number($('cfg_admin_qlog_retention_days').value)),
+        stats_path: $('cfg_admin_stats_path').value.trim()
       }
     };
   }
@@ -1667,7 +1755,7 @@
       $('cfgTomlEditor').value = buildTomlFromConfig(readConfigForm());
       state.cfgRawDirty = false;
     } else if (state.cfgRawDirty) {
-      setCfgBanner('Note: Raw TOML edits are not parsed back into the structured form until saved.', 'warn');
+      setCfgBanner('Warning: Unsaved Raw TOML edits are not loaded into the structured form and will be discarded if you save from Structured Form.', 'warn');
     }
     state.cfgMode = mode;
     $('modeFormBtn').classList.toggle('active', mode === 'form');

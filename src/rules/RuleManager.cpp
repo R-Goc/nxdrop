@@ -9,6 +9,7 @@
 #include <format>
 #include <print>
 #include <rules/ListFetcher.hpp>
+#include <rules/RuleParser.hpp>
 #include <rules/ServiceCatalog.hpp>
 #include <utility>
 
@@ -143,19 +144,48 @@ Status RuleManager::reload() {
 }
 
 Status RuleManager::add_custom_rule(std::string_view rule) {
-  const std::scoped_lock lock(mu_);
-  custom_rules_.emplace_back(rule);
-  return compile_and_publish_locked();
+  const std::string_view trimmed = NXDROP_TU::trim_ascii(rule);
+  if (trimmed.empty() || parse_rule_line(trimmed, 0, 0).empty()) {
+    return std::unexpected(
+        Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "invalid custom rule syntax"});
+  }
+  std::function<void()> persist_cb;
+  {
+    const std::scoped_lock lock(mu_);
+    custom_rules_.emplace_back(trimmed);
+    if (const auto st = compile_and_publish_locked(); !st) {
+      custom_rules_.pop_back();
+      return std::unexpected(st.error());
+    }
+    persist_cb = on_persist_;
+  }
+  if (persist_cb) {
+    persist_cb();
+  }
+  return {};
 }
 
 Status RuleManager::remove_custom_rule(std::string_view rule) {
-  const std::scoped_lock lock(mu_);
-  const auto it = std::ranges::find(custom_rules_, rule);
-  if (it == custom_rules_.end()) {
-    return std::unexpected(Error{.code = ErrorCode::NotFound, .sys_errno = 0, .message = "custom rule not found"});
+  std::function<void()> persist_cb;
+  {
+    const std::scoped_lock lock(mu_);
+    const auto it = std::ranges::find(custom_rules_, rule);
+    if (it == custom_rules_.end()) {
+      return std::unexpected(Error{.code = ErrorCode::NotFound, .sys_errno = 0, .message = "custom rule not found"});
+    }
+    std::string removed = std::move(*it);
+    const auto idx = static_cast<std::ptrdiff_t>(it - custom_rules_.begin());
+    custom_rules_.erase(it);
+    if (const auto st = compile_and_publish_locked(); !st) {
+      custom_rules_.insert(custom_rules_.begin() + idx, std::move(removed));
+      return std::unexpected(st.error());
+    }
+    persist_cb = on_persist_;
   }
-  custom_rules_.erase(it);
-  return compile_and_publish_locked();
+  if (persist_cb) {
+    persist_cb();
+  }
+  return {};
 }
 
 Status RuleManager::set_rules(std::vector<FilterListConfig> lists, std::vector<std::string> custom_rules) {

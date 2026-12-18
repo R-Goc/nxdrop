@@ -545,8 +545,16 @@
                   <option value="null_ip">null_ip</option>
                   <option value="nxdomain">nxdomain</option>
                   <option value="refused">refused</option>
+                  <option value="custom_ip">custom_ip</option>
                 </select>
               </label>
+              <label>Block IPv4<input id="cfg_block_ipv4" type="text" placeholder="0.0.0.0 (for custom_ip)"></label>
+              <label>Block IPv6<input id="cfg_block_ipv6" type="text" placeholder=":: (for custom_ip)"></label>
+              <label>Blocked Response TTL (secs)<input id="cfg_blocked_response_ttl" type="number" min="0" max="86400" placeholder="60"></label>
+              <label>Rate Limit (QPS, 0 = off)<input id="cfg_ratelimit_qps" type="number" min="0" placeholder="0"></label>
+              <label>Allowed Clients (comma-sep)<input id="cfg_allowed_clients" type="text" placeholder="192.168.1.0/24"></label>
+              <label>Disallowed Clients (comma-sep)<input id="cfg_disallowed_clients" type="text" placeholder="10.0.0.5"></label>
+              <label>Disallowed Domains (comma-sep)<input id="cfg_disallowed_domains" type="text" placeholder="internal.local"></label>
               <label class="check-label"><input id="cfg_reuse_port" type="checkbox"><span>SO_REUSEPORT</span></label>
               <label>TLS Cert<input id="cfg_tls_cert" type="text" placeholder="/path/to/cert.pem"></label>
               <label>TLS Key<input id="cfg_tls_key" type="text" placeholder="/path/to/key.pem"></label>
@@ -569,6 +577,8 @@
                 </select>
               </label>
               <label>Timeout (ms)<input id="cfg_up_timeout" type="number" min="50"></label>
+              <label>Fallback Servers (comma-sep)<input id="cfg_up_fallbacks" type="text" placeholder="udp://9.9.9.9:53"></label>
+              <label>Bootstrap DNS (comma-sep)<input id="cfg_up_bootstrap" type="text" placeholder="1.1.1.1:53, 8.8.8.8:53"></label>
             </div>
             <div class="dyn-block">
               <div class="dyn-head">
@@ -650,6 +660,9 @@
               <label>New Auth Token <span class="meta-text" id="cfgTokenHint"></span>
                 <input id="cfg_admin_token" type="password" autocomplete="new-password" placeholder="Leave blank to keep existing token">
               </label>
+              <label>Password Auth <span class="meta-text" id="cfgPasswordAuthHint"></span>
+                <input id="cfg_admin_auth_username" type="text" readonly placeholder="(not configured)">
+              </label>
               <label>Admin TLS Cert<input id="cfg_admin_tls_cert" type="text" placeholder="/path/to/admin-cert.pem (optional)"></label>
               <label>Admin TLS Key<input id="cfg_admin_tls_key" type="text" placeholder="/path/to/admin-key.pem (optional)"></label>
               <label>Session TTL (secs)<input id="cfg_admin_session_ttl" type="number" min="60" max="2592000" placeholder="86400"></label>
@@ -658,6 +671,7 @@
               <label class="check-label"><input id="cfg_admin_qlog_compress" type="checkbox"><span>Compress Query Log (.zst)</span></label>
               <label>Query Log Max Bytes<input id="cfg_admin_qlog_max_bytes" type="number" min="0" placeholder="0 (unlimited)"></label>
               <label>Query Log Retention (days)<input id="cfg_admin_qlog_retention_days" type="number" min="0" max="3650" placeholder="30 (0 = forever)"></label>
+              <label>Stats Path<input id="cfg_admin_stats_path" type="text" placeholder="/var/lib/nxdrop/stats.json (optional)"></label>
             </div>
           </fieldset>
         </div>

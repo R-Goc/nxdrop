@@ -1009,3 +1009,50 @@ TEST_CASE("RuleManager passes FilterListConfig clients/tags scopes and ClientReg
 
   std::filesystem::remove_all(tmp_dir);
 }
+
+TEST_CASE("RuleManager validates custom rules and invokes persist callback on add and remove",
+          "[rules][custom][persist]") {
+  RuleStore store;
+  RuleManager mgr({}, {}, "", 0, &store, nullptr);
+  int persist_calls = 0;
+  mgr.set_persist_callback([&persist_calls] { ++persist_calls; });
+
+  // Invalid rules and malformed $dnsrewrite fail with InvalidArgument without persisting.
+  for (const std::string_view bad : {
+           std::string_view{""},
+           std::string_view{"   "},
+           std::string_view{"! just a comment"},
+           std::string_view{"||bad-rw.lan^$dnsrewrite=NOERROR;A;not-an-ip"},
+           std::string_view{"||bad-mod.lan^$unknownmod=1"},
+       }) {
+    const auto st = mgr.add_custom_rule(bad);
+    REQUIRE_FALSE(st.has_value());
+    CHECK(st.error().code == ErrorCode::InvalidArgument);
+  }
+  CHECK(persist_calls == 0);
+  CHECK(mgr.overview().custom_rules.empty());
+
+  // Valid custom rule and rewrite publish and persist.
+  REQUIRE(mgr.add_custom_rule("  ||custom-persist.test^  ").has_value());
+  CHECK(persist_calls == 1);
+  REQUIRE(mgr.add_custom_rule("||nas.lan^$dnsrewrite=NOERROR;A;192.168.1.10").has_value());
+  CHECK(persist_calls == 2);
+  CHECK(mgr.overview().custom_rules == std::vector<std::string>{
+                                           "||custom-persist.test^",
+                                           "||nas.lan^$dnsrewrite=NOERROR;A;192.168.1.10",
+                                       });
+  CHECK(store.load()->match("custom-persist.test").action == MatchAction::Block);
+  CHECK(store.load()->match("nas.lan").action == MatchAction::Rewrite);
+
+  // Removing a missing rule fails with NotFound and does not persist.
+  const auto miss = mgr.remove_custom_rule("||nonexistent.test^");
+  REQUIRE_FALSE(miss.has_value());
+  CHECK(miss.error().code == ErrorCode::NotFound);
+  CHECK(persist_calls == 2);
+
+  // Removing an existing rule updates the snapshot and persists.
+  REQUIRE(mgr.remove_custom_rule("||custom-persist.test^").has_value());
+  CHECK(persist_calls == 3);
+  CHECK(store.load()->match("custom-persist.test").action == MatchAction::Allow);
+  CHECK(mgr.overview().custom_rules == std::vector<std::string>{"||nas.lan^$dnsrewrite=NOERROR;A;192.168.1.10"});
+}

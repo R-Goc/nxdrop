@@ -84,6 +84,7 @@ struct AdminServerConfig {
   std::string query_log_path{}; // NOLINT(readability-redundant-member-init)
   RuleAnnotator *annotator{nullptr};
   RuleStore *rule_store{nullptr};
+  const ClientRegistry *client_registry{nullptr};
   ForwardingResolver *resolver{nullptr};
   ProtectionController *protection{nullptr};
 

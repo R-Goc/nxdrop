@@ -116,6 +116,7 @@ start_admin_server(const AdminConfig &admin_cfg, Metrics &metrics, QueryLog &que
       .query_log_path = admin_cfg.query_log_path,
       .annotator = annotator,
       .rule_store = &rule_store,
+      .client_registry = &client_registry,
       .resolver = resolver,
       .protection = protection,
       .on_reload = [&rule_manager] { return rule_manager.reload(); },
