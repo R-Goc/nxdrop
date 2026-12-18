@@ -56,6 +56,15 @@
     cfgRawDirty: false,
     cfgAuthTokenSet: false,
     catalog: [],
+    services: [],
+    blockedServices: [],
+    safeSearchEnabled: false,
+    safeSearchEngines: [],
+    safeSearchCatalog: [],
+    cfgBlockedServices: [],
+    cfgSafeSearchEnabled: false,
+    cfgSafeSearchEngines: [],
+    servicesBusy: false,
     toastTimer: null,
     searchTimer: null
   };
@@ -818,13 +827,98 @@
     }).join('');
   }
 
+  function renderServices() {
+    const grid = $('servicesGrid');
+    const items = state.services || [];
+    const blockedCount = (state.blockedServices || []).length;
+    const ssText = state.safeSearchEnabled
+      ? (state.safeSearchEngines.length
+          ? 'Safe Search: ' + state.safeSearchEngines.length + ' engine' + (state.safeSearchEngines.length === 1 ? '' : 's')
+          : 'Safe Search: all engines')
+      : 'Safe Search: off';
+    $('servicesSummaryMeta').textContent = blockedCount + ' blocked · ' + ssText;
+
+    if (!items.length) {
+      grid.innerHTML = '<div class="empty-state">No blocked services catalog available.</div>';
+    } else {
+      grid.innerHTML = items.map((svc) => {
+        const checked = Boolean(svc.enabled);
+        return '<div class="service-card' + (checked ? ' is-blocked' : '') + '">' +
+          '<div class="service-info">' +
+            '<span class="service-name">' + esc(svc.name) + '</span>' +
+            '<span class="badge b-category">' + esc(svc.category || 'general') + '</span>' +
+          '</div>' +
+          '<label class="switch" title="' + esc((checked ? 'Unblock ' : 'Block ') + svc.name) + '">' +
+            '<input type="checkbox" data-service-id="' + esc(svc.id) + '"' +
+              (checked ? ' checked' : '') + (state.servicesBusy ? ' disabled' : '') +
+              ' aria-label="Block ' + esc(svc.name) + '">' +
+            '<span class="switch-track" aria-hidden="true"></span>' +
+          '</label>' +
+        '</div>';
+      }).join('');
+    }
+
+    const ssToggle = $('safeSearchEnabledToggle');
+    ssToggle.checked = Boolean(state.safeSearchEnabled);
+    ssToggle.disabled = state.servicesBusy;
+
+    const engGrid = $('safeSearchEnginesGrid');
+    const engines = state.safeSearchCatalog || [];
+    const selected = new Set(state.safeSearchEngines || []);
+    engGrid.innerHTML = engines.map((eng) => {
+      const checked = selected.has(eng.id);
+      return '<label class="engine-check' + (!state.safeSearchEnabled ? ' is-disabled' : '') + '">' +
+        '<input type="checkbox" data-safe-engine="' + esc(eng.id) + '"' +
+          (checked ? ' checked' : '') + (state.servicesBusy ? ' disabled' : '') + '>' +
+        '<span class="engine-meta">' +
+          '<span class="engine-name">' + esc(eng.name) + '</span>' +
+          '<span class="engine-target" title="' + esc(eng.target) + '">' + esc(eng.target) + '</span>' +
+        '</span>' +
+      '</label>';
+    }).join('');
+  }
+
+  function applyServicesData(data) {
+    state.services = data.services || [];
+    state.blockedServices = data.blocked_services || [];
+    state.safeSearchEnabled = Boolean(data.safe_search_enabled);
+    state.safeSearchEngines = data.safe_search_engines || [];
+    state.safeSearchCatalog = data.safe_search_catalog || [];
+    if (data.generation !== undefined && data.rule_count !== undefined) {
+      $('rulesSummaryMeta').textContent = 'Gen #' + (data.generation || 0) + ' · ' + fmtNum(data.rule_count) + ' total rules';
+    }
+    renderServices();
+  }
+
+  async function saveServices(blockedServices, safeSearchEnabled, safeSearchEngines, toastMsg) {
+    state.servicesBusy = true;
+    renderServices();
+    try {
+      const data = await apiJson('/api/services', 'POST', {
+        blocked_services: blockedServices,
+        safe_search_enabled: Boolean(safeSearchEnabled),
+        safe_search_engines: safeSearchEngines
+      });
+      state.servicesBusy = false;
+      state.cfgLoaded = false;
+      applyServicesData(data);
+      if (toastMsg) showToast(toastMsg, 'ok');
+    } catch (err) {
+      state.servicesBusy = false;
+      renderServices();
+      if (err.status !== 401) showToast('Failed to update services: ' + err.message, 'err');
+    }
+  }
+
   async function refreshRules() {
     try {
-      const [data, catalog] = await Promise.all([
+      const [data, catalog, servicesData] = await Promise.all([
         apiFetch('/api/rules'),
-        apiFetch('/api/lists/catalog')
+        apiFetch('/api/lists/catalog'),
+        apiFetch('/api/services')
       ]);
       state.catalog = catalog || [];
+      applyServicesData(servicesData || {});
       $('rulesSummaryMeta').textContent = 'Gen #' + (data.generation || 0) + ' · ' + fmtNum(data.rule_count) + ' total rules';
       renderUpdateSchedule(data);
 
@@ -1120,6 +1214,13 @@
     if (r.lists_dir) lines.push('lists_dir = ' + tomlQuote(r.lists_dir));
     if (r.dhcp_leases_path) lines.push('dhcp_leases_path = ' + tomlQuote(r.dhcp_leases_path));
     lines.push('custom_rules = ' + tomlStrArray(r.custom_rules || []));
+    if (r.blocked_services && r.blocked_services.length) {
+      lines.push('blocked_services = ' + tomlStrArray(r.blocked_services));
+    }
+    lines.push('safe_search_enabled = ' + (r.safe_search_enabled ? 'true' : 'false'));
+    if (r.safe_search_engines && r.safe_search_engines.length) {
+      lines.push('safe_search_engines = ' + tomlStrArray(r.safe_search_engines));
+    }
     (r.lists || []).forEach((fl) => {
       if (!fl.path) return;
       lines.push('');
@@ -1266,6 +1367,9 @@
     $('cfgListsWrap').innerHTML = '';
     (r.lists || []).forEach((fl) => addFilterListRow(fl.name, fl.path, fl.url));
     $('cfg_custom_rules').value = (r.custom_rules || []).join('\n');
+    state.cfgBlockedServices = Array.isArray(r.blocked_services) ? r.blocked_services.slice() : [];
+    state.cfgSafeSearchEnabled = Boolean(r.safe_search_enabled);
+    state.cfgSafeSearchEngines = Array.isArray(r.safe_search_engines) ? r.safe_search_engines.slice() : [];
 
     $('cfgClientsWrap').innerHTML = '';
     (data.clients || []).forEach((cl) => addClientRow(cl.name, cl.ips, cl.cidrs, cl.tags));
@@ -1362,7 +1466,10 @@
         lists_dir: $('cfg_rules_lists_dir').value.trim(),
         dhcp_leases_path: $('cfg_dhcp_leases').value.trim(),
         lists,
-        custom_rules
+        custom_rules,
+        blocked_services: state.cfgBlockedServices.slice(),
+        safe_search_enabled: state.cfgSafeSearchEnabled,
+        safe_search_engines: state.cfgSafeSearchEngines.slice()
       },
       clients,
       admin: {
@@ -1665,6 +1772,33 @@
     $('qlPauseBtn').addEventListener('click', () => {
       state.qlPaused = !state.qlPaused;
       $('qlPauseBtn').textContent = state.qlPaused ? 'Resume' : 'Pause';
+    });
+
+    // Blocked Services & Safe Search controls
+    $('servicesGrid').addEventListener('change', (ev) => {
+      const inp = ev.target.closest('[data-service-id]');
+      if (!inp) return;
+      const id = inp.dataset.serviceId;
+      const next = new Set(state.blockedServices || []);
+      if (inp.checked) next.add(id);
+      else next.delete(id);
+      saveServices(Array.from(next), state.safeSearchEnabled, state.safeSearchEngines,
+        (inp.checked ? 'Blocked ' : 'Unblocked ') + id);
+    });
+    $('safeSearchEnabledToggle').addEventListener('change', (ev) => {
+      const enabled = Boolean(ev.target.checked);
+      saveServices(state.blockedServices, enabled, state.safeSearchEngines,
+        enabled ? 'Safe Search enabled' : 'Safe Search disabled');
+    });
+    $('safeSearchEnginesGrid').addEventListener('change', (ev) => {
+      const inp = ev.target.closest('[data-safe-engine]');
+      if (!inp) return;
+      const id = inp.dataset.safeEngine;
+      const next = new Set(state.safeSearchEngines || []);
+      if (inp.checked) next.add(id);
+      else next.delete(id);
+      saveServices(state.blockedServices, state.safeSearchEnabled, Array.from(next),
+        'Updated Safe Search engines');
     });
 
     // Rules controls

@@ -61,6 +61,9 @@ struct FilterListConfig {
 struct RulesConfig {
   std::vector<FilterListConfig> lists;
   std::vector<std::string> custom_rules;
+  std::vector<std::string> blocked_services;
+  bool safe_search_enabled{false};
+  std::vector<std::string> safe_search_engines;
   std::string dhcp_leases_path;
   std::uint32_t update_interval_secs{3600};
   std::string lists_dir;

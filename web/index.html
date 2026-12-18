@@ -300,6 +300,29 @@
         <div class="test-result hidden" id="ruleTestResult"></div>
       </section>
 
+      <section class="panel" id="servicesPanel">
+        <div class="panel-head">
+          <h2>Blocked Services &amp; Safe Search</h2>
+          <span class="meta-text" id="servicesSummaryMeta">Loading services...</span>
+        </div>
+        <div class="services-grid" id="servicesGrid">
+          <div class="empty-state">Loading blocked services...</div>
+        </div>
+        <div class="safe-search-block">
+          <div class="safe-search-head">
+            <div>
+              <h3>Safe Search</h3>
+              <p class="meta-text">Rewrites supported search engines to their strict CNAME targets in Tier 1. When enabled with no specific engines checked, all supported engines are enforced.</p>
+            </div>
+            <label class="switch" title="Toggle Safe Search">
+              <input id="safeSearchEnabledToggle" type="checkbox" aria-label="Enable Safe Search">
+              <span class="switch-track" aria-hidden="true"></span>
+            </label>
+          </div>
+          <div class="safe-search-engines" id="safeSearchEnginesGrid"></div>
+        </div>
+      </section>
+
       <section class="panel">
         <div class="panel-head">
           <h2>Filter Lists</h2>

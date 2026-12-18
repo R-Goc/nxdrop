@@ -17,6 +17,7 @@
 #include <openssl/crypto.h>
 #include <openssl/rand.h>
 #include <rules/ClientMatcher.hpp>
+#include <rules/ServiceCatalog.hpp>
 #include <span>
 #include <string>
 #include <string_view>
@@ -493,6 +494,207 @@ void append_utf8_codepoint(std::string &out, std::uint32_t cp) {
     return std::nullopt;
   }
   return std::nullopt;
+}
+
+struct JsonBoolResult {
+  bool present{false};
+  bool valid{false};
+  bool value{false};
+};
+
+[[nodiscard]] JsonBoolResult extract_json_bool_field(std::string_view body, std::string_view key) {
+  std::size_t pos = 0;
+  skip_json_ws(body, pos);
+  if (pos >= body.size() || body[pos] != '{') {
+    return {.present = false, .valid = false, .value = false};
+  }
+  ++pos;
+  skip_json_ws(body, pos);
+  if (pos < body.size() && body[pos] == '}') {
+    return {.present = false, .valid = true, .value = false};
+  }
+  while (pos < body.size()) {
+    skip_json_ws(body, pos);
+    const auto field_key = parse_json_string(body, pos);
+    if (!field_key.has_value()) {
+      return {.present = false, .valid = false, .value = false};
+    }
+    skip_json_ws(body, pos);
+    if (pos >= body.size() || body[pos] != ':') {
+      return {.present = false, .valid = false, .value = false};
+    }
+    ++pos;
+    skip_json_ws(body, pos);
+    if (pos >= body.size()) {
+      return {.present = false, .valid = false, .value = false};
+    }
+    if (*field_key == key) {
+      const auto is_delim = [&](std::size_t end) noexcept {
+        return end < body.size() &&
+               (body[end] == ',' || body[end] == '}' || std::isspace(static_cast<unsigned char>(body[end])) != 0);
+      };
+      if (body.substr(pos).starts_with("true") && is_delim(pos + 4U)) {
+        return {.present = true, .valid = true, .value = true};
+      }
+      if (body.substr(pos).starts_with("false") && is_delim(pos + 5U)) {
+        return {.present = true, .valid = true, .value = false};
+      }
+      return {.present = true, .valid = false, .value = false};
+    }
+    if (!skip_json_value(body, pos)) {
+      return {.present = false, .valid = false, .value = false};
+    }
+    skip_json_ws(body, pos);
+    if (pos >= body.size()) {
+      return {.present = false, .valid = false, .value = false};
+    }
+    if (body[pos] == ',') {
+      ++pos;
+      continue;
+    }
+    if (body[pos] == '}') {
+      return {.present = false, .valid = true, .value = false};
+    }
+    return {.present = false, .valid = false, .value = false};
+  }
+  return {.present = false, .valid = false, .value = false};
+}
+
+// Extracts a top-level string array for `"key":[...]` from a JSON object body.
+// Returns `present=false` when the key is absent, `valid=false` on malformed JSON or non-string elements.
+struct JsonStringArrayResult {
+  bool present{false};
+  bool valid{false};
+  std::vector<std::string> values;
+};
+
+[[nodiscard]] JsonStringArrayResult extract_json_string_array_field(std::string_view body, std::string_view key) {
+  std::size_t pos = 0;
+  skip_json_ws(body, pos);
+  if (pos >= body.size() || body[pos] != '{') {
+    return {.present = false, .valid = false, .values = {}};
+  }
+  ++pos;
+  skip_json_ws(body, pos);
+  if (pos < body.size() && body[pos] == '}') {
+    return {.present = false, .valid = true, .values = {}};
+  }
+  while (pos < body.size()) {
+    skip_json_ws(body, pos);
+    const auto field_key = parse_json_string(body, pos);
+    if (!field_key.has_value()) {
+      return {.present = false, .valid = false, .values = {}};
+    }
+    skip_json_ws(body, pos);
+    if (pos >= body.size() || body[pos] != ':') {
+      return {.present = false, .valid = false, .values = {}};
+    }
+    ++pos;
+    skip_json_ws(body, pos);
+    if (pos >= body.size()) {
+      return {.present = false, .valid = false, .values = {}};
+    }
+    if (*field_key == key) {
+      if (body[pos] != '[') {
+        return {.present = true, .valid = false, .values = {}};
+      }
+      ++pos;
+      skip_json_ws(body, pos);
+      std::vector<std::string> out;
+      if (pos < body.size() && body[pos] == ']') {
+        return {.present = true, .valid = true, .values = std::move(out)};
+      }
+      while (pos < body.size()) {
+        skip_json_ws(body, pos);
+        auto item = parse_json_string(body, pos);
+        if (!item.has_value()) {
+          return {.present = true, .valid = false, .values = {}};
+        }
+        out.push_back(std::move(*item));
+        skip_json_ws(body, pos);
+        if (pos >= body.size()) {
+          return {.present = true, .valid = false, .values = {}};
+        }
+        if (body[pos] == ',') {
+          ++pos;
+          continue;
+        }
+        if (body[pos] == ']') {
+          return {.present = true, .valid = true, .values = std::move(out)};
+        }
+        return {.present = true, .valid = false, .values = {}};
+      }
+      return {.present = true, .valid = false, .values = {}};
+    }
+    if (!skip_json_value(body, pos)) {
+      return {.present = false, .valid = false, .values = {}};
+    }
+    skip_json_ws(body, pos);
+    if (pos >= body.size()) {
+      return {.present = false, .valid = false, .values = {}};
+    }
+    if (body[pos] == ',') {
+      ++pos;
+      continue;
+    }
+    if (body[pos] == '}') {
+      return {.present = false, .valid = true, .values = {}};
+    }
+    return {.present = false, .valid = false, .values = {}};
+  }
+  return {.present = false, .valid = false, .values = {}};
+}
+
+[[nodiscard]] std::string format_string_array_json(std::span<const std::string> items) {
+  std::string out = "[";
+  for (std::size_t i = 0; i < items.size(); ++i) {
+    if (i > 0) {
+      out.push_back(',');
+    }
+    out.push_back('"');
+    out += escape_json_string(items[i]);
+    out.push_back('"');
+  }
+  out.push_back(']');
+  return out;
+}
+
+[[nodiscard]] std::string format_services_json(const RulesOverview &overview) {
+  std::string services_json = "[";
+  const auto catalog = blocked_service_catalog();
+  for (std::size_t i = 0; i < catalog.size(); ++i) {
+    if (i > 0) {
+      services_json.push_back(',');
+    }
+    const BlockedServiceInfo &svc = catalog[i];
+    const bool enabled = std::ranges::find(overview.blocked_services, svc.id) != overview.blocked_services.end();
+    services_json +=
+        std::format(R"({{"id":"{}","name":"{}","category":"{}","enabled":{}}})", escape_json_string(svc.id),
+                    escape_json_string(svc.name), escape_json_string(svc.category), enabled ? "true" : "false");
+  }
+  services_json.push_back(']');
+
+  std::string engines_catalog_json = "[";
+  const auto engines = safe_search_engine_catalog();
+  for (std::size_t i = 0; i < engines.size(); ++i) {
+    if (i > 0) {
+      engines_catalog_json.push_back(',');
+    }
+    const SafeSearchEngineInfo &eng = engines[i];
+    const bool active = overview.safe_search_enabled &&
+                        (overview.safe_search_engines.empty() ||
+                         std::ranges::find(overview.safe_search_engines, eng.id) != overview.safe_search_engines.end());
+    engines_catalog_json +=
+        std::format(R"({{"id":"{}","name":"{}","target":"{}","enabled":{}}})", escape_json_string(eng.id),
+                    escape_json_string(eng.name), escape_json_string(eng.target), active ? "true" : "false");
+  }
+  engines_catalog_json.push_back(']');
+
+  return std::format(
+      R"({{"services":{},"blocked_services":{},"safe_search_enabled":{},"safe_search_engines":{},"safe_search_catalog":{},"generation":{},"rule_count":{}}})",
+      services_json, format_string_array_json(overview.blocked_services),
+      overview.safe_search_enabled ? "true" : "false", format_string_array_json(overview.safe_search_engines),
+      engines_catalog_json, overview.generation, overview.rule_count);
 }
 
 [[nodiscard]] std::string format_protection_json(const ProtectionController *protection) {
@@ -1491,6 +1693,110 @@ struct AdminServer::Impl {
     respond_rule_status(res);
   }
 
+  void handle_get_services(const httplib::Request &req, httplib::Response &res) const {
+    if (!check_auth(req, res)) {
+      return;
+    }
+    RulesOverview overview{};
+    if (config.on_get_rules) {
+      overview = config.on_get_rules();
+    } else if (config.rule_store != nullptr) {
+      if (const auto snap = config.rule_store->load(); snap != nullptr) {
+        overview.generation = snap->generation;
+        overview.rule_count = snap->rule_count;
+      }
+    }
+    res.status = 200;
+    res.set_content(NXDROP_TU::format_services_json(overview), "application/json");
+  }
+
+  void handle_set_services(const httplib::Request &req, httplib::Response &res) const {
+    if (!check_auth(req, res) || !check_json_content_type(req, res)) {
+      return;
+    }
+    if (!config.on_set_services) {
+      res.status = 501;
+      res.set_content(R"({"error":"set services handler not configured"})", "application/json");
+      return;
+    }
+
+    const RulesOverview current = config.on_get_rules ? config.on_get_rules() : RulesOverview{};
+    ServicesState next{
+        .blocked_services = current.blocked_services,
+        .safe_search_enabled = current.safe_search_enabled,
+        .safe_search_engines = current.safe_search_engines,
+    };
+
+    const auto blocked_arr = NXDROP_TU::extract_json_string_array_field(req.body, "blocked_services");
+    if (!blocked_arr.valid) {
+      res.status = 400;
+      res.set_content(R"({"error":"blocked_services must be an array of strings"})", "application/json");
+      return;
+    }
+    if (blocked_arr.present) {
+      for (const std::string &id : blocked_arr.values) {
+        if (find_blocked_service(id) == nullptr) {
+          res.status = 400;
+          res.set_content(std::format(R"({{"error":"unknown blocked service id '{}'"}})", escape_json_string(id)),
+                          "application/json");
+          return;
+        }
+      }
+      next.blocked_services = blocked_arr.values;
+    }
+
+    const auto ss_bool = NXDROP_TU::extract_json_bool_field(req.body, "safe_search_enabled");
+    if (!ss_bool.valid) {
+      res.status = 400;
+      res.set_content(R"({"error":"safe_search_enabled must be a boolean"})", "application/json");
+      return;
+    }
+    if (ss_bool.present) {
+      next.safe_search_enabled = ss_bool.value;
+    }
+
+    const auto engines_arr = NXDROP_TU::extract_json_string_array_field(req.body, "safe_search_engines");
+    if (!engines_arr.valid) {
+      res.status = 400;
+      res.set_content(R"({"error":"safe_search_engines must be an array of strings"})", "application/json");
+      return;
+    }
+    if (engines_arr.present) {
+      for (const std::string &id : engines_arr.values) {
+        if (find_safe_search_engine(id) == nullptr) {
+          res.status = 400;
+          res.set_content(std::format(R"({{"error":"unknown safe search engine id '{}'"}})", escape_json_string(id)),
+                          "application/json");
+          return;
+        }
+      }
+      next.safe_search_engines = engines_arr.values;
+    }
+
+    if (const auto st = config.on_set_services(next); !st) {
+      res.status = (st.error().code == ErrorCode::InvalidArgument) ? 400 : 500;
+      res.set_content(std::format(R"({{"error":"{}"}})", escape_json_string(st.error().message)), "application/json");
+      return;
+    }
+
+    RulesOverview updated{};
+    if (config.on_get_rules) {
+      updated = config.on_get_rules();
+    } else {
+      updated.blocked_services = std::move(next.blocked_services);
+      updated.safe_search_enabled = next.safe_search_enabled;
+      updated.safe_search_engines = std::move(next.safe_search_engines);
+      if (config.rule_store != nullptr) {
+        if (const auto snap = config.rule_store->load(); snap != nullptr) {
+          updated.generation = snap->generation;
+          updated.rule_count = snap->rule_count;
+        }
+      }
+    }
+    res.status = 200;
+    res.set_content(NXDROP_TU::format_services_json(updated), "application/json");
+  }
+
   void handle_test_rule(const httplib::Request &req, httplib::Response &res) const {
     if (!check_auth(req, res)) {
       return;
@@ -1548,6 +1854,10 @@ struct AdminServer::Impl {
           list_name = !fl.name.empty() ? fl.name : fl.path;
         } else if (match.list_idx == ov.lists.size()) {
           list_name = "custom_rules";
+        } else if (match.list_idx == ov.lists.size() + 1U) {
+          list_name = "blocked_services";
+        } else if (match.list_idx == ov.lists.size() + 2U) {
+          list_name = "safe_search";
         }
       }
     }
@@ -1683,6 +1993,10 @@ struct AdminServer::Impl {
                    [this](const httplib::Request &req, httplib::Response &res) { handle_remove_list(req, res); });
     server->Post("/api/lists/check-updates",
                  [this](const httplib::Request &req, httplib::Response &res) { handle_check_list_updates(req, res); });
+    server->Get("/api/services",
+                [this](const httplib::Request &req, httplib::Response &res) { handle_get_services(req, res); });
+    server->Post("/api/services",
+                 [this](const httplib::Request &req, httplib::Response &res) { handle_set_services(req, res); });
     server->Get("/api/config",
                 [this](const httplib::Request &req, httplib::Response &res) { handle_get_config(req, res); });
     server->Post("/api/config/validate",

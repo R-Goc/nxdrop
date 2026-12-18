@@ -41,6 +41,7 @@ add_library(nxdrop_core STATIC
     rules/RuleEngine.cpp
     rules/RuleManager.cpp
     rules/RuleParser.cpp
+    rules/ServiceCatalog.cpp
     transport/ConnectionPool.cpp
     transport/DnsTransport.cpp
     transport/EncryptedListener.cpp

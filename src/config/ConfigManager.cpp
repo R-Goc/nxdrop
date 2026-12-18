@@ -53,6 +53,9 @@ void ConfigManager::persist_rules_snapshot() {
     const RulesOverview ov = rule_manager_->overview();
     current_.rules.lists = ov.lists;
     current_.rules.custom_rules = ov.custom_rules;
+    current_.rules.blocked_services = ov.blocked_services;
+    current_.rules.safe_search_enabled = ov.safe_search_enabled;
+    current_.rules.safe_search_engines = ov.safe_search_engines;
   }
   if (!config_path_.empty()) {
     const std::string toml_text = serialize_config_to_toml(current_);
@@ -72,6 +75,9 @@ ConfigSnapshot ConfigManager::snapshot() const {
     const RulesOverview ov = rule_manager_->overview();
     cfg.rules.lists = ov.lists;
     cfg.rules.custom_rules = ov.custom_rules;
+    cfg.rules.blocked_services = ov.blocked_services;
+    cfg.rules.safe_search_enabled = ov.safe_search_enabled;
+    cfg.rules.safe_search_engines = ov.safe_search_engines;
   }
   return ConfigSnapshot{
       .config = std::move(cfg),
@@ -124,6 +130,9 @@ Result<ConfigSaveResult> ConfigManager::save(std::string_view toml_text) {
 
   const bool rules_changed =
       current_.rules.lists != next_cfg.rules.lists || current_.rules.custom_rules != next_cfg.rules.custom_rules;
+  const bool services_changed = current_.rules.blocked_services != next_cfg.rules.blocked_services ||
+                                current_.rules.safe_search_enabled != next_cfg.rules.safe_search_enabled ||
+                                current_.rules.safe_search_engines != next_cfg.rules.safe_search_engines;
 
   if (resolver_ != nullptr) {
     resolver_->set_policy(next_cfg.upstreams.policy);
@@ -142,11 +151,22 @@ Result<ConfigSaveResult> ConfigManager::save(std::string_view toml_text) {
   }
 
   bool reloaded_rules = false;
-  if (rules_changed && rule_manager_ != nullptr) {
-    if (const auto st = rule_manager_->set_rules(next_cfg.rules.lists, next_cfg.rules.custom_rules); !st) {
-      return std::unexpected(st.error());
+  if ((rules_changed || services_changed) && rule_manager_ != nullptr) {
+    if (services_changed) {
+      if (const auto st =
+              rule_manager_->set_services(next_cfg.rules.blocked_services, next_cfg.rules.safe_search_enabled,
+                                          next_cfg.rules.safe_search_engines, false);
+          !st) {
+        return std::unexpected(st.error());
+      }
+      reloaded_rules = true;
     }
-    reloaded_rules = true;
+    if (rules_changed) {
+      if (const auto st = rule_manager_->set_rules(next_cfg.rules.lists, next_cfg.rules.custom_rules); !st) {
+        return std::unexpected(st.error());
+      }
+      reloaded_rules = true;
+    }
   }
 
   current_ = std::move(next_cfg);
