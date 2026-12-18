@@ -337,6 +337,17 @@ void ClientRegistry::add_client(ClientDefinition def) {
   clients_.push_back(std::move(def));
 }
 
+void ClientRegistry::replace_static_clients(std::vector<ClientDefinition> defs) {
+  for (ClientDefinition &def : defs) {
+    def.name = NXDROP_TU::lower_copy(def.name);
+    for (std::string &tag : def.tags) {
+      tag = NXDROP_TU::lower_copy(tag);
+    }
+  }
+  const std::unique_lock lock(mu_);
+  clients_ = std::move(defs);
+}
+
 std::size_t ClientRegistry::load_dhcp_leases(std::string_view contents) {
   const std::unique_lock lock(mu_);
   return NXDROP_TU::parse_dhcp_leases_into(contents, dhcp_leases_);
@@ -390,7 +401,7 @@ Result<bool> ClientRegistry::reload_dhcp_leases_if_changed(const std::string &pa
 }
 
 ClientContext ClientRegistry::resolve(const IpAddr &ip) const {
-  ClientContext ctx{.ip = ip, .name = {}, .tags = {}};
+  ClientContext ctx{.ip = ip, .name = {}, .tags = {}, .filtering_enabled = true};
   if (!ip.valid()) {
     return ctx;
   }
@@ -403,6 +414,9 @@ ClientContext ClientRegistry::resolve(const IpAddr &ip) const {
     if (ip_match || cidr_match) {
       if (ctx.name.empty() && !def.name.empty()) {
         ctx.name = def.name;
+      }
+      if (!def.filtering_enabled) {
+        ctx.filtering_enabled = false;
       }
       for (const std::string &tag : def.tags) {
         if (!ctx.has_tag(tag)) {
@@ -422,6 +436,32 @@ ClientContext ClientRegistry::resolve(const IpAddr &ip) const {
 }
 
 ClientContext ClientRegistry::resolve(const SocketAddr &peer) const { return resolve(IpAddr::from_socket_addr(peer)); }
+
+std::vector<ClientDefinition> ClientRegistry::list_clients() const {
+  const std::shared_lock lock(mu_);
+  return clients_;
+}
+
+std::vector<DhcpLease> ClientRegistry::list_leases() const {
+  std::vector<DhcpLease> out;
+  {
+    const std::shared_lock lock(mu_);
+    out.reserve(dhcp_leases_.size());
+    for (const auto &[ip, name] : dhcp_leases_) {
+      out.push_back(DhcpLease{.ip = ip, .name = name});
+    }
+  }
+  std::ranges::sort(out, [](const DhcpLease &a, const DhcpLease &b) {
+    if (a.ip.family != b.ip.family) {
+      return a.ip.family < b.ip.family;
+    }
+    if (a.ip.bytes != b.ip.bytes) {
+      return a.ip.bytes < b.ip.bytes;
+    }
+    return a.name < b.name;
+  });
+  return out;
+}
 
 std::size_t ClientRegistry::client_count() const {
   const std::shared_lock lock(mu_);

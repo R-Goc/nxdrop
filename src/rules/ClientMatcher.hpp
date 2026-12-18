@@ -62,14 +62,21 @@ struct ClientDefinition {
   std::vector<IpAddr> ips;
   std::vector<CidrPrefix> cidrs;
   std::vector<std::string> tags;
+  bool filtering_enabled{true};
 };
 
 struct ClientContext {
   IpAddr ip{};
   std::string name;
   std::vector<std::string> tags;
+  bool filtering_enabled{true};
 
   [[nodiscard]] bool has_tag(std::string_view tag) const noexcept;
+};
+
+struct DhcpLease {
+  IpAddr ip{};
+  std::string name;
 };
 
 enum class ClientMatcherKind : std::uint8_t {
@@ -96,11 +103,14 @@ struct ClientMatcherEntry {
 class ClientRegistry {
 public:
   void add_client(ClientDefinition def);
+  void replace_static_clients(std::vector<ClientDefinition> defs);
   std::size_t load_dhcp_leases(std::string_view contents);
   [[nodiscard]] Result<bool> reload_dhcp_leases_if_changed(const std::string &path);
 
   [[nodiscard]] ClientContext resolve(const IpAddr &ip) const;
   [[nodiscard]] ClientContext resolve(const SocketAddr &peer) const;
+  [[nodiscard]] std::vector<ClientDefinition> list_clients() const;
+  [[nodiscard]] std::vector<DhcpLease> list_leases() const;
   [[nodiscard]] std::size_t client_count() const;
   [[nodiscard]] std::size_t lease_count() const;
 

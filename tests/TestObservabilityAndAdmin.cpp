@@ -6,6 +6,7 @@
 #include <chrono>
 #include <common/FileUtil.hpp>
 #include <config/Config.hpp>
+#include <config/ConfigManager.hpp>
 #include <cstddef>
 #include <cstdint>
 #include <dns/DnsMessage.hpp>
@@ -17,6 +18,7 @@
 #include <obs/Metrics.hpp>
 #include <obs/QueryLog.hpp>
 #include <resolver/ForwardingResolver.hpp>
+#include <rules/ClientMatcher.hpp>
 #include <rules/ListFetcher.hpp>
 #include <rules/RuleAnnotator.hpp>
 #include <rules/RuleEngine.hpp>
@@ -812,7 +814,13 @@ TEST_CASE("AdminServer extended API: stats summary, querylog filters, rules CRUD
 
   nxdrop::RuleStore rule_store;
   std::vector<nxdrop::FilterListConfig> lists = {
-      nxdrop::FilterListConfig{.name = "ads", .path = list_file.path.string(), .url = ""},
+      nxdrop::FilterListConfig{.name = "ads",
+                               .path = list_file.path.string(),
+                               .url = "",
+                               .enabled = true,
+                               .whitelist = false,
+                               .clients = {},
+                               .tags = {}},
   };
   std::vector<std::string> custom_rules = {"||custom-block.example^"};
   std::uint64_t generation = 0;
@@ -2731,7 +2739,13 @@ TEST_CASE("AdminServer GET/POST /api/protection enforces auth and supports timed
       .on_get_rules =
           [] {
             nxdrop::RulesOverview ov{};
-            ov.lists.push_back(nxdrop::FilterListConfig{.name = "primary-list", .path = "/tmp/primary.txt", .url = {}});
+            ov.lists.push_back(nxdrop::FilterListConfig{.name = "primary-list",
+                                                        .path = "/tmp/primary.txt",
+                                                        .url = {},
+                                                        .enabled = true,
+                                                        .whitelist = false,
+                                                        .clients = {},
+                                                        .tags = {}});
             ov.custom_rules.emplace_back("||custom.api.test^");
             return ov;
           },
@@ -2926,4 +2940,182 @@ disallowed_domains = ["Internal.Example.", "corp.invalid"]
   CHECK_FALSE(nxdrop::load_config_from_string("[server]\nallowed_clients = [\"not-an-ip\"]\n").has_value());
   CHECK_FALSE(nxdrop::load_config_from_string("[server]\ndisallowed_clients = [\"10.0.0.0/99\"]\n").has_value());
   CHECK_FALSE(nxdrop::load_config_from_string("[server]\ndisallowed_domains = [\"...\"]\n").has_value());
+}
+
+TEST_CASE("Config round-trips FilterListConfig clients/tags and StaticClientConfig filtering_enabled",
+          "[config][clients][scope]") {
+  constexpr std::string_view kToml = R"(
+[server]
+listen_udp = "127.0.0.1:5353"
+
+[upstreams]
+servers = ["udp://1.1.1.1:53"]
+
+[[rules.lists]]
+name = "kids-list"
+path = "/tmp/kids.txt"
+clients = ["192.168.1.10", "192.168.2.0/24"]
+tags = ["kids", "school"]
+
+[[clients]]
+name = "work-laptop"
+ips = ["192.168.1.50"]
+cidrs = ["10.0.0.0/24"]
+tags = ["corp"]
+filtering_enabled = false
+
+[[clients]]
+name = "kids-ipad"
+ips = ["192.168.1.10"]
+tags = ["kids"]
+)";
+
+  const auto cfg = nxdrop::load_config_from_string(kToml);
+  REQUIRE(cfg.has_value());
+  REQUIRE(cfg->rules.lists.size() == 1);
+  CHECK(cfg->rules.lists[0].clients == std::vector<std::string>{"192.168.1.10", "192.168.2.0/24"});
+  CHECK(cfg->rules.lists[0].tags == std::vector<std::string>{"kids", "school"});
+  REQUIRE(cfg->clients.size() == 2);
+  CHECK_FALSE(cfg->clients[0].filtering_enabled);
+  CHECK(cfg->clients[1].filtering_enabled);
+
+  const std::string emitted = nxdrop::serialize_config_to_toml(*cfg);
+  const auto rt = nxdrop::load_config_from_string(emitted);
+  REQUIRE(rt.has_value());
+  CHECK(rt->rules.lists == cfg->rules.lists);
+  CHECK(rt->clients == cfg->clients);
+
+  const std::string json = nxdrop::format_config_json(*cfg, "/tmp/nxdrop.toml", true);
+  CHECK(json.contains(R"("clients":["192.168.1.10","192.168.2.0/24"])"));
+  CHECK(json.contains(R"("tags":["kids","school"])"));
+  CHECK(json.contains(R"("filtering_enabled":false)"));
+  CHECK(json.contains(R"("filtering_enabled":true)"));
+}
+
+TEST_CASE("AdminServer GET/POST/DELETE /api/clients enforces auth, updates live registry, and persists config",
+          "[admin][clients][e2e]") {
+  const NXDROP_TU::TempFileGuard cfg_file("admin_clients.toml");
+  const std::string initial_toml = R"(
+[server]
+listen_udp = "127.0.0.1:5353"
+
+[upstreams]
+servers = ["udp://1.1.1.1:53"]
+)";
+  NXDROP_TU::write_file_contents(cfg_file.path, initial_toml);
+
+  auto cfg_res = nxdrop::load_config_from_string(initial_toml);
+  REQUIRE(cfg_res.has_value());
+
+  nxdrop::ClientRegistry client_registry;
+  REQUIRE(client_registry.load_dhcp_leases("1710000000 aa:bb:cc:dd:ee:01 192.168.1.88 media-tv 01:aa\n") == 1);
+
+  nxdrop::ConfigManager config_manager(*cfg_res, cfg_file.path.string(), nullptr, nullptr, nullptr, nullptr, {},
+                                       &client_registry);
+
+  auto admin_res = nxdrop::AdminServer::create(nxdrop::AdminServerConfig{
+      .listen_host = "127.0.0.1",
+      .listen_port = 0,
+      .auth_token = "clients-secret",
+      .on_get_clients =
+          [&config_manager, &client_registry] {
+            return nxdrop::ClientsOverview{
+                .clients = config_manager.snapshot().config.clients,
+                .leases = client_registry.list_leases(),
+            };
+          },
+      .on_upsert_client = [&config_manager, &client_registry](
+                              const nxdrop::StaticClientConfig &client) -> nxdrop::Result<nxdrop::ClientsOverview> {
+        auto updated = config_manager.upsert_client(client);
+        if (!updated) {
+          return std::unexpected(updated.error());
+        }
+        return nxdrop::ClientsOverview{.clients = std::move(*updated), .leases = client_registry.list_leases()};
+      },
+      .on_remove_client = [&config_manager,
+                           &client_registry](std::string_view name) -> nxdrop::Result<nxdrop::ClientsOverview> {
+        auto updated = config_manager.remove_client(name);
+        if (!updated) {
+          return std::unexpected(updated.error());
+        }
+        return nxdrop::ClientsOverview{.clients = std::move(*updated), .leases = client_registry.list_leases()};
+      },
+  });
+  REQUIRE(admin_res.has_value());
+  auto &admin = **admin_res;
+  REQUIRE(admin.start().has_value());
+
+  httplib::Client cli("127.0.0.1", admin.bound_port());
+  const httplib::Headers auth_hdr{{"Authorization", "Bearer clients-secret"}};
+
+  // 1. Auth enforced on all three verbs.
+  CHECK(cli.Get("/api/clients")->status == 401);
+  CHECK(cli.Post("/api/clients", R"({"name":"x"})", "application/json")->status == 401);
+  CHECK(cli.Delete("/api/clients", R"({"name":"x"})", "application/json")->status == 401);
+
+  // 2. Initial GET shows empty static clients and discovered DHCP lease.
+  const auto init_get = cli.Get("/api/clients", auth_hdr);
+  REQUIRE(init_get != nullptr);
+  CHECK(init_get->status == 200);
+  CHECK(init_get->body.contains(R"("clients":[])"));
+  CHECK(init_get->body.contains(R"({"ip":"192.168.1.88","name":"media-tv"})"));
+
+  // 3. Validation errors return 400.
+  CHECK(cli.Post("/api/clients", auth_hdr, R"({"ips":["192.168.1.10"]})", "application/json")->status == 400);
+  CHECK(cli.Post("/api/clients", auth_hdr, R"({"name":"bad","ips":["not-an-ip"]})", "application/json")->status == 400);
+  CHECK(cli.Post("/api/clients", auth_hdr, R"({"name":"bad","cidrs":["10.0.0.0/99"]})", "application/json")->status ==
+        400);
+  CHECK(cli.Post("/api/clients", auth_hdr, R"({"name":"bad","tags":[123]})", "application/json")->status == 400);
+  CHECK(
+      cli.Post("/api/clients", auth_hdr, R"({"name":"bad","filtering_enabled":"nope"})", "application/json")->status ==
+      400);
+
+  // 4. POST upserts client, updates ClientRegistry live, and persists TOML.
+  const auto add_res = cli.Post(
+      "/api/clients", auth_hdr,
+      R"({"name":"office-pc","ips":["192.168.1.40"],"cidrs":["10.10.0.0/24"],"tags":["work"],"filtering_enabled":false})",
+      "application/json");
+  REQUIRE(add_res != nullptr);
+  CHECK(add_res->status == 200);
+  CHECK(add_res->body.contains(R"("name":"office-pc")"));
+  CHECK(add_res->body.contains(R"("filtering_enabled":false)"));
+
+  const auto resolved_after_add = client_registry.resolve(*nxdrop::IpAddr::parse("192.168.1.40"));
+  CHECK(resolved_after_add.name == "office-pc");
+  CHECK(resolved_after_add.has_tag("work"));
+  CHECK_FALSE(resolved_after_add.filtering_enabled);
+
+  const auto disk_after_add = nxdrop::load_config_from_file(cfg_file.path.string());
+  REQUIRE(disk_after_add.has_value());
+  REQUIRE(disk_after_add->clients.size() == 1);
+  CHECK(disk_after_add->clients[0].name == "office-pc");
+  CHECK_FALSE(disk_after_add->clients[0].filtering_enabled);
+
+  // 5. POST again with same name updates in place (upsert).
+  const auto upd_res = cli.Post(
+      "/api/clients", auth_hdr,
+      R"({"name":"OFFICE-PC","ips":["192.168.1.40"],"tags":["kids"],"filtering_enabled":true})", "application/json");
+  REQUIRE(upd_res != nullptr);
+  CHECK(upd_res->status == 200);
+  REQUIRE(client_registry.client_count() == 1);
+  const auto resolved_after_upd = client_registry.resolve(*nxdrop::IpAddr::parse("192.168.1.40"));
+  CHECK(resolved_after_upd.has_tag("kids"));
+  CHECK(resolved_after_upd.filtering_enabled);
+
+  // 6. DELETE removes client live and from disk; deleting again returns 404.
+  const auto del_res = cli.Delete("/api/clients", auth_hdr, R"({"name":"office-pc"})", "application/json");
+  REQUIRE(del_res != nullptr);
+  CHECK(del_res->status == 200);
+  CHECK(del_res->body.contains(R"("clients":[])"));
+  CHECK(client_registry.client_count() == 0);
+
+  const auto disk_after_del = nxdrop::load_config_from_file(cfg_file.path.string());
+  REQUIRE(disk_after_del.has_value());
+  CHECK(disk_after_del->clients.empty());
+
+  const auto del_missing = cli.Delete("/api/clients", auth_hdr, R"({"name":"office-pc"})", "application/json");
+  REQUIRE(del_missing != nullptr);
+  CHECK(del_missing->status == 404);
+
+  admin.stop();
 }

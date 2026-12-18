@@ -364,6 +364,8 @@ namespace NXDROP_TU {
   return {};
 }
 
+[[nodiscard]] Status parse_string_array(const toml::table &tbl, std::string_view key, std::vector<std::string> &out);
+
 [[nodiscard]] Status parse_rules_table(const toml::table &tbl, RulesConfig &out) {
   if (const auto v = tbl["update_interval_secs"].value<std::int64_t>(); v.has_value()) {
     constexpr std::int64_t kMaxUpdateIntervalSecs = 2592000;
@@ -410,6 +412,12 @@ namespace NXDROP_TU {
       fl.url = (*ltbl)["url"].value_or(std::string{});
       fl.enabled = (*ltbl)["enabled"].value_or(true);
       fl.whitelist = (*ltbl)["whitelist"].value_or(false);
+      if (const auto st = parse_string_array(*ltbl, "clients", fl.clients); !st) {
+        return st;
+      }
+      if (const auto st = parse_string_array(*ltbl, "tags", fl.tags); !st) {
+        return st;
+      }
       out.lists.push_back(std::move(fl));
     }
   }
@@ -448,6 +456,7 @@ namespace NXDROP_TU {
     if (const auto st = parse_string_array(*ctbl, "tags", client.tags); !st) {
       return st;
     }
+    client.filtering_enabled = (*ctbl)["filtering_enabled"].value_or(true);
     out.push_back(std::move(client));
   }
   return {};
@@ -765,6 +774,12 @@ void append_toml_admin_section(const AdminConfig &admin, bool redact_auth_token,
     if (fl.whitelist) {
       out += "whitelist = true\n";
     }
+    if (!fl.clients.empty()) {
+      out += std::format("clients = {}\n", format_toml_string_array(fl.clients));
+    }
+    if (!fl.tags.empty()) {
+      out += std::format("tags = {}\n", format_toml_string_array(fl.tags));
+    }
   }
 
   for (const StaticClientConfig &cl : cfg.clients) {
@@ -778,6 +793,9 @@ void append_toml_admin_section(const AdminConfig &admin, bool redact_auth_token,
     }
     if (!cl.tags.empty()) {
       out += std::format("tags = {}\n", format_toml_string_array(cl.tags));
+    }
+    if (!cl.filtering_enabled) {
+      out += "filtering_enabled = false\n";
     }
   }
 
@@ -1035,9 +1053,11 @@ std::string format_config_json(const NxdropConfig &cfg, std::string_view config_
       lists_json.push_back(',');
     }
     const FilterListConfig &fl = cfg.rules.lists[i];
-    lists_json += std::format(R"({{"name":"{}","path":"{}","url":"{}","enabled":{},"whitelist":{}}})",
-                              escape_json_string(fl.name), escape_json_string(fl.path), escape_json_string(fl.url),
-                              fl.enabled ? "true" : "false", fl.whitelist ? "true" : "false");
+    lists_json +=
+        std::format(R"({{"name":"{}","path":"{}","url":"{}","enabled":{},"whitelist":{},"clients":{},"tags":{}}})",
+                    escape_json_string(fl.name), escape_json_string(fl.path), escape_json_string(fl.url),
+                    fl.enabled ? "true" : "false", fl.whitelist ? "true" : "false",
+                    NXDROP_TU::format_json_string_array(fl.clients), NXDROP_TU::format_json_string_array(fl.tags));
   }
   lists_json.push_back(']');
 
@@ -1047,10 +1067,10 @@ std::string format_config_json(const NxdropConfig &cfg, std::string_view config_
       clients_json.push_back(',');
     }
     const StaticClientConfig &cl = cfg.clients[i];
-    clients_json +=
-        std::format(R"({{"name":"{}","ips":{},"cidrs":{},"tags":{}}})", escape_json_string(cl.name),
-                    NXDROP_TU::format_json_string_array(cl.ips), NXDROP_TU::format_json_string_array(cl.cidrs),
-                    NXDROP_TU::format_json_string_array(cl.tags));
+    clients_json += std::format(R"({{"name":"{}","ips":{},"cidrs":{},"tags":{},"filtering_enabled":{}}})",
+                                escape_json_string(cl.name), NXDROP_TU::format_json_string_array(cl.ips),
+                                NXDROP_TU::format_json_string_array(cl.cidrs),
+                                NXDROP_TU::format_json_string_array(cl.tags), cl.filtering_enabled ? "true" : "false");
   }
   clients_json.push_back(']');
 

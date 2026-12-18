@@ -887,8 +887,35 @@ Pcre2MatchOutcome Pcre2Pattern::match_outcome(std::string_view subject, std::uin
   return Pcre2MatchOutcome::LimitOrError;
 }
 
+bool ListScope::matches(const ClientContext *client) const noexcept {
+  if (is_global()) {
+    return true;
+  }
+  if (client == nullptr) {
+    return false;
+  }
+  if (!clients.empty() && matches_client_spec(clients, client)) {
+    return true;
+  }
+  return std::ranges::any_of(tags, [client](const std::string &tag) noexcept { return client->has_tag(tag); });
+}
+
 namespace {
 namespace NXDROP_TU {
+
+[[nodiscard]] bool is_list_active(const RuleSnapshot &snap, std::uint16_t list_idx, std::uint64_t active_list_mask,
+                                  const ClientContext *client) noexcept {
+  if (!snap.has_scoped_lists) [[likely]] {
+    return true;
+  }
+  if (list_idx < 64U) [[likely]] {
+    return ((active_list_mask >> list_idx) & 1ULL) != 0ULL;
+  }
+  if (list_idx >= snap.list_scopes.size()) {
+    return true;
+  }
+  return snap.list_scopes[list_idx].matches(client);
+}
 
 bool regex_has_backreference(std::string_view rx) noexcept {
   for (std::size_t i = 0; i + 1 < rx.size(); ++i) {
@@ -956,7 +983,7 @@ std::string_view canonical_key_for_plain(RuleKind kind, std::uint16_t flags, std
 }
 
 void match_tier1(const RuleSnapshot &snap, const MatchQuery &query, std::string_view norm_qname,
-                 BestMatch &best) noexcept {
+                 std::uint64_t active_list_mask, BestMatch &best) noexcept {
   NXDROP_TRACE_SCOPE_N("RuleSnapshot::match_tier1");
   if (snap.tier1_domains.empty()) {
     return;
@@ -967,6 +994,9 @@ void match_tier1(const RuleSnapshot &snap, const MatchQuery &query, std::string_
     const std::string_view suffix = norm_qname.substr(pos);
     snap.tier1_domains.for_each_rule(suffix, [&](const Tier1Rule &r) noexcept {
       if (r.exact_only() && !is_exact) {
+        return true;
+      }
+      if (!is_list_active(snap, r.list_idx, active_list_mask, query.client)) {
         return true;
       }
       const auto rule_flags = static_cast<std::uint16_t>(
@@ -987,7 +1017,8 @@ void match_tier1(const RuleSnapshot &snap, const MatchQuery &query, std::string_
 }
 
 void match_tier2(const RuleSnapshot &snap, const ShortcutIndex &index, std::uint8_t max_priority, bool has_rewrites,
-                 const MatchQuery &query, std::string_view norm_qname, BestMatch &best) noexcept {
+                 const MatchQuery &query, std::string_view norm_qname, std::uint64_t active_list_mask,
+                 BestMatch &best) noexcept {
   NXDROP_TRACE_SCOPE_N("RuleSnapshot::match_tier2");
   if (index.empty() || norm_qname.size() < kShortcutWidth) {
     return;
@@ -1009,6 +1040,9 @@ void match_tier2(const RuleSnapshot &snap, const ShortcutIndex &index, std::uint
         return;
       }
       const RegexRule &rr = snap.regex_rules[rule_idx];
+      if (!is_list_active(snap, rr.list_idx, active_list_mask, query.client)) {
+        return;
+      }
       if ((rr.flags & kRuleFlagHasRewrite) == 0U && priority_for_flags(rr.flags) <= best.priority) {
         return;
       }
@@ -1031,7 +1065,7 @@ void match_tier2(const RuleSnapshot &snap, const ShortcutIndex &index, std::uint
 
 void match_tier3(const RuleSnapshot &snap, std::span<const std::uint32_t> indices, const Pcre2Pattern *prefilter,
                  std::uint8_t max_priority, bool has_rewrites, const MatchQuery &query, std::string_view norm_qname,
-                 BestMatch &best) noexcept {
+                 std::uint64_t active_list_mask, BestMatch &best) noexcept {
   NXDROP_TRACE_SCOPE_N("RuleSnapshot::match_tier3");
   if (indices.empty()) {
     return;
@@ -1042,6 +1076,9 @@ void match_tier3(const RuleSnapshot &snap, std::span<const std::uint32_t> indice
   }
   for (const std::uint32_t rule_idx : indices) {
     const RegexRule &rr = snap.regex_rules[rule_idx];
+    if (!is_list_active(snap, rr.list_idx, active_list_mask, query.client)) {
+      continue;
+    }
     if ((rr.flags & kRuleFlagHasRewrite) == 0U && priority_for_flags(rr.flags) <= best.priority) {
       continue;
     }
@@ -1124,13 +1161,28 @@ MatchResult RuleSnapshot::match(const MatchQuery &query) const noexcept {
     }
   }
 
-  NXDROP_TU::match_tier1(*this, query, norm_qname, best);
+  std::uint64_t active_list_mask = ~std::uint64_t{0};
+  if (has_scoped_lists) {
+    active_list_mask = 0;
+    const std::size_t n = std::min<std::size_t>(64U, list_scopes.size());
+    for (std::size_t i = 0; i < n; ++i) {
+      if (list_scopes[i].matches(query.client)) {
+        active_list_mask |= (std::uint64_t{1} << i);
+      }
+    }
+    if (list_scopes.size() < 64U) {
+      active_list_mask |= (~std::uint64_t{0}) << list_scopes.size();
+    }
+  }
+
+  NXDROP_TU::match_tier1(*this, query, norm_qname, active_list_mask, best);
   const bool need_tier2 = (static_cast<std::uint8_t>(best.priority) < tier2_max_priority) ||
                           (has_tier2_rewrites && best.priority != NXDROP_TU::MatchPriority::ImportantAllow);
   if (need_tier2) {
     const ShortcutIndex &idx =
         (best.priority >= NXDROP_TU::MatchPriority::NormalBlock) ? tier2_override_shortcuts : tier2_shortcuts;
-    NXDROP_TU::match_tier2(*this, idx, tier2_max_priority, has_tier2_rewrites, query, norm_qname, best);
+    NXDROP_TU::match_tier2(*this, idx, tier2_max_priority, has_tier2_rewrites, query, norm_qname, active_list_mask,
+                           best);
   }
   const bool need_tier3 = (static_cast<std::uint8_t>(best.priority) < tier3_max_priority) ||
                           (has_tier3_rewrites && best.priority != NXDROP_TU::MatchPriority::ImportantAllow);
@@ -1138,13 +1190,21 @@ MatchResult RuleSnapshot::match(const MatchQuery &query) const noexcept {
     const bool overrides_only = (best.priority >= NXDROP_TU::MatchPriority::NormalBlock);
     const auto &indices = overrides_only ? tier3_override_indices : tier3_fallback_indices;
     const Pcre2Pattern *prefilter = overrides_only ? &tier3_override_prefilter : &tier3_all_prefilter;
-    NXDROP_TU::match_tier3(*this, indices, prefilter, tier3_max_priority, has_tier3_rewrites, query, norm_qname, best);
+    NXDROP_TU::match_tier3(*this, indices, prefilter, tier3_max_priority, has_tier3_rewrites, query, norm_qname,
+                           active_list_mask, best);
   }
 
   if (auto rw_res = NXDROP_TU::finalize_rewrites(best); rw_res.has_value()) {
     return std::move(*rw_res);
   }
   return (best.priority == NXDROP_TU::MatchPriority::None) ? default_result : best.result;
+}
+
+void RuleCompiler::set_list_scope(std::uint16_t list_idx, ListScope scope) {
+  if (list_idx >= list_scopes_.size()) {
+    list_scopes_.resize(static_cast<std::size_t>(list_idx) + 1U);
+  }
+  list_scopes_[list_idx] = std::move(scope);
 }
 
 void RuleCompiler::add_rule_view(const RuleView &rule) {
@@ -1225,20 +1285,24 @@ void RuleCompiler::add_list(std::string_view contents, std::uint16_t list_idx, b
 }
 
 std::shared_ptr<const RuleSnapshot> RuleCompiler::build(std::uint64_t generation) const {
-  return build_impl(generation, jit_enabled_, rules_, modifiers_, nullptr);
+  return build_impl(generation, jit_enabled_, rules_, modifiers_, list_scopes_, nullptr);
 }
 
 std::shared_ptr<const RuleSnapshot> RuleCompiler::build_and_release(std::uint64_t generation) {
-  return build_impl(generation, jit_enabled_, rules_, modifiers_, this);
+  return build_impl(generation, jit_enabled_, rules_, modifiers_, list_scopes_, this);
 }
 
 std::shared_ptr<const RuleSnapshot> RuleCompiler::build_impl(std::uint64_t generation, bool jit_enabled,
                                                              const std::vector<CompactRule> &rules,
                                                              const std::vector<RuleModifiers> &modifiers,
+                                                             const std::vector<ListScope> &list_scopes,
                                                              RuleCompiler *release_owner) {
   NXDROP_TRACE_SCOPE_N("RuleCompiler::build");
   auto snap = std::make_shared<RuleSnapshot>();
   snap->generation = generation;
+  snap->list_scopes = list_scopes;
+  snap->has_scoped_lists =
+      std::ranges::any_of(snap->list_scopes, [](const ListScope &s) noexcept { return !s.is_global(); });
 
   std::unordered_set<std::string_view> badfilter_keys;
   for (const CompactRule &r : rules) {
@@ -1367,6 +1431,7 @@ std::shared_ptr<const RuleSnapshot> RuleCompiler::build_impl(std::uint64_t gener
   if (release_owner != nullptr) {
     std::vector<CompactRule>{}.swap(release_owner->rules_);
     std::vector<RuleModifiers>{}.swap(release_owner->modifiers_);
+    std::vector<ListScope>{}.swap(release_owner->list_scopes_);
   }
 
   snap->tier1_domains.build(std::move(tier1_inputs));

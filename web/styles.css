@@ -808,6 +808,19 @@ code {
 
 .dyn-row input { flex: 1; min-width: 150px; }
 
+.client-form-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.row-actions {
+  display: inline-flex;
+  gap: 6px;
+  justify-content: flex-end;
+}
+
 .toml-editor {
   min-height: 420px;
   line-height: 1.5;

@@ -312,6 +312,27 @@ Status RuleManager::compile_and_publish_locked() {
         ++list_idx;
         continue;
       }
+      if (!fl.clients.empty() || !fl.tags.empty()) {
+        ListScope scope;
+        for (const std::string &token : fl.clients) {
+          auto entry = parse_client_spec_entry(token);
+          if (!entry) {
+            std::println(stderr, "nxdrop: warning: ignoring invalid client scope '{}' in list '{}': {}", token, fl.name,
+                         entry.error().message);
+            continue;
+          }
+          scope.clients.push_back(std::move(*entry));
+        }
+        for (const std::string &tag : fl.tags) {
+          const std::string_view trimmed = NXDROP_TU::trim_ascii(tag);
+          if (!trimmed.empty()) {
+            scope.tags.emplace_back(trimmed);
+          }
+        }
+        if (!scope.is_global()) {
+          compiler.set_list_scope(list_idx, std::move(scope));
+        }
+      }
       compiler.add_list(*contents, list_idx, fl.whitelist);
       annotator_paths.push_back(fl.path);
       ++list_idx;
