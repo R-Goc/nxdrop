@@ -1,5 +1,7 @@
 #include <config/ConfigManager.hpp>
 
+#include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <print>
 #include <resolver/ForwardingResolver.hpp>
@@ -12,6 +14,18 @@
 namespace nxdrop {
 namespace {
 namespace NXDROP_TU {
+
+[[nodiscard]] bool iequals_ascii(std::string_view a, std::string_view b) noexcept {
+  if (a.size() != b.size()) {
+    return false;
+  }
+  for (std::size_t i = 0; i < a.size(); ++i) {
+    if (std::tolower(static_cast<unsigned char>(a[i])) != std::tolower(static_cast<unsigned char>(b[i]))) {
+      return false;
+    }
+  }
+  return true;
+}
 
 [[nodiscard]] bool endpoints_equal(const std::vector<UpstreamEndpoint> &a, const std::vector<UpstreamEndpoint> &b) {
   if (a.size() != b.size()) {
@@ -41,11 +55,47 @@ namespace NXDROP_TU {
 } // namespace NXDROP_TU
 } // namespace
 
+Result<ClientDefinition> build_client_definition(const StaticClientConfig &sc) {
+  ClientDefinition def;
+  def.name = sc.name;
+  def.tags = sc.tags;
+  def.filtering_enabled = sc.filtering_enabled;
+  for (const std::string &ip_str : sc.ips) {
+    auto ip = IpAddr::parse(ip_str);
+    if (!ip) {
+      return std::unexpected(ip.error());
+    }
+    def.ips.push_back(*ip);
+  }
+  for (const std::string &cidr_str : sc.cidrs) {
+    auto cidr = CidrPrefix::parse(cidr_str);
+    if (!cidr) {
+      return std::unexpected(cidr.error());
+    }
+    def.cidrs.push_back(*cidr);
+  }
+  return def;
+}
+
+Result<std::vector<ClientDefinition>> build_client_definitions(std::span<const StaticClientConfig> clients) {
+  std::vector<ClientDefinition> defs;
+  defs.reserve(clients.size());
+  for (const StaticClientConfig &sc : clients) {
+    auto def = build_client_definition(sc);
+    if (!def) {
+      return std::unexpected(def.error());
+    }
+    defs.push_back(std::move(*def));
+  }
+  return defs;
+}
+
 ConfigManager::ConfigManager(NxdropConfig initial_cfg, std::string config_path, ForwardingResolver *resolver,
                              RuleManager *rule_manager, RuleStore *rule_store, ListUpdateScheduler *scheduler,
-                             Validator validator)
+                             Validator validator, ClientRegistry *client_registry)
     : current_(std::move(initial_cfg)), config_path_(std::move(config_path)), resolver_(resolver),
-      rule_manager_(rule_manager), rule_store_(rule_store), scheduler_(scheduler), validator_(std::move(validator)) {}
+      rule_manager_(rule_manager), rule_store_(rule_store), scheduler_(scheduler), validator_(std::move(validator)),
+      client_registry_(client_registry) {}
 
 void ConfigManager::persist_rules_snapshot() {
   const std::scoped_lock lock(mu_);
@@ -86,6 +136,71 @@ ConfigSnapshot ConfigManager::snapshot() const {
   };
 }
 
+namespace {
+
+[[nodiscard]] bool config_requires_restart(const NxdropConfig &cur, const NxdropConfig &next, bool clients_changed,
+                                           bool has_client_registry) noexcept {
+  return cur.server != next.server || cur.upstreams.timeout_ms != next.upstreams.timeout_ms ||
+         !NXDROP_TU::endpoints_equal(cur.upstreams.servers, next.upstreams.servers) ||
+         !NXDROP_TU::endpoints_equal(cur.upstreams.fallbacks, next.upstreams.fallbacks) ||
+         cur.upstreams.bootstrap != next.upstreams.bootstrap ||
+         !NXDROP_TU::conditional_rules_equal(cur.upstreams.conditional, next.upstreams.conditional) ||
+         cur.cache != next.cache || (clients_changed && !has_client_registry) ||
+         cur.rules.dhcp_leases_path != next.rules.dhcp_leases_path || cur.admin != next.admin;
+}
+
+[[nodiscard]] bool preserve_admin_secrets(const AdminConfig &cur, AdminConfig &next) {
+  bool preserved = false;
+  if (next.auth_token.empty() && !cur.auth_token.empty()) {
+    next.auth_token = cur.auth_token;
+    preserved = true;
+  }
+  if (next.auth_username.empty() && next.auth_password_hash.empty() && !cur.auth_password_hash.empty()) {
+    next.auth_username = cur.auth_username;
+    next.auth_password_hash = cur.auth_password_hash;
+    preserved = true;
+  }
+  return preserved;
+}
+
+[[nodiscard]] Result<bool> apply_rule_manager_updates(const NxdropConfig &cur, const NxdropConfig &next,
+                                                      const std::string &config_path, bool rules_changed,
+                                                      bool services_changed, RuleManager *rule_manager,
+                                                      ListUpdateScheduler *scheduler) {
+  if (cur.rules.update_interval_secs != next.rules.update_interval_secs) {
+    if (rule_manager != nullptr) {
+      rule_manager->set_update_interval_secs(next.rules.update_interval_secs);
+    }
+    if (scheduler != nullptr) {
+      scheduler->set_interval_secs(next.rules.update_interval_secs);
+    }
+  }
+  if (cur.rules.lists_dir != next.rules.lists_dir && rule_manager != nullptr) {
+    rule_manager->set_lists_dir(resolve_lists_dir(next.rules.lists_dir, config_path));
+  }
+  bool reloaded_rules = false;
+  if (rule_manager == nullptr) {
+    return reloaded_rules;
+  }
+  if (services_changed) {
+    if (const auto st = rule_manager->set_services(next.rules.blocked_services, next.rules.safe_search_enabled,
+                                                   next.rules.safe_search_engines, false);
+        !st) {
+      return std::unexpected(st.error());
+    }
+    reloaded_rules = true;
+  }
+  if (rules_changed) {
+    if (const auto st = rule_manager->set_rules(next.rules.lists, next.rules.custom_rules); !st) {
+      return std::unexpected(st.error());
+    }
+    reloaded_rules = true;
+  }
+  return reloaded_rules;
+}
+
+} // namespace
+
 Result<ConfigSaveResult> ConfigManager::save(std::string_view toml_text) {
   auto parsed_res = load_config_from_string(toml_text);
   if (!parsed_res) {
@@ -100,17 +215,7 @@ Result<ConfigSaveResult> ConfigManager::save(std::string_view toml_text) {
   }
 
   const std::scoped_lock lock(mu_);
-  bool preserved_secrets = false;
-  if (next_cfg.admin.auth_token.empty() && !current_.admin.auth_token.empty()) {
-    next_cfg.admin.auth_token = current_.admin.auth_token;
-    preserved_secrets = true;
-  }
-  if (next_cfg.admin.auth_username.empty() && next_cfg.admin.auth_password_hash.empty() &&
-      !current_.admin.auth_password_hash.empty()) {
-    next_cfg.admin.auth_username = current_.admin.auth_username;
-    next_cfg.admin.auth_password_hash = current_.admin.auth_password_hash;
-    preserved_secrets = true;
-  }
+  const bool preserved_secrets = preserve_admin_secrets(current_.admin, next_cfg.admin);
 
   if (!config_path_.empty()) {
     const std::string to_write = preserved_secrets ? serialize_config_to_toml(next_cfg) : std::string(toml_text);
@@ -119,14 +224,18 @@ Result<ConfigSaveResult> ConfigManager::save(std::string_view toml_text) {
     }
   }
 
+  const bool clients_changed = current_.clients != next_cfg.clients;
+  std::vector<ClientDefinition> next_client_defs;
+  if (clients_changed && client_registry_ != nullptr) {
+    auto defs = build_client_definitions(next_cfg.clients);
+    if (!defs) {
+      return std::unexpected(defs.error());
+    }
+    next_client_defs = std::move(*defs);
+  }
+
   const bool restart_required =
-      current_.server != next_cfg.server || current_.upstreams.timeout_ms != next_cfg.upstreams.timeout_ms ||
-      !NXDROP_TU::endpoints_equal(current_.upstreams.servers, next_cfg.upstreams.servers) ||
-      !NXDROP_TU::endpoints_equal(current_.upstreams.fallbacks, next_cfg.upstreams.fallbacks) ||
-      current_.upstreams.bootstrap != next_cfg.upstreams.bootstrap ||
-      !NXDROP_TU::conditional_rules_equal(current_.upstreams.conditional, next_cfg.upstreams.conditional) ||
-      current_.cache != next_cfg.cache || current_.clients != next_cfg.clients ||
-      current_.rules.dhcp_leases_path != next_cfg.rules.dhcp_leases_path || current_.admin != next_cfg.admin;
+      config_requires_restart(current_, next_cfg, clients_changed, client_registry_ != nullptr);
 
   const bool rules_changed =
       current_.rules.lists != next_cfg.rules.lists || current_.rules.custom_rules != next_cfg.rules.custom_rules;
@@ -134,40 +243,20 @@ Result<ConfigSaveResult> ConfigManager::save(std::string_view toml_text) {
                                 current_.rules.safe_search_enabled != next_cfg.rules.safe_search_enabled ||
                                 current_.rules.safe_search_engines != next_cfg.rules.safe_search_engines;
 
+  if (clients_changed && client_registry_ != nullptr) {
+    client_registry_->replace_static_clients(std::move(next_client_defs));
+  }
+
   if (resolver_ != nullptr) {
     resolver_->set_policy(next_cfg.upstreams.policy);
   }
 
-  if (current_.rules.update_interval_secs != next_cfg.rules.update_interval_secs) {
-    if (rule_manager_ != nullptr) {
-      rule_manager_->set_update_interval_secs(next_cfg.rules.update_interval_secs);
-    }
-    if (scheduler_ != nullptr) {
-      scheduler_->set_interval_secs(next_cfg.rules.update_interval_secs);
-    }
+  const auto reloaded_res = apply_rule_manager_updates(current_, next_cfg, config_path_, rules_changed,
+                                                       services_changed, rule_manager_, scheduler_);
+  if (!reloaded_res) {
+    return std::unexpected(reloaded_res.error());
   }
-  if (current_.rules.lists_dir != next_cfg.rules.lists_dir && rule_manager_ != nullptr) {
-    rule_manager_->set_lists_dir(resolve_lists_dir(next_cfg.rules.lists_dir, config_path_));
-  }
-
-  bool reloaded_rules = false;
-  if ((rules_changed || services_changed) && rule_manager_ != nullptr) {
-    if (services_changed) {
-      if (const auto st =
-              rule_manager_->set_services(next_cfg.rules.blocked_services, next_cfg.rules.safe_search_enabled,
-                                          next_cfg.rules.safe_search_engines, false);
-          !st) {
-        return std::unexpected(st.error());
-      }
-      reloaded_rules = true;
-    }
-    if (rules_changed) {
-      if (const auto st = rule_manager_->set_rules(next_cfg.rules.lists, next_cfg.rules.custom_rules); !st) {
-        return std::unexpected(st.error());
-      }
-      reloaded_rules = true;
-    }
-  }
+  const bool reloaded_rules = *reloaded_res;
 
   current_ = std::move(next_cfg);
 
@@ -184,6 +273,74 @@ Result<ConfigSaveResult> ConfigManager::save(std::string_view toml_text) {
     }
   }
   return out;
+}
+
+Result<std::vector<StaticClientConfig>> ConfigManager::upsert_client(const StaticClientConfig &client) {
+  if (client.name.empty()) {
+    return std::unexpected(
+        Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "client name must not be empty"});
+  }
+  if (const auto def = build_client_definition(client); !def) {
+    return std::unexpected(def.error());
+  }
+
+  const std::scoped_lock lock(mu_);
+  NxdropConfig next_cfg = current_;
+  const auto it = std::ranges::find_if(
+      next_cfg.clients, [&](const StaticClientConfig &c) { return NXDROP_TU::iequals_ascii(c.name, client.name); });
+  if (it != next_cfg.clients.end()) {
+    *it = client;
+  } else {
+    next_cfg.clients.push_back(client);
+  }
+
+  auto defs = build_client_definitions(next_cfg.clients);
+  if (!defs) {
+    return std::unexpected(defs.error());
+  }
+  if (!config_path_.empty()) {
+    const std::string toml_text = serialize_config_to_toml(next_cfg);
+    if (const auto st = save_config_to_file(config_path_, toml_text); !st) {
+      return std::unexpected(st.error());
+    }
+  }
+  current_.clients = std::move(next_cfg.clients);
+  if (client_registry_ != nullptr) {
+    client_registry_->replace_static_clients(std::move(*defs));
+  }
+  return current_.clients;
+}
+
+Result<std::vector<StaticClientConfig>> ConfigManager::remove_client(std::string_view name) {
+  if (name.empty()) {
+    return std::unexpected(
+        Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "client name must not be empty"});
+  }
+
+  const std::scoped_lock lock(mu_);
+  NxdropConfig next_cfg = current_;
+  const auto it = std::ranges::find_if(
+      next_cfg.clients, [&](const StaticClientConfig &c) { return NXDROP_TU::iequals_ascii(c.name, name); });
+  if (it == next_cfg.clients.end()) {
+    return std::unexpected(Error{.code = ErrorCode::NotFound, .sys_errno = 0, .message = "client not found"});
+  }
+  next_cfg.clients.erase(it);
+
+  auto defs = build_client_definitions(next_cfg.clients);
+  if (!defs) {
+    return std::unexpected(defs.error());
+  }
+  if (!config_path_.empty()) {
+    const std::string toml_text = serialize_config_to_toml(next_cfg);
+    if (const auto st = save_config_to_file(config_path_, toml_text); !st) {
+      return std::unexpected(st.error());
+    }
+  }
+  current_.clients = std::move(next_cfg.clients);
+  if (client_registry_ != nullptr) {
+    client_registry_->replace_static_clients(std::move(*defs));
+  }
+  return current_.clients;
 }
 
 } // namespace nxdrop

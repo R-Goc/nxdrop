@@ -10,6 +10,7 @@
 #include <obs/QueryLog.hpp>
 #include <obs/StatsCollector.hpp>
 #include <resolver/ForwardingResolver.hpp>
+#include <rules/ClientMatcher.hpp>
 #include <rules/RuleAnnotator.hpp>
 #include <rules/RuleEngine.hpp>
 #include <string>
@@ -62,6 +63,11 @@ struct ListUpdateSummary {
   std::int64_t next_update_check_ms{0};
 };
 
+struct ClientsOverview {
+  std::vector<StaticClientConfig> clients;
+  std::vector<DhcpLease> leases;
+};
+
 struct AdminServerConfig {
   std::string listen_host{"127.0.0.1"};
   std::uint16_t listen_port{8080};
@@ -94,6 +100,11 @@ struct AdminServerConfig {
   std::function<Result<ListUpdateSummary>()> on_check_updates{};           // NOLINT(readability-redundant-member-init)
   std::function<Status(const ServicesState &)> on_set_services{};          // NOLINT(readability-redundant-member-init)
   std::function<std::size_t()> on_clear_cache{};                           // NOLINT(readability-redundant-member-init)
+  std::function<ClientsOverview()> on_get_clients{};                       // NOLINT(readability-redundant-member-init)
+  std::function<Result<ClientsOverview>(const StaticClientConfig &)>
+      on_upsert_client{}; // NOLINT(readability-redundant-member-init)
+  std::function<Result<ClientsOverview>(std::string_view)>
+      on_remove_client{}; // NOLINT(readability-redundant-member-init)
 };
 
 class AdminServer {

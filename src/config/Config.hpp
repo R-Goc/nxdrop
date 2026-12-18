@@ -54,6 +54,8 @@ struct FilterListConfig {
   std::string url;
   bool enabled{true};
   bool whitelist{false};
+  std::vector<std::string> clients;
+  std::vector<std::string> tags;
 
   bool operator==(const FilterListConfig &) const = default;
 };
@@ -85,6 +87,7 @@ struct StaticClientConfig {
   std::vector<std::string> ips;
   std::vector<std::string> cidrs;
   std::vector<std::string> tags;
+  bool filtering_enabled{true};
 
   bool operator==(const StaticClientConfig &) const = default;
 };

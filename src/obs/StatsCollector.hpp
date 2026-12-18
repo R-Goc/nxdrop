@@ -85,7 +85,7 @@ private:
 
   using TopMap = std::unordered_map<std::string, std::uint64_t, TransparentStringHash, std::equal_to<>>;
 
-  void increment_bounded(TopMap &map, std::string_view key);
+  void increment_bounded(TopMap &map, std::string_view key) const;
 
   std::size_t max_keys_{kDefaultMaxKeys};
   mutable std::mutex mu_;

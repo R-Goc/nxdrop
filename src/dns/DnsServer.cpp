@@ -663,9 +663,10 @@ Result<std::size_t> DnsServer::finalize_resolved_response(std::span<const std::b
   }
 
   const CacheLookupStatus cache_status = NXDROP_TU::classify_cache_status(*resp_res);
-  const bool protection_enabled = (config_.protection == nullptr) || config_.protection->is_enabled();
+  const bool filtering_active =
+      ((config_.protection == nullptr) || config_.protection->is_enabled()) && client_ctx.filtering_enabled;
 
-  if (protection_enabled) {
+  if (filtering_active) {
     if (const auto blocked_cname = NXDROP_TU::find_blocked_cname(snapshot.get(), resp_res->wire, question, client_ctx);
         blocked_cname.has_value()) {
       record_obs(MatchAction::Block, cache_status, false, true, blocked_cname->list_idx, blocked_cname->file_offset);
@@ -712,14 +713,13 @@ Result<std::size_t> DnsServer::process_query(std::span<const std::byte> query_wi
   }
 
   const bool protection_enabled = (config_.protection == nullptr) || config_.protection->is_enabled();
-
-  std::shared_ptr<const RuleSnapshot> snapshot;
-  if (protection_enabled && rule_store_ != nullptr) {
-    snapshot = rule_store_->load();
-  }
-
   const ClientContext client_ctx = (client_registry_ != nullptr) ? client_registry_->resolve(peer)
                                                                  : ClientContext{.ip = peer_ip, .name = {}, .tags = {}};
+
+  std::shared_ptr<const RuleSnapshot> snapshot;
+  if (protection_enabled && client_ctx.filtering_enabled && rule_store_ != nullptr) {
+    snapshot = rule_store_->load();
+  }
 
   if (snapshot != nullptr) {
     const MatchQuery mq{.qname = question.qname(), .qtype = question.qtype, .client = &client_ctx};
@@ -789,14 +789,13 @@ void DnsServer::handle_query(std::span<const std::byte> query_wire, const Socket
   }
 
   const bool protection_enabled = (config_.protection == nullptr) || config_.protection->is_enabled();
-
-  std::shared_ptr<const RuleSnapshot> snapshot;
-  if (protection_enabled && rule_store_ != nullptr) {
-    snapshot = rule_store_->load();
-  }
-
   const ClientContext client_ctx = (client_registry_ != nullptr) ? client_registry_->resolve(peer)
                                                                  : ClientContext{.ip = peer_ip, .name = {}, .tags = {}};
+
+  std::shared_ptr<const RuleSnapshot> snapshot;
+  if (protection_enabled && client_ctx.filtering_enabled && rule_store_ != nullptr) {
+    snapshot = rule_store_->load();
+  }
 
   if (snapshot != nullptr) {
     const MatchQuery mq{.qname = question.qname(), .qtype = question.qtype, .client = &client_ctx};

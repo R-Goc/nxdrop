@@ -846,3 +846,166 @@ TEST_CASE("RuleManager compiles blocked services and Safe Search presets into Ti
   CHECK(store.load()->match("www.youtube.com").action == MatchAction::Allow);
   CHECK(store.load()->match(MatchQuery{.qname = "www.google.com", .qtype = kDnsTypeA}).action == MatchAction::Allow);
 }
+
+TEST_CASE("RuleSnapshot scopes lists by tags and clients using bitmask and >=64 fallback", "[rules][scope][bitmask]") {
+  RuleCompiler compiler;
+  // List 0: global
+  compiler.add_list("||global-ad.test^\n", 0);
+  // List 1: kids tag (Tier 1, Tier 2 wildcard, Tier 3 alternation regex)
+  compiler.set_list_scope(1, ListScope{.clients = {}, .tags = {"kids"}});
+  compiler.add_list("||kids-only.test^\n"
+                    "||kids-wild-*.example.org^\n"
+                    "/^(foo|bar)\\.kids-rx\\.test$/\n",
+                    1);
+  // List 2: specific IP / CIDR
+  const auto ip_vip = IpAddr::parse("192.168.10.5");
+  const auto cidr_lab = CidrPrefix::parse("10.20.0.0/16");
+  REQUIRE(ip_vip.has_value());
+  REQUIRE(cidr_lab.has_value());
+  compiler.set_list_scope(
+      2,
+      ListScope{.clients =
+                    {
+                        ClientMatcherEntry{
+                            .kind = ClientMatcherKind::Ip, .negated = false, .ip = *ip_vip, .cidr = {}, .name = {}},
+                        ClientMatcherEntry{
+                            .kind = ClientMatcherKind::Cidr, .negated = false, .ip = {}, .cidr = *cidr_lab, .name = {}},
+                    },
+                .tags = {}});
+  compiler.add_list("||vip-only.test^\n", 2);
+  // List 65 (>= 64 bitmask fallback)
+  compiler.set_list_scope(65, ListScope{.clients = {}, .tags = {"iot"}});
+  compiler.add_list("||iot-high.test^\n", 65);
+
+  const auto snap = compiler.build(7);
+  REQUIRE(snap->has_scoped_lists);
+
+  const ClientContext kids{.ip = *IpAddr::parse("192.168.1.10"), .name = "tablet", .tags = {"kids"}};
+  const ClientContext adult{.ip = *IpAddr::parse("192.168.1.20"), .name = "laptop", .tags = {"adult"}};
+  const ClientContext vip{.ip = *ip_vip, .name = "phone", .tags = {}};
+  const ClientContext lab{.ip = *IpAddr::parse("10.20.30.40"), .name = "bench", .tags = {}};
+  const ClientContext iot{.ip = *IpAddr::parse("192.168.1.99"), .name = "cam", .tags = {"iot"}};
+
+  // Global list blocks everyone including null client.
+  CHECK(snap->match(MatchQuery{.qname = "global-ad.test", .qtype = kDnsTypeA, .client = &kids}).action ==
+        MatchAction::Block);
+  CHECK(snap->match(MatchQuery{.qname = "global-ad.test", .qtype = kDnsTypeA, .client = &adult}).action ==
+        MatchAction::Block);
+  CHECK(snap->match(MatchQuery{.qname = "global-ad.test", .qtype = kDnsTypeA, .client = nullptr}).action ==
+        MatchAction::Block);
+
+  // Scoped tag list blocks kids across all three tiers, allows non-kids and null client.
+  CHECK(snap->match(MatchQuery{.qname = "kids-only.test", .qtype = kDnsTypeA, .client = &kids}).action ==
+        MatchAction::Block);
+  CHECK(snap->match(MatchQuery{.qname = "kids-wild-1.example.org", .qtype = kDnsTypeA, .client = &kids}).action ==
+        MatchAction::Block);
+  CHECK(snap->match(MatchQuery{.qname = "foo.kids-rx.test", .qtype = kDnsTypeA, .client = &kids}).action ==
+        MatchAction::Block);
+  CHECK(snap->match(MatchQuery{.qname = "kids-only.test", .qtype = kDnsTypeA, .client = &adult}).action ==
+        MatchAction::Allow);
+  CHECK(snap->match(MatchQuery{.qname = "kids-wild-1.example.org", .qtype = kDnsTypeA, .client = &adult}).action ==
+        MatchAction::Allow);
+  CHECK(snap->match(MatchQuery{.qname = "foo.kids-rx.test", .qtype = kDnsTypeA, .client = &adult}).action ==
+        MatchAction::Allow);
+  CHECK(snap->match(MatchQuery{.qname = "kids-only.test", .qtype = kDnsTypeA, .client = nullptr}).action ==
+        MatchAction::Allow);
+
+  // Scoped client IP/CIDR list blocks VIP and lab subnet, allows adult.
+  CHECK(snap->match(MatchQuery{.qname = "vip-only.test", .qtype = kDnsTypeA, .client = &vip}).action ==
+        MatchAction::Block);
+  CHECK(snap->match(MatchQuery{.qname = "vip-only.test", .qtype = kDnsTypeA, .client = &lab}).action ==
+        MatchAction::Block);
+  CHECK(snap->match(MatchQuery{.qname = "vip-only.test", .qtype = kDnsTypeA, .client = &adult}).action ==
+        MatchAction::Allow);
+
+  // list_idx >= 64 fallback path.
+  CHECK(snap->match(MatchQuery{.qname = "iot-high.test", .qtype = kDnsTypeA, .client = &iot}).action ==
+        MatchAction::Block);
+  CHECK(snap->match(MatchQuery{.qname = "iot-high.test", .qtype = kDnsTypeA, .client = &adult}).action ==
+        MatchAction::Allow);
+}
+
+TEST_CASE("RuleManager passes FilterListConfig clients/tags scopes and ClientRegistry manages live clients",
+          "[rules][scope][clients]") {
+  const std::filesystem::path tmp_dir =
+      std::filesystem::temp_directory_path() / ("nxdrop_scoped_mgr_" + std::to_string(::getpid()));
+  std::filesystem::create_directories(tmp_dir);
+  const std::filesystem::path global_path = tmp_dir / "global.txt";
+  const std::filesystem::path kids_path = tmp_dir / "kids.txt";
+  {
+    std::ofstream f(global_path);
+    f << "||global.scope.test^\n";
+  }
+  {
+    std::ofstream f(kids_path);
+    f << "||social.scope.test^\n";
+  }
+
+  const std::vector<FilterListConfig> lists{
+      FilterListConfig{.name = "global",
+                       .path = global_path.string(),
+                       .url = {},
+                       .enabled = true,
+                       .whitelist = false,
+                       .clients = {},
+                       .tags = {}},
+      FilterListConfig{.name = "kids",
+                       .path = kids_path.string(),
+                       .url = {},
+                       .enabled = true,
+                       .whitelist = false,
+                       .clients = {"192.168.1.55"},
+                       .tags = {"kids"}},
+  };
+  RuleStore store;
+  RuleManager mgr(lists, {"||custom.scope.test^"}, tmp_dir.string(), 0, &store, nullptr);
+  REQUIRE(mgr.reload().has_value());
+
+  ClientRegistry reg;
+  REQUIRE(reg.load_dhcp_leases("1710000000 aa:bb:cc:dd:ee:01 192.168.1.77 tv 01:aa\n") == 1);
+  reg.replace_static_clients({
+      ClientDefinition{.name = "kid-pad",
+                       .ips = {*IpAddr::parse("192.168.1.10")},
+                       .cidrs = {},
+                       .tags = {"kids"},
+                       .filtering_enabled = true},
+      ClientDefinition{.name = "guest",
+                       .ips = {*IpAddr::parse("192.168.1.55")},
+                       .cidrs = {},
+                       .tags = {},
+                       .filtering_enabled = false},
+      ClientDefinition{.name = "parent",
+                       .ips = {*IpAddr::parse("192.168.1.20")},
+                       .cidrs = {},
+                       .tags = {"adult"},
+                       .filtering_enabled = true},
+  });
+
+  REQUIRE(reg.list_clients().size() == 3);
+  const auto leases = reg.list_leases();
+  REQUIRE(leases.size() == 1);
+  CHECK(leases[0].name == "tv");
+  CHECK(leases[0].ip.to_string() == "192.168.1.77");
+
+  const ClientContext kid_ctx = reg.resolve(*IpAddr::parse("192.168.1.10"));
+  const ClientContext guest_ctx = reg.resolve(*IpAddr::parse("192.168.1.55"));
+  const ClientContext parent_ctx = reg.resolve(*IpAddr::parse("192.168.1.20"));
+  CHECK(kid_ctx.filtering_enabled);
+  CHECK_FALSE(guest_ctx.filtering_enabled);
+
+  const auto snap = store.load();
+  // Global and custom_rules (list_idx=2 > list_scopes.size()-1) remain active for all clients.
+  CHECK(snap->match(MatchQuery{.qname = "global.scope.test", .qtype = kDnsTypeA, .client = &parent_ctx}).action ==
+        MatchAction::Block);
+  CHECK(snap->match(MatchQuery{.qname = "custom.scope.test", .qtype = kDnsTypeA, .client = &parent_ctx}).action ==
+        MatchAction::Block);
+  // Kids list matches both tag ("kids") and direct client IP ("192.168.1.55"), not parent.
+  CHECK(snap->match(MatchQuery{.qname = "social.scope.test", .qtype = kDnsTypeA, .client = &kid_ctx}).action ==
+        MatchAction::Block);
+  CHECK(snap->match(MatchQuery{.qname = "social.scope.test", .qtype = kDnsTypeA, .client = &guest_ctx}).action ==
+        MatchAction::Block);
+  CHECK(snap->match(MatchQuery{.qname = "social.scope.test", .qtype = kDnsTypeA, .client = &parent_ctx}).action ==
+        MatchAction::Allow);
+
+  std::filesystem::remove_all(tmp_dir);
+}

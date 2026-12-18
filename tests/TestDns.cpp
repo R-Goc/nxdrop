@@ -1648,3 +1648,188 @@ TEST_CASE("End-to-end DnsServer respects ProtectionController timed, indefinite,
   upstream_thread.join();
   ::close(upstream_fd);
 }
+
+TEST_CASE("End-to-end DnsServer bypasses blocking/rewriting/CNAME-blocking when client filtering_enabled=false",
+          "[dns][clients][e2e]") {
+  const auto lo_zero = SocketAddr::from_ipv4("127.0.0.1", 0);
+  REQUIRE(lo_zero.has_value());
+
+  // Mock upstream returns 203.0.113.55 for normal/blocked domains, and a CNAME to cloaked.bad.test for alias.test.
+  auto up_fd_res = create_udp_socket(*lo_zero, false);
+  REQUIRE(up_fd_res.has_value());
+  const int upstream_fd = *up_fd_res;
+  auto up_addr_res = get_bound_addr(upstream_fd);
+  REQUIRE(up_addr_res.has_value());
+  const SocketAddr upstream_addr = *up_addr_res;
+
+  std::atomic<bool> upstream_stop{false};
+  std::thread upstream_thread([&] {
+    std::array<std::byte, 4096> buf{};
+    while (!upstream_stop.load(std::memory_order_relaxed)) {
+      pollfd pfd{};
+      pfd.fd = upstream_fd;
+      pfd.events = POLLIN;
+      if (::poll(&pfd, 1, 20) <= 0) {
+        continue;
+      }
+      SocketAddr client{};
+      client.len = sizeof(client.storage);
+      const ssize_t n = ::recvfrom(upstream_fd, buf.data(), buf.size(), 0, client.raw(), &client.len);
+      if (n <= 0) {
+        continue;
+      }
+      DnsQuestion q{};
+      if (!parse_dns_query(std::span<const std::byte>(buf.data(), static_cast<std::size_t>(n)), q)) {
+        continue;
+      }
+      std::vector<std::byte> reply;
+      if (q.qname() == "alias.client.test") {
+        NXDROP_TU::append_u16(reply, q.id);
+        NXDROP_TU::append_u16(reply, static_cast<std::uint16_t>(static_cast<unsigned>(kDnsFlagQr) |
+                                                                static_cast<unsigned>(kDnsFlagRd) |
+                                                                static_cast<unsigned>(kDnsFlagRa)));
+        NXDROP_TU::append_u16(reply, 1);
+        NXDROP_TU::append_u16(reply, 1);
+        NXDROP_TU::append_u16(reply, 0);
+        NXDROP_TU::append_u16(reply, 0);
+        NXDROP_TU::append_qname(reply, q.qname());
+        NXDROP_TU::append_u16(reply, kDnsTypeA);
+        NXDROP_TU::append_u16(reply, kDnsClassIn);
+        NXDROP_TU::append_u16(reply, 0xC00CU);
+        NXDROP_TU::append_u16(reply, kDnsTypeCname);
+        NXDROP_TU::append_u16(reply, kDnsClassIn);
+        NXDROP_TU::append_u32(reply, 60);
+        std::vector<std::byte> target;
+        NXDROP_TU::append_qname(target, "cloaked.bad.test");
+        NXDROP_TU::append_u16(reply, static_cast<std::uint16_t>(target.size()));
+        reply.insert(reply.end(), target.begin(), target.end());
+      } else {
+        reply = NXDROP_TU::make_a_response(q.id, q.qname(), 60, {203, 0, 113, 55}, false, q.has_edns);
+      }
+      (void)::sendto(upstream_fd, reply.data(), reply.size(), 0, client.raw(), client.len);
+    }
+  });
+
+  RuleStore rule_store;
+  RuleCompiler compiler;
+  compiler.add_list("||blocked.client.test^\n"
+                    "||cloaked.bad.test^\n"
+                    "||rw.client.test^$dnsrewrite=NOERROR;A;192.0.2.88\n",
+                    0);
+  rule_store.publish(compiler.build(1));
+
+  ClientRegistry clients;
+  clients.add_client(ClientDefinition{
+      .name = "bypass-box",
+      .ips = {*IpAddr::parse("10.0.0.2")},
+      .cidrs = {},
+      .tags = {},
+      .filtering_enabled = false,
+  });
+  clients.add_client(ClientDefinition{
+      .name = "filtered-box",
+      .ips = {*IpAddr::parse("10.0.0.3")},
+      .cidrs = {},
+      .tags = {},
+      .filtering_enabled = true,
+  });
+  clients.add_client(ClientDefinition{
+      .name = "bypass-but-denied",
+      .ips = {*IpAddr::parse("10.0.0.4")},
+      .cidrs = {},
+      .tags = {},
+      .filtering_enabled = false,
+  });
+
+  auto resolver_res = create_forwarding_resolver(ForwardingResolverConfig{
+      .upstreams = {upstream_addr},
+      .upstream_timeout_ms = 1000,
+      .cache_config = DnsCacheConfig{},
+  });
+  REQUIRE(resolver_res.has_value());
+
+  auto server_res = DnsServer::create(
+      DnsServerConfig{
+          .bind_addr = *lo_zero,
+          .reuse_port = false,
+          .block_mode = BlockMode::NxDomain,
+          .io_config = IoBackendConfig{.sq_entries = 64, .cq_entries = 128, .prefer_io_uring = false},
+          .disallowed_clients = {"10.0.0.4"},
+      },
+      *resolver_res, &rule_store, &clients);
+  REQUIRE(server_res.has_value());
+  auto server = std::move(*server_res);
+
+  const auto bypass_peer = SocketAddr::from_ipv4("10.0.0.2", 50000);
+  const auto filtered_peer = SocketAddr::from_ipv4("10.0.0.3", 50000);
+  const auto denied_peer = SocketAddr::from_ipv4("10.0.0.4", 50000);
+  REQUIRE(bypass_peer.has_value());
+  REQUIRE(filtered_peer.has_value());
+  REQUIRE(denied_peer.has_value());
+
+  const auto rcode_of = [](std::span<const std::byte> resp) -> std::uint16_t {
+    DnsHeader hdr{};
+    REQUIRE(parse_dns_header(resp, hdr).has_value());
+    return static_cast<std::uint16_t>(hdr.flags & kDnsRcodeMask);
+  };
+  const auto ends_with_ip = [](std::span<const std::byte> resp, std::array<std::uint8_t, 4> ip) {
+    return resp.size() >= 4 && resp[resp.size() - 4] == std::byte{ip[0]} && resp[resp.size() - 3] == std::byte{ip[1]} &&
+           resp[resp.size() - 2] == std::byte{ip[2]} && resp[resp.size() - 1] == std::byte{ip[3]};
+  };
+
+  std::array<std::byte, 4096> buf{};
+
+  // Filtered client is blocked (direct rule, rewrite, and CNAME cloaking).
+  {
+    const auto q_blk = NXDROP_TU::make_query(0x7001, "blocked.client.test", kDnsTypeA);
+    const auto n_blk = server->process_query(q_blk, *filtered_peer, buf, true);
+    REQUIRE(n_blk.has_value());
+    CHECK(rcode_of(std::span<const std::byte>(buf.data(), *n_blk)) == kDnsRcodeNxDomain);
+
+    const auto q_rw = NXDROP_TU::make_query(0x7002, "rw.client.test", kDnsTypeA);
+    const auto n_rw = server->process_query(q_rw, *filtered_peer, buf, true);
+    REQUIRE(n_rw.has_value());
+    CHECK(ends_with_ip(std::span<const std::byte>(buf.data(), *n_rw), {192, 0, 2, 88}));
+
+    const auto q_cname = NXDROP_TU::make_query(0x7003, "alias.client.test", kDnsTypeA);
+    const auto n_cname = server->process_query(q_cname, *filtered_peer, buf, true);
+    REQUIRE(n_cname.has_value());
+    CHECK(rcode_of(std::span<const std::byte>(buf.data(), *n_cname)) == kDnsRcodeNxDomain);
+  }
+
+  // Bypass client skips direct rule blocking, rewriting, AND CNAME blocking (gets upstream response).
+  {
+    const auto q_blk = NXDROP_TU::make_query(0x7004, "blocked.client.test", kDnsTypeA);
+    const auto n_blk = server->process_query(q_blk, *bypass_peer, buf, true);
+    REQUIRE(n_blk.has_value());
+    CHECK(rcode_of(std::span<const std::byte>(buf.data(), *n_blk)) == kDnsRcodeNoError);
+    CHECK(ends_with_ip(std::span<const std::byte>(buf.data(), *n_blk), {203, 0, 113, 55}));
+
+    const auto q_rw = NXDROP_TU::make_query(0x7005, "rw.client.test", kDnsTypeA);
+    const auto n_rw = server->process_query(q_rw, *bypass_peer, buf, true);
+    REQUIRE(n_rw.has_value());
+    CHECK(ends_with_ip(std::span<const std::byte>(buf.data(), *n_rw), {203, 0, 113, 55}));
+
+    const auto q_cname = NXDROP_TU::make_query(0x7006, "alias.client.test", kDnsTypeA);
+    const auto n_cname = server->process_query(q_cname, *bypass_peer, buf, true);
+    REQUIRE(n_cname.has_value());
+    const auto cname_wire = std::span<const std::byte>(buf.data(), *n_cname);
+    CHECK(rcode_of(cname_wire) == kDnsRcodeNoError);
+    std::vector<std::string> targets;
+    REQUIRE(extract_cname_targets(cname_wire, targets).has_value());
+    REQUIRE(targets.size() == 1);
+    CHECK(targets[0] == "cloaked.bad.test");
+  }
+
+  // ACL still refuses a disallowed client even when filtering_enabled=false.
+  {
+    const auto q_denied = NXDROP_TU::make_query(0x7007, "blocked.client.test", kDnsTypeA);
+    const auto n_denied = server->process_query(q_denied, *denied_peer, buf, true);
+    REQUIRE(n_denied.has_value());
+    CHECK(rcode_of(std::span<const std::byte>(buf.data(), *n_denied)) == kDnsRcodeRefused);
+  }
+
+  upstream_stop.store(true, std::memory_order_relaxed);
+  upstream_thread.join();
+  ::close(upstream_fd);
+}

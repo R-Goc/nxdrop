@@ -5,8 +5,11 @@
 #include <config/Config.hpp>
 #include <functional>
 #include <mutex>
+#include <rules/ClientMatcher.hpp>
+#include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace nxdrop {
 
@@ -15,13 +18,17 @@ class ListUpdateScheduler;
 class RuleManager;
 class RuleStore;
 
+[[nodiscard]] Result<ClientDefinition> build_client_definition(const StaticClientConfig &sc);
+[[nodiscard]] Result<std::vector<ClientDefinition>>
+build_client_definitions(std::span<const StaticClientConfig> clients);
+
 class ConfigManager {
 public:
   using Validator = std::function<Status(const NxdropConfig &)>;
 
   ConfigManager(NxdropConfig initial_cfg, std::string config_path, ForwardingResolver *resolver,
                 RuleManager *rule_manager, RuleStore *rule_store, ListUpdateScheduler *scheduler,
-                Validator validator = {});
+                Validator validator = {}, ClientRegistry *client_registry = nullptr);
 
   ConfigManager(const ConfigManager &) = delete;
   ConfigManager &operator=(const ConfigManager &) = delete;
@@ -32,6 +39,8 @@ public:
   void persist_rules_snapshot();
   [[nodiscard]] ConfigSnapshot snapshot() const;
   [[nodiscard]] Result<ConfigSaveResult> save(std::string_view toml_text);
+  [[nodiscard]] Result<std::vector<StaticClientConfig>> upsert_client(const StaticClientConfig &client);
+  [[nodiscard]] Result<std::vector<StaticClientConfig>> remove_client(std::string_view name);
 
 private:
   mutable std::mutex mu_;
@@ -42,6 +51,7 @@ private:
   RuleStore *rule_store_{nullptr};
   ListUpdateScheduler *scheduler_{nullptr};
   Validator validator_;
+  ClientRegistry *client_registry_{nullptr};
 };
 
 } // namespace nxdrop

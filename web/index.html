@@ -85,6 +85,7 @@
     <button type="button" class="tab" role="tab" data-tab="querylog" aria-selected="false">Query Log</button>
     <button type="button" class="tab" role="tab" data-tab="rules" aria-selected="false">Rules &amp; Lists</button>
     <button type="button" class="tab" role="tab" data-tab="rewrites" aria-selected="false">DNS Rewrites</button>
+    <button type="button" class="tab" role="tab" data-tab="clients" aria-selected="false">Clients</button>
     <button type="button" class="tab" role="tab" data-tab="config" aria-selected="false">Configuration</button>
   </nav>
 
@@ -435,6 +436,74 @@
             </thead>
             <tbody id="rewritesBody">
               <tr><td colspan="4" class="empty-cell">No DNS rewrites configured.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </section>
+
+    <!-- CLIENTS -->
+    <section class="view" id="view-clients" data-view="clients">
+      <section class="panel">
+        <div class="panel-head">
+          <h2 id="clientFormTitle">Add Static Client Override</h2>
+          <span class="meta-text">Match by IP or CIDR, attach tags for scoped lists, or bypass filtering</span>
+        </div>
+        <form id="clientForm">
+          <div class="form-grid">
+            <label>Name<input id="clientName" type="text" placeholder="e.g. kids-ipad" required></label>
+            <label>IPs (comma-separated)<input id="clientIps" type="text" placeholder="192.168.1.20, 2001:db8::20"></label>
+            <label>CIDRs (comma-separated)<input id="clientCidrs" type="text" placeholder="192.168.2.0/24"></label>
+            <label>Tags (comma-separated)<input id="clientTags" type="text" placeholder="kids, iot"></label>
+            <label class="check-label"><input id="clientFilteringEnabled" type="checkbox" checked><span>Filtering Enabled</span></label>
+          </div>
+          <div class="client-form-actions mt-sm">
+            <button type="submit" class="btn btn-pri" id="clientSaveBtn">Save Client</button>
+            <button type="button" class="btn btn-sec hidden" id="clientCancelEditBtn">Cancel</button>
+          </div>
+        </form>
+      </section>
+
+      <section class="panel">
+        <div class="panel-head">
+          <h2>Static Client Overrides</h2>
+          <span class="meta-text" id="staticClientsMeta">0 clients</span>
+        </div>
+        <div class="tbl-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Name</th>
+                <th>IPs</th>
+                <th>CIDRs</th>
+                <th>Tags</th>
+                <th>Filtering</th>
+                <th class="num">Action</th>
+              </tr>
+            </thead>
+            <tbody id="staticClientsBody">
+              <tr><td colspan="6" class="empty-cell">No static client overrides configured.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-head">
+          <h2>Discovered DHCP Leases</h2>
+          <span class="meta-text" id="dhcpLeasesMeta">0 leases</span>
+        </div>
+        <div class="tbl-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Hostname</th>
+                <th>IP Address</th>
+                <th class="num">Action</th>
+              </tr>
+            </thead>
+            <tbody id="dhcpLeasesBody">
+              <tr><td colspan="3" class="empty-cell">No DHCP leases discovered.</td></tr>
             </tbody>
           </table>
         </div>

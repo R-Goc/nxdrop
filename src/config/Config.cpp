@@ -365,6 +365,8 @@ namespace NXDROP_TU {
   return {};
 }
 
+[[nodiscard]] Status parse_string_array(const toml::table &tbl, std::string_view key, std::vector<std::string> &out);
+
 [[nodiscard]] Status parse_rules_services_fields(const toml::table &tbl, RulesConfig &out) {
   if (const toml::array *services = tbl["blocked_services"].as_array(); services != nullptr) {
     for (const toml::node &elem : *services) {
@@ -453,6 +455,12 @@ namespace NXDROP_TU {
       fl.url = (*ltbl)["url"].value_or(std::string{});
       fl.enabled = (*ltbl)["enabled"].value_or(true);
       fl.whitelist = (*ltbl)["whitelist"].value_or(false);
+      if (const auto st = parse_string_array(*ltbl, "clients", fl.clients); !st) {
+        return st;
+      }
+      if (const auto st = parse_string_array(*ltbl, "tags", fl.tags); !st) {
+        return st;
+      }
       out.lists.push_back(std::move(fl));
     }
   }
@@ -491,6 +499,7 @@ namespace NXDROP_TU {
     if (const auto st = parse_string_array(*ctbl, "tags", client.tags); !st) {
       return st;
     }
+    client.filtering_enabled = (*ctbl)["filtering_enabled"].value_or(true);
     out.push_back(std::move(client));
   }
   return {};
@@ -716,53 +725,57 @@ void append_toml_admin_section(const AdminConfig &admin, bool redact_auth_token,
   }
 }
 
+void append_toml_server_section(const ServerConfig &srv, std::string &out) {
+  out += "[server]\n";
+  out += std::format("listen_udp = {}\n", toml_quote_string(srv.listen_udp));
+  out += std::format("workers = {}\n", srv.workers);
+  out += std::format("reuse_port = {}\n", srv.reuse_port ? "true" : "false");
+  out += std::format("block_mode = {}\n", toml_quote_string(block_mode_name(srv.block_mode)));
+  if (!srv.block_ipv4.empty()) {
+    out += std::format("block_ipv4 = {}\n", toml_quote_string(srv.block_ipv4));
+  }
+  if (!srv.block_ipv6.empty()) {
+    out += std::format("block_ipv6 = {}\n", toml_quote_string(srv.block_ipv6));
+  }
+  out += std::format("blocked_response_ttl = {}\n", srv.blocked_response_ttl);
+  out += std::format("ratelimit_qps = {}\n", srv.ratelimit_qps);
+  if (!srv.allowed_clients.empty()) {
+    out += std::format("allowed_clients = {}\n", format_toml_string_array(srv.allowed_clients));
+  }
+  if (!srv.disallowed_clients.empty()) {
+    out += std::format("disallowed_clients = {}\n", format_toml_string_array(srv.disallowed_clients));
+  }
+  if (!srv.disallowed_domains.empty()) {
+    out += std::format("disallowed_domains = {}\n", format_toml_string_array(srv.disallowed_domains));
+  }
+  if (!srv.tls_cert.empty()) {
+    out += std::format("tls_cert = {}\n", toml_quote_string(srv.tls_cert));
+  }
+  if (!srv.tls_key.empty()) {
+    out += std::format("tls_key = {}\n", toml_quote_string(srv.tls_key));
+  }
+  if (!srv.listen_tcp.empty()) {
+    out += std::format("listen_tcp = {}\n", toml_quote_string(srv.listen_tcp));
+  }
+  if (!srv.listen_dot.empty()) {
+    out += std::format("listen_dot = {}\n", toml_quote_string(srv.listen_dot));
+  }
+  if (!srv.listen_doh.empty()) {
+    out += std::format("listen_doh = {}\n", toml_quote_string(srv.listen_doh));
+  }
+  if (!srv.listen_doq.empty()) {
+    out += std::format("listen_doq = {}\n", toml_quote_string(srv.listen_doq));
+  }
+  if (!srv.listen_doh3.empty()) {
+    out += std::format("listen_doh3 = {}\n", toml_quote_string(srv.listen_doh3));
+  }
+}
+
 [[nodiscard]] std::string serialize_config_to_toml_impl(const NxdropConfig &cfg, bool redact_auth_token) {
   std::string out;
   out.reserve(1024);
 
-  out += "[server]\n";
-  out += std::format("listen_udp = {}\n", toml_quote_string(cfg.server.listen_udp));
-  out += std::format("workers = {}\n", cfg.server.workers);
-  out += std::format("reuse_port = {}\n", cfg.server.reuse_port ? "true" : "false");
-  out += std::format("block_mode = {}\n", toml_quote_string(block_mode_name(cfg.server.block_mode)));
-  if (!cfg.server.block_ipv4.empty()) {
-    out += std::format("block_ipv4 = {}\n", toml_quote_string(cfg.server.block_ipv4));
-  }
-  if (!cfg.server.block_ipv6.empty()) {
-    out += std::format("block_ipv6 = {}\n", toml_quote_string(cfg.server.block_ipv6));
-  }
-  out += std::format("blocked_response_ttl = {}\n", cfg.server.blocked_response_ttl);
-  out += std::format("ratelimit_qps = {}\n", cfg.server.ratelimit_qps);
-  if (!cfg.server.allowed_clients.empty()) {
-    out += std::format("allowed_clients = {}\n", format_toml_string_array(cfg.server.allowed_clients));
-  }
-  if (!cfg.server.disallowed_clients.empty()) {
-    out += std::format("disallowed_clients = {}\n", format_toml_string_array(cfg.server.disallowed_clients));
-  }
-  if (!cfg.server.disallowed_domains.empty()) {
-    out += std::format("disallowed_domains = {}\n", format_toml_string_array(cfg.server.disallowed_domains));
-  }
-  if (!cfg.server.tls_cert.empty()) {
-    out += std::format("tls_cert = {}\n", toml_quote_string(cfg.server.tls_cert));
-  }
-  if (!cfg.server.tls_key.empty()) {
-    out += std::format("tls_key = {}\n", toml_quote_string(cfg.server.tls_key));
-  }
-  if (!cfg.server.listen_tcp.empty()) {
-    out += std::format("listen_tcp = {}\n", toml_quote_string(cfg.server.listen_tcp));
-  }
-  if (!cfg.server.listen_dot.empty()) {
-    out += std::format("listen_dot = {}\n", toml_quote_string(cfg.server.listen_dot));
-  }
-  if (!cfg.server.listen_doh.empty()) {
-    out += std::format("listen_doh = {}\n", toml_quote_string(cfg.server.listen_doh));
-  }
-  if (!cfg.server.listen_doq.empty()) {
-    out += std::format("listen_doq = {}\n", toml_quote_string(cfg.server.listen_doq));
-  }
-  if (!cfg.server.listen_doh3.empty()) {
-    out += std::format("listen_doh3 = {}\n", toml_quote_string(cfg.server.listen_doh3));
-  }
+  append_toml_server_section(cfg.server, out);
 
   out += "\n[upstreams]\n";
   out += std::format("policy = {}\n", toml_quote_string(upstream_policy_name(cfg.upstreams.policy)));
@@ -821,6 +834,12 @@ void append_toml_admin_section(const AdminConfig &admin, bool redact_auth_token,
     if (fl.whitelist) {
       out += "whitelist = true\n";
     }
+    if (!fl.clients.empty()) {
+      out += std::format("clients = {}\n", format_toml_string_array(fl.clients));
+    }
+    if (!fl.tags.empty()) {
+      out += std::format("tags = {}\n", format_toml_string_array(fl.tags));
+    }
   }
 
   for (const StaticClientConfig &cl : cfg.clients) {
@@ -834,6 +853,9 @@ void append_toml_admin_section(const AdminConfig &admin, bool redact_auth_token,
     }
     if (!cl.tags.empty()) {
       out += std::format("tags = {}\n", format_toml_string_array(cl.tags));
+    }
+    if (!cl.filtering_enabled) {
+      out += "filtering_enabled = false\n";
     }
   }
 
@@ -1091,9 +1113,11 @@ std::string format_config_json(const NxdropConfig &cfg, std::string_view config_
       lists_json.push_back(',');
     }
     const FilterListConfig &fl = cfg.rules.lists[i];
-    lists_json += std::format(R"({{"name":"{}","path":"{}","url":"{}","enabled":{},"whitelist":{}}})",
-                              escape_json_string(fl.name), escape_json_string(fl.path), escape_json_string(fl.url),
-                              fl.enabled ? "true" : "false", fl.whitelist ? "true" : "false");
+    lists_json +=
+        std::format(R"({{"name":"{}","path":"{}","url":"{}","enabled":{},"whitelist":{},"clients":{},"tags":{}}})",
+                    escape_json_string(fl.name), escape_json_string(fl.path), escape_json_string(fl.url),
+                    fl.enabled ? "true" : "false", fl.whitelist ? "true" : "false",
+                    NXDROP_TU::format_json_string_array(fl.clients), NXDROP_TU::format_json_string_array(fl.tags));
   }
   lists_json.push_back(']');
 
@@ -1103,10 +1127,10 @@ std::string format_config_json(const NxdropConfig &cfg, std::string_view config_
       clients_json.push_back(',');
     }
     const StaticClientConfig &cl = cfg.clients[i];
-    clients_json +=
-        std::format(R"({{"name":"{}","ips":{},"cidrs":{},"tags":{}}})", escape_json_string(cl.name),
-                    NXDROP_TU::format_json_string_array(cl.ips), NXDROP_TU::format_json_string_array(cl.cidrs),
-                    NXDROP_TU::format_json_string_array(cl.tags));
+    clients_json += std::format(R"({{"name":"{}","ips":{},"cidrs":{},"tags":{},"filtering_enabled":{}}})",
+                                escape_json_string(cl.name), NXDROP_TU::format_json_string_array(cl.ips),
+                                NXDROP_TU::format_json_string_array(cl.cidrs),
+                                NXDROP_TU::format_json_string_array(cl.tags), cl.filtering_enabled ? "true" : "false");
   }
   clients_json.push_back(']');
 

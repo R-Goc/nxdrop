@@ -502,6 +502,52 @@ struct JsonBoolResult {
   bool value{false};
 };
 
+// Locates the value start offset of a top-level field `"key":<value>` in a JSON object body.
+[[nodiscard]] std::optional<std::size_t> locate_json_field_value(std::string_view body, std::string_view key) {
+  std::size_t pos = 0;
+  skip_json_ws(body, pos);
+  if (pos >= body.size() || body[pos] != '{') {
+    return std::nullopt;
+  }
+  ++pos;
+  skip_json_ws(body, pos);
+  if (pos < body.size() && body[pos] == '}') {
+    return std::nullopt;
+  }
+  while (pos < body.size()) {
+    skip_json_ws(body, pos);
+    const auto field_key = parse_json_string(body, pos);
+    if (!field_key.has_value()) {
+      return std::nullopt;
+    }
+    skip_json_ws(body, pos);
+    if (pos >= body.size() || body[pos] != ':') {
+      return std::nullopt;
+    }
+    ++pos;
+    skip_json_ws(body, pos);
+    if (pos >= body.size()) {
+      return std::nullopt;
+    }
+    if (*field_key == key) {
+      return pos;
+    }
+    if (!skip_json_value(body, pos)) {
+      return std::nullopt;
+    }
+    skip_json_ws(body, pos);
+    if (pos >= body.size()) {
+      return std::nullopt;
+    }
+    if (body[pos] == ',') {
+      ++pos;
+      continue;
+    }
+    return std::nullopt;
+  }
+  return std::nullopt;
+}
+
 [[nodiscard]] JsonBoolResult extract_json_bool_field(std::string_view body, std::string_view key) {
   std::size_t pos = 0;
   skip_json_ws(body, pos);
@@ -649,6 +695,14 @@ struct JsonStringArrayResult {
   return {.present = false, .valid = false, .values = {}};
 }
 
+[[nodiscard]] bool parse_json_string_array_field(std::string_view body, std::string_view key,
+                                                 std::vector<std::string> &out, bool &found) {
+  auto res = extract_json_string_array_field(body, key);
+  found = res.present;
+  out = std::move(res.values);
+  return res.valid;
+}
+
 [[nodiscard]] std::string format_string_array_json(std::span<const std::string> items) {
   std::string out = "[";
   for (std::size_t i = 0; i < items.size(); ++i) {
@@ -661,6 +715,10 @@ struct JsonStringArrayResult {
   }
   out.push_back(']');
   return out;
+}
+
+[[nodiscard]] std::string format_json_string_array(std::span<const std::string> items) {
+  return format_string_array_json(items);
 }
 
 [[nodiscard]] std::string format_services_json(const RulesOverview &overview) {
@@ -699,6 +757,34 @@ struct JsonStringArrayResult {
       services_json, format_string_array_json(overview.blocked_services),
       overview.safe_search_enabled ? "true" : "false", format_string_array_json(overview.safe_search_engines),
       engines_catalog_json, overview.generation, overview.rule_count);
+}
+
+[[nodiscard]] std::string format_clients_overview_json(const ClientsOverview &ov) {
+  std::string clients_json = "[";
+  for (std::size_t i = 0; i < ov.clients.size(); ++i) {
+    if (i > 0) {
+      clients_json.push_back(',');
+    }
+    const StaticClientConfig &cl = ov.clients[i];
+    clients_json +=
+        std::format(R"({{"name":"{}","ips":{},"cidrs":{},"tags":{},"filtering_enabled":{}}})",
+                    escape_json_string(cl.name), format_json_string_array(cl.ips), format_json_string_array(cl.cidrs),
+                    format_json_string_array(cl.tags), cl.filtering_enabled ? "true" : "false");
+  }
+  clients_json.push_back(']');
+
+  std::string leases_json = "[";
+  for (std::size_t i = 0; i < ov.leases.size(); ++i) {
+    if (i > 0) {
+      leases_json.push_back(',');
+    }
+    const DhcpLease &lease = ov.leases[i];
+    leases_json += std::format(R"({{"ip":"{}","name":"{}"}})", escape_json_string(lease.ip.to_string()),
+                               escape_json_string(lease.name));
+  }
+  leases_json.push_back(']');
+
+  return std::format(R"({{"clients":{},"leases":{}}})", clients_json, leases_json);
 }
 
 [[nodiscard]] std::string format_protection_json(const ProtectionController *protection) {
@@ -920,9 +1006,11 @@ void append_domain_counts_json(std::string &out, std::span<const std::pair<std::
       lists_json.push_back(',');
     }
     const FilterListConfig &fl = overview.lists[i];
-    lists_json += std::format(R"({{"name":"{}","path":"{}","url":"{}","enabled":{},"whitelist":{}}})",
-                              escape_json_string(fl.name), escape_json_string(fl.path), escape_json_string(fl.url),
-                              fl.enabled ? "true" : "false", fl.whitelist ? "true" : "false");
+    lists_json +=
+        std::format(R"({{"name":"{}","path":"{}","url":"{}","enabled":{},"whitelist":{},"clients":{},"tags":{}}})",
+                    escape_json_string(fl.name), escape_json_string(fl.path), escape_json_string(fl.url),
+                    fl.enabled ? "true" : "false", fl.whitelist ? "true" : "false",
+                    format_json_string_array(fl.clients), format_json_string_array(fl.tags));
   }
   lists_json.push_back(']');
 
@@ -1975,6 +2063,134 @@ struct AdminServer::Impl {
         "application/json");
   }
 
+  void handle_get_clients(const httplib::Request &req, httplib::Response &res) const {
+    if (!check_auth(req, res)) {
+      return;
+    }
+    if (!config.on_get_clients) {
+      res.status = 501;
+      res.set_content(R"({"error":"clients handler not configured"})", "application/json");
+      return;
+    }
+    const ClientsOverview ov = config.on_get_clients();
+    res.status = 200;
+    res.set_content(NXDROP_TU::format_clients_overview_json(ov), "application/json");
+  }
+
+  void handle_upsert_client(const httplib::Request &req, httplib::Response &res) const {
+    if (!check_auth(req, res) || !check_json_content_type(req, res)) {
+      return;
+    }
+    if (!config.on_upsert_client) {
+      res.status = 501;
+      res.set_content(R"({"error":"upsert client handler not configured"})", "application/json");
+      return;
+    }
+
+    const auto name_opt = NXDROP_TU::extract_json_string_field(req.body, "name");
+    if (!name_opt.has_value()) {
+      res.status = 400;
+      res.set_content(R"({"error":"name string field is required"})", "application/json");
+      return;
+    }
+    StaticClientConfig client{};
+    client.name = std::string(NXDROP_TU::trim_ascii(*name_opt));
+    if (client.name.empty()) {
+      res.status = 400;
+      res.set_content(R"({"error":"client name must not be empty"})", "application/json");
+      return;
+    }
+
+    bool found = false;
+    if (!NXDROP_TU::parse_json_string_array_field(req.body, "ips", client.ips, found)) {
+      res.status = 400;
+      res.set_content(R"({"error":"ips must be an array of strings"})", "application/json");
+      return;
+    }
+    if (!NXDROP_TU::parse_json_string_array_field(req.body, "cidrs", client.cidrs, found)) {
+      res.status = 400;
+      res.set_content(R"({"error":"cidrs must be an array of strings"})", "application/json");
+      return;
+    }
+    if (!NXDROP_TU::parse_json_string_array_field(req.body, "tags", client.tags, found)) {
+      res.status = 400;
+      res.set_content(R"({"error":"tags must be an array of strings"})", "application/json");
+      return;
+    }
+    for (std::string &ip_str : client.ips) {
+      ip_str = std::string(NXDROP_TU::trim_ascii(ip_str));
+      if (!IpAddr::parse(ip_str)) {
+        res.status = 400;
+        res.set_content(R"({"error":"invalid IP address in ips"})", "application/json");
+        return;
+      }
+    }
+    for (std::string &cidr_str : client.cidrs) {
+      cidr_str = std::string(NXDROP_TU::trim_ascii(cidr_str));
+      if (!CidrPrefix::parse(cidr_str)) {
+        res.status = 400;
+        res.set_content(R"({"error":"invalid CIDR prefix in cidrs"})", "application/json");
+        return;
+      }
+    }
+    for (std::string &tag : client.tags) {
+      tag = std::string(NXDROP_TU::trim_ascii(tag));
+    }
+    std::erase_if(client.tags, [](const std::string &t) { return t.empty(); });
+
+    if (const auto fe_pos = NXDROP_TU::locate_json_field_value(req.body, "filtering_enabled"); fe_pos.has_value()) {
+      const auto fe_tok = NXDROP_TU::extract_json_primitive_field(req.body, "filtering_enabled");
+      if (!fe_tok.has_value() || (*fe_tok != "true" && *fe_tok != "false")) {
+        res.status = 400;
+        res.set_content(R"({"error":"filtering_enabled must be a boolean"})", "application/json");
+        return;
+      }
+      client.filtering_enabled = (*fe_tok == "true");
+    }
+
+    const auto result = config.on_upsert_client(client);
+    if (!result) {
+      res.status = (result.error().code == ErrorCode::InvalidArgument) ? 400 : 500;
+      res.set_content(std::format(R"({{"error":"{}"}})", escape_json_string(result.error().message)),
+                      "application/json");
+      return;
+    }
+    res.status = 200;
+    res.set_content(NXDROP_TU::format_clients_overview_json(*result), "application/json");
+  }
+
+  void handle_remove_client(const httplib::Request &req, httplib::Response &res) const {
+    if (!check_auth(req, res) || !check_json_content_type(req, res)) {
+      return;
+    }
+    if (!config.on_remove_client) {
+      res.status = 501;
+      res.set_content(R"({"error":"remove client handler not configured"})", "application/json");
+      return;
+    }
+    const std::string name = std::string(NXDROP_TU::trim_ascii(NXDROP_TU::extract_body_value(req, "name")));
+    if (name.empty()) {
+      res.status = 400;
+      res.set_content(R"({"error":"name must not be empty"})", "application/json");
+      return;
+    }
+    const auto result = config.on_remove_client(name);
+    if (!result) {
+      if (result.error().code == ErrorCode::NotFound) {
+        res.status = 404;
+      } else if (result.error().code == ErrorCode::InvalidArgument) {
+        res.status = 400;
+      } else {
+        res.status = 500;
+      }
+      res.set_content(std::format(R"({{"error":"{}"}})", escape_json_string(result.error().message)),
+                      "application/json");
+      return;
+    }
+    res.status = 200;
+    res.set_content(NXDROP_TU::format_clients_overview_json(*result), "application/json");
+  }
+
   void register_routes() {
     server->Get("/", [](const httplib::Request &req, httplib::Response &res) {
       res.status = 200;
@@ -2038,6 +2254,12 @@ struct AdminServer::Impl {
                  [this](const httplib::Request &req, httplib::Response &res) { handle_validate_config(req, res); });
     server->Put("/api/config",
                 [this](const httplib::Request &req, httplib::Response &res) { handle_put_config(req, res); });
+    server->Get("/api/clients",
+                [this](const httplib::Request &req, httplib::Response &res) { handle_get_clients(req, res); });
+    server->Post("/api/clients",
+                 [this](const httplib::Request &req, httplib::Response &res) { handle_upsert_client(req, res); });
+    server->Delete("/api/clients",
+                   [this](const httplib::Request &req, httplib::Response &res) { handle_remove_client(req, res); });
   }
 
   [[nodiscard]] Status start() {

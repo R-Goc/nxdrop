@@ -360,6 +360,55 @@ RulesOverview RuleManager::overview_locked() const {
   return out;
 }
 
+namespace {
+
+[[nodiscard]] ListScope build_list_scope_for_filter(const FilterListConfig &fl) {
+  ListScope scope;
+  for (const std::string &token : fl.clients) {
+    auto entry = parse_client_spec_entry(token);
+    if (!entry) {
+      std::println(stderr, "nxdrop: warning: ignoring invalid client scope '{}' in list '{}': {}", token, fl.name,
+                   entry.error().message);
+      continue;
+    }
+    scope.clients.push_back(std::move(*entry));
+  }
+  for (const std::string &tag : fl.tags) {
+    const std::string_view trimmed = NXDROP_TU::trim_ascii(tag);
+    if (!trimmed.empty()) {
+      scope.tags.emplace_back(trimmed);
+    }
+  }
+  return scope;
+}
+
+void compile_safe_search_rules(RuleCompiler &compiler, std::uint16_t safe_search_list_idx,
+                               const std::vector<std::string> &blocked_services,
+                               const std::vector<std::string> &safe_search_engines) {
+  const auto add_engine = [&](const SafeSearchEngineInfo &eng) {
+    // Explicit service blocks take precedence over Safe Search rewrites (e.g. youtube).
+    if (std::ranges::find(blocked_services, eng.id) != blocked_services.end()) {
+      return;
+    }
+    for (const std::string_view rule : eng.rules) {
+      compiler.add_list(rule, safe_search_list_idx);
+    }
+  };
+  if (safe_search_engines.empty()) {
+    for (const SafeSearchEngineInfo &eng : safe_search_engine_catalog()) {
+      add_engine(eng);
+    }
+    return;
+  }
+  for (const std::string &eng_id : safe_search_engines) {
+    if (const SafeSearchEngineInfo *eng = find_safe_search_engine(eng_id); eng != nullptr) {
+      add_engine(*eng);
+    }
+  }
+}
+
+} // namespace
+
 Status RuleManager::compile_and_publish_locked() {
   std::shared_ptr<const RuleSnapshot> snapshot;
   std::vector<std::string> annotator_paths;
@@ -380,6 +429,11 @@ Status RuleManager::compile_and_publish_locked() {
         annotator_paths.emplace_back();
         ++list_idx;
         continue;
+      }
+      if (!fl.clients.empty() || !fl.tags.empty()) {
+        if (ListScope scope = build_list_scope_for_filter(fl); !scope.is_global()) {
+          compiler.set_list_scope(list_idx, std::move(scope));
+        }
       }
       compiler.add_list(*contents, list_idx, fl.whitelist);
       annotator_paths.push_back(fl.path);
@@ -403,27 +457,8 @@ Status RuleManager::compile_and_publish_locked() {
     }
 
     if (safe_search_enabled_) {
-      const auto safe_search_list_idx = static_cast<std::uint16_t>(custom_list_idx + 2U);
-      const auto add_engine = [&](const SafeSearchEngineInfo &eng) {
-        // Explicit service blocks take precedence over Safe Search rewrites (e.g. youtube).
-        if (std::ranges::find(blocked_services_, eng.id) != blocked_services_.end()) {
-          return;
-        }
-        for (const std::string_view rule : eng.rules) {
-          compiler.add_list(rule, safe_search_list_idx);
-        }
-      };
-      if (safe_search_engines_.empty()) {
-        for (const SafeSearchEngineInfo &eng : safe_search_engine_catalog()) {
-          add_engine(eng);
-        }
-      } else {
-        for (const std::string &eng_id : safe_search_engines_) {
-          if (const SafeSearchEngineInfo *eng = find_safe_search_engine(eng_id); eng != nullptr) {
-            add_engine(*eng);
-          }
-        }
-      }
+      compile_safe_search_rules(compiler, static_cast<std::uint16_t>(custom_list_idx + 2U), blocked_services_,
+                                safe_search_engines_);
     }
 
     const std::uint64_t next_gen = ++generation_;

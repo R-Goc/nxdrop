@@ -213,7 +213,7 @@ StatsCollector::StatsCollector(std::size_t max_keys) : max_keys_(std::max<std::s
   top_clients_.reserve(reserve_cap);
 }
 
-void StatsCollector::increment_bounded(TopMap &map, std::string_view key) {
+void StatsCollector::increment_bounded(TopMap &map, std::string_view key) const {
   key = NXDROP_TU::normalize_key(key);
   if (key.empty()) {
     return;
@@ -230,9 +230,7 @@ void StatsCollector::increment_bounded(TopMap &map, std::string_view key) {
 
 void StatsCollector::record(std::int64_t timestamp_ms, std::string_view qname, std::string_view client_ip,
                             MatchAction action, CacheLookupStatus cache_status, std::uint64_t latency_us) {
-  if (timestamp_ms < 0) {
-    timestamp_ms = 0;
-  }
+  timestamp_ms = std::max<std::int64_t>(timestamp_ms, 0);
   const std::int64_t epoch_hour = timestamp_ms / kHourMs;
   const std::size_t slot = static_cast<std::size_t>(epoch_hour) % kMaxHours;
 
@@ -334,7 +332,7 @@ Status StatsCollector::save_to_file(const std::string &path) const {
                     (top_queried_.size() + top_blocked_.size() + top_clients_.size()) * 32);
     payload.append(NXDROP_TU::kStatsMagic.data(), NXDROP_TU::kStatsMagic.size());
     NXDROP_TU::append_pod(payload, NXDROP_TU::kStatsVersion);
-    const std::uint32_t bucket_count = static_cast<std::uint32_t>(kMaxHours);
+    const auto bucket_count = static_cast<std::uint32_t>(kMaxHours);
     NXDROP_TU::append_pod(payload, bucket_count);
     for (const HourlyBucket &b : buckets_) {
       NXDROP_TU::append_pod(payload, b.bucket_epoch_hour);

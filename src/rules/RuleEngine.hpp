@@ -263,6 +263,14 @@ struct RegexRule {
   std::uint64_t file_offset{0};
 };
 
+struct ListScope {
+  std::vector<ClientMatcherEntry> clients;
+  std::vector<std::string> tags;
+
+  [[nodiscard]] bool is_global() const noexcept { return clients.empty() && tags.empty(); }
+  [[nodiscard]] bool matches(const ClientContext *client) const noexcept;
+};
+
 struct RuleSnapshot {
   std::uint64_t generation{0};
   std::uint32_t rule_count{0};
@@ -278,10 +286,12 @@ struct RuleSnapshot {
   Pcre2Pattern tier3_all_prefilter;
   Pcre2Pattern tier3_override_prefilter;
   std::vector<RuleModifiers> modifiers;
+  std::vector<ListScope> list_scopes;
   std::uint8_t tier2_max_priority{0};
   std::uint8_t tier3_max_priority{0};
   bool has_tier2_rewrites{false};
   bool has_tier3_rewrites{false};
+  bool has_scoped_lists{false};
 
   [[nodiscard]] MatchResult match(const MatchQuery &query) const noexcept;
   [[nodiscard]] MatchResult match(std::string_view qname) const noexcept {
@@ -294,6 +304,7 @@ public:
   void set_jit_enabled(bool enabled) noexcept { jit_enabled_ = enabled; }
   [[nodiscard]] bool jit_enabled() const noexcept { return jit_enabled_; }
 
+  void set_list_scope(std::uint16_t list_idx, ListScope scope);
   void add_rule(const ParsedRule &rule);
   void add_rule_view(const RuleView &rule);
   void add_rules(const std::vector<ParsedRule> &rules);
@@ -316,11 +327,13 @@ private:
   [[nodiscard]] static std::shared_ptr<const RuleSnapshot> build_impl(std::uint64_t generation, bool jit_enabled,
                                                                       const std::vector<CompactRule> &rules,
                                                                       const std::vector<RuleModifiers> &modifiers,
+                                                                      const std::vector<ListScope> &list_scopes,
                                                                       RuleCompiler *release_owner);
 
   BumpArena arena_;
   std::vector<CompactRule> rules_;
   std::vector<RuleModifiers> modifiers_;
+  std::vector<ListScope> list_scopes_;
   bool jit_enabled_{true};
 };
 

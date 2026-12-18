@@ -16,7 +16,7 @@
     255: 'ANY'
   };
 
-  const VALID_TABS = new Set(['dashboard', 'querylog', 'rules', 'rewrites', 'config']);
+  const VALID_TABS = new Set(['dashboard', 'querylog', 'rules', 'rewrites', 'clients', 'config']);
 
   const NO_VALUE_REWRITE_TYPES = new Set(['NXDOMAIN', 'NODATA', 'REFUSED']);
   const REWRITE_PLACEHOLDERS = {
@@ -65,6 +65,7 @@
     cfgSafeSearchEnabled: false,
     cfgSafeSearchEngines: [],
     servicesBusy: false,
+    clientsData: { clients: [], leases: [] },
     toastTimer: null,
     searchTimer: null
   };
@@ -497,6 +498,7 @@
     else if (target === 'querylog') refreshQueryLog();
     else if (target === 'rules') refreshRules();
     else if (target === 'rewrites') refreshRewrites();
+    else if (target === 'clients') refreshClients();
     else if (target === 'config' && !state.cfgLoaded) loadConfig();
   }
 
@@ -1183,6 +1185,104 @@
     }
   }
 
+  // --- Clients ---
+  function resetClientForm() {
+    $('clientFormTitle').textContent = 'Add Static Client Override';
+    $('clientName').value = '';
+    $('clientIps').value = '';
+    $('clientCidrs').value = '';
+    $('clientTags').value = '';
+    $('clientFilteringEnabled').checked = true;
+    $('clientCancelEditBtn').classList.add('hidden');
+  }
+
+  function fillClientForm(client, isEdit = true) {
+    $('clientFormTitle').textContent = isEdit
+      ? ('Edit Static Client: ' + client.name)
+      : 'Add Static Client Override';
+    $('clientName').value = client.name || '';
+    $('clientIps').value = (client.ips || []).join(', ');
+    $('clientCidrs').value = (client.cidrs || []).join(', ');
+    $('clientTags').value = (client.tags || []).join(', ');
+    $('clientFilteringEnabled').checked = client.filtering_enabled !== false;
+    $('clientCancelEditBtn').classList.toggle('hidden', !isEdit);
+    $('clientName').focus();
+  }
+
+  function renderClients(data) {
+    const clients = (data && Array.isArray(data.clients)) ? data.clients : [];
+    const leases = (data && Array.isArray(data.leases)) ? data.leases : [];
+    state.clientsData = { clients, leases };
+
+    $('staticClientsMeta').textContent = fmtNum(clients.length) + ' client' + (clients.length === 1 ? '' : 's');
+    $('staticClientsBody').innerHTML = clients.length ? clients.map((cl, idx) => {
+      const ipsHtml = (cl.ips && cl.ips.length)
+        ? cl.ips.map((ip) => '<code>' + esc(ip) + '</code>').join(' ')
+        : '<span class="meta-text">-</span>';
+      const cidrsHtml = (cl.cidrs && cl.cidrs.length)
+        ? cl.cidrs.map((c) => '<code>' + esc(c) + '</code>').join(' ')
+        : '<span class="meta-text">-</span>';
+      const tagsHtml = (cl.tags && cl.tags.length)
+        ? cl.tags.map((t) => '<span class="badge b-category">' + esc(t) + '</span>').join(' ')
+        : '<span class="meta-text">-</span>';
+      const filtOn = cl.filtering_enabled !== false;
+      const filtBadge = filtOn
+        ? '<span class="badge b-allow">Enabled</span>'
+        : '<span class="badge b-rewrite">Bypass</span>';
+      return '<tr>' +
+        '<td><strong>' + esc(cl.name) + '</strong></td>' +
+        '<td>' + ipsHtml + '</td>' +
+        '<td>' + cidrsHtml + '</td>' +
+        '<td>' + tagsHtml + '</td>' +
+        '<td>' + filtBadge + '</td>' +
+        '<td class="num"><span class="row-actions">' +
+          '<button type="button" class="btn btn-sec btn-sm" data-edit-client-idx="' + idx + '">Edit</button>' +
+          '<button type="button" class="btn btn-danger btn-sm" data-del-client="' + esc(cl.name) + '">Remove</button>' +
+        '</span></td>' +
+      '</tr>';
+    }).join('') : '<tr><td colspan="6" class="empty-cell">No static client overrides configured.</td></tr>';
+
+    $('dhcpLeasesMeta').textContent = fmtNum(leases.length) + ' lease' + (leases.length === 1 ? '' : 's');
+    $('dhcpLeasesBody').innerHTML = leases.length ? leases.map((lease, idx) =>
+      '<tr>' +
+        '<td><strong>' + esc(lease.name || '-') + '</strong></td>' +
+        '<td><code>' + esc(lease.ip) + '</code></td>' +
+        '<td class="num"><button type="button" class="btn btn-sec btn-sm" data-override-lease-idx="' + idx + '">Override</button></td>' +
+      '</tr>'
+    ).join('') : '<tr><td colspan="3" class="empty-cell">No DHCP leases discovered.</td></tr>';
+  }
+
+  async function refreshClients() {
+    try {
+      const data = await apiFetch('/api/clients');
+      renderClients(data);
+    } catch (err) {
+      if (err.status !== 401) {
+        showToast('Failed to load clients: ' + err.message, 'err');
+      }
+    }
+  }
+
+  async function removeClient(name, btn) {
+    const origText = btn ? btn.textContent : '';
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = 'Removing...';
+    }
+    try {
+      const data = await apiJson('/api/clients', 'DELETE', { name });
+      state.cfgLoaded = false;
+      renderClients(data);
+      showToast('Removed client ' + name, 'ok');
+    } catch (err) {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = origText;
+      }
+      if (err.status !== 401) showToast('Remove client failed: ' + err.message, 'err');
+    }
+  }
+
   // --- Configuration ---
   function setCfgBanner(msg, kind) {
     const el = $('cfgBanner');
@@ -1285,6 +1385,8 @@
       if (fl.name) lines.push('name = ' + tomlQuote(fl.name));
       lines.push('path = ' + tomlQuote(fl.path));
       if (fl.url) lines.push('url = ' + tomlQuote(fl.url));
+      if (fl.clients && fl.clients.length) lines.push('clients = ' + tomlStrArray(fl.clients));
+      if (fl.tags && fl.tags.length) lines.push('tags = ' + tomlStrArray(fl.tags));
     });
 
     (cfg.clients || []).forEach((cl) => {
@@ -1295,6 +1397,7 @@
       if (cl.ips && cl.ips.length) lines.push('ips = ' + tomlStrArray(cl.ips));
       if (cl.cidrs && cl.cidrs.length) lines.push('cidrs = ' + tomlStrArray(cl.cidrs));
       if (cl.tags && cl.tags.length) lines.push('tags = ' + tomlStrArray(cl.tags));
+      if (cl.filtering_enabled === false) lines.push('filtering_enabled = false');
     });
 
     const a = cfg.admin || {};
@@ -1786,6 +1889,31 @@
       const delListBtn = ev.target.closest('[data-del-list]');
       if (delListBtn) {
         removeFilterList(delListBtn.dataset.delList, delListBtn);
+        return;
+      }
+      const editClientBtn = ev.target.closest('[data-edit-client-idx]');
+      if (editClientBtn) {
+        const cl = state.clientsData.clients[Number(editClientBtn.dataset.editClientIdx)];
+        if (cl) fillClientForm(cl, true);
+        return;
+      }
+      const delClientBtn = ev.target.closest('[data-del-client]');
+      if (delClientBtn) {
+        removeClient(delClientBtn.dataset.delClient, delClientBtn);
+        return;
+      }
+      const overrideBtn = ev.target.closest('[data-override-lease-idx]');
+      if (overrideBtn) {
+        const lease = state.clientsData.leases[Number(overrideBtn.dataset.overrideLeaseIdx)];
+        if (lease) {
+          fillClientForm({
+            name: lease.name || lease.ip,
+            ips: lease.ip ? [lease.ip] : [],
+            cidrs: [],
+            tags: [],
+            filtering_enabled: true
+          }, false);
+        }
       }
     });
 
@@ -1985,6 +2113,37 @@
       await addQuickRule(rule);
     });
 
+    // Clients controls
+    $('clientCancelEditBtn').addEventListener('click', resetClientForm);
+    $('clientForm').addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const name = $('clientName').value.trim();
+      if (!name) return;
+      const payload = {
+        name,
+        ips: splitCsv($('clientIps').value),
+        cidrs: splitCsv($('clientCidrs').value),
+        tags: splitCsv($('clientTags').value),
+        filtering_enabled: $('clientFilteringEnabled').checked
+      };
+      const btn = $('clientSaveBtn');
+      const origText = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = 'Saving...';
+      try {
+        const data = await apiJson('/api/clients', 'POST', payload);
+        state.cfgLoaded = false;
+        renderClients(data);
+        resetClientForm();
+        showToast('Saved client ' + name, 'ok');
+      } catch (err) {
+        if (err.status !== 401) showToast('Save client failed: ' + err.message, 'err');
+      } finally {
+        btn.disabled = false;
+        btn.textContent = origText;
+      }
+    });
+
     // Config controls
     $('modeFormBtn').addEventListener('click', () => setConfigMode('form'));
     $('modeTomlBtn').addEventListener('click', () => setConfigMode('toml'));
@@ -2003,6 +2162,7 @@
     else if (state.tab === 'querylog') refreshQueryLog();
     else if (state.tab === 'rules') refreshRules();
     else if (state.tab === 'rewrites') refreshRewrites();
+    else if (state.tab === 'clients') refreshClients();
     else if (state.tab === 'config') loadConfig();
   }
 

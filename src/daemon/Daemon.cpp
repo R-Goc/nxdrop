@@ -34,26 +34,11 @@ void maybe_reload_dhcp_leases(ClientRegistry &registry, const std::string &path)
 }
 
 [[nodiscard]] Status populate_clients(const NxdropConfig &cfg, ClientRegistry &registry) {
-  for (const StaticClientConfig &sc : cfg.clients) {
-    ClientDefinition def;
-    def.name = sc.name;
-    def.tags = sc.tags;
-    for (const std::string &ip_str : sc.ips) {
-      auto ip = IpAddr::parse(ip_str);
-      if (!ip) {
-        return std::unexpected(ip.error());
-      }
-      def.ips.push_back(*ip);
-    }
-    for (const std::string &cidr_str : sc.cidrs) {
-      auto cidr = CidrPrefix::parse(cidr_str);
-      if (!cidr) {
-        return std::unexpected(cidr.error());
-      }
-      def.cidrs.push_back(*cidr);
-    }
-    registry.add_client(std::move(def));
+  auto defs = build_client_definitions(cfg.clients);
+  if (!defs) {
+    return std::unexpected(defs.error());
   }
+  registry.replace_static_clients(std::move(*defs));
   maybe_reload_dhcp_leases(registry, cfg.rules.dhcp_leases_path);
   return {};
 }
@@ -109,7 +94,8 @@ void maybe_reload_dhcp_leases(ClientRegistry &registry, const std::string &path)
 [[nodiscard]] Result<std::unique_ptr<AdminServer>>
 start_admin_server(const AdminConfig &admin_cfg, Metrics &metrics, QueryLog &query_log, StatsCollector &stats_collector,
                    RuleAnnotator *annotator, RuleStore &rule_store, ForwardingResolver *resolver,
-                   ProtectionController *protection, RuleManager &rule_manager, ConfigManager &config_manager) {
+                   ProtectionController *protection, RuleManager &rule_manager, ConfigManager &config_manager,
+                   ClientRegistry &client_registry) {
   auto hp = split_host_port(admin_cfg.listen, 8080);
   if (!hp) {
     std::println(stderr, "nxdrop: invalid admin.listen: {}", hp.error().message);
@@ -147,6 +133,28 @@ start_admin_server(const AdminConfig &admin_cfg, Metrics &metrics, QueryLog &que
                                              state.safe_search_engines);
           },
       .on_clear_cache = [resolver] { return (resolver != nullptr) ? resolver->clear_cache() : std::size_t{0}; },
+      .on_get_clients =
+          [&config_manager, &client_registry] {
+            return ClientsOverview{
+                .clients = config_manager.snapshot().config.clients,
+                .leases = client_registry.list_leases(),
+            };
+          },
+      .on_upsert_client = [&config_manager,
+                           &client_registry](const StaticClientConfig &client) -> Result<ClientsOverview> {
+        auto updated = config_manager.upsert_client(client);
+        if (!updated) {
+          return std::unexpected(updated.error());
+        }
+        return ClientsOverview{.clients = std::move(*updated), .leases = client_registry.list_leases()};
+      },
+      .on_remove_client = [&config_manager, &client_registry](std::string_view name) -> Result<ClientsOverview> {
+        auto updated = config_manager.remove_client(name);
+        if (!updated) {
+          return std::unexpected(updated.error());
+        }
+        return ClientsOverview{.clients = std::move(*updated), .leases = client_registry.list_leases()};
+      },
   });
   if (!admin_res) {
     std::println(stderr, "nxdrop: failed to create AdminServer: {}", admin_res.error().message);
@@ -292,14 +300,14 @@ int run_daemon(const NxdropConfig &cfg, const std::string &config_path, DaemonSi
   }
   ProtectionController protection;
   ConfigManager config_manager(cfg, config_path, resolver.get(), &rule_manager, &rule_store, &list_scheduler,
-                               &validate_daemon_config);
+                               &validate_daemon_config, &client_registry);
   rule_manager.set_persist_callback([&config_manager] { config_manager.persist_rules_snapshot(); });
 
   std::unique_ptr<AdminServer> admin_server;
   if (cfg.admin.enabled) {
     auto admin_res =
         NXDROP_TU::start_admin_server(cfg.admin, metrics, query_log, stats_collector, annotator.get(), rule_store,
-                                      resolver.get(), &protection, rule_manager, config_manager);
+                                      resolver.get(), &protection, rule_manager, config_manager, client_registry);
     if (!admin_res) {
       return 1;
     }
