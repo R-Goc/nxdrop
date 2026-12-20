@@ -1833,3 +1833,183 @@ TEST_CASE("End-to-end DnsServer bypasses blocking/rewriting/CNAME-blocking when 
   upstream_thread.join();
   ::close(upstream_fd);
 }
+
+TEST_CASE("RFC 7871 ECS subnet masking, public IP classification, and OPT RR codec", "[dns][ecs]") {
+  const auto parse_bytes = [](std::string_view ip_str) {
+    const auto ip = IpAddr::parse(ip_str);
+    REQUIRE(ip.has_value());
+    return *ip;
+  };
+
+  SECTION("is_public_routable_ip rejects private, loopback, CGNAT, link-local, multicast, and IPv6 local ranges") {
+    const std::array<std::string_view, 13> non_public = {
+        "0.0.0.0",     "10.0.0.1",   "100.64.0.1",   "100.127.255.254", "127.0.0.1",
+        "169.254.1.1", "172.16.0.1", "172.31.255.1", "192.168.1.50",    "224.0.0.1",
+        "::1",         "fc00::1",    "fe80::1",
+    };
+    for (const std::string_view s : non_public) {
+      const auto ip = parse_bytes(s);
+      CHECK_FALSE(is_public_routable_ip(ip.bytes, ip.family == IpFamily::V6));
+    }
+    CHECK_FALSE(is_public_routable_ip(parse_bytes("fd12:3456:789a::1").bytes, true));
+    CHECK_FALSE(is_public_routable_ip(parse_bytes("ff02::1").bytes, true));
+    CHECK_FALSE(is_public_routable_ip(parse_bytes("::ffff:192.168.1.10").bytes, true));
+
+    const std::array<std::string_view, 6> public_ips = {
+        "1.1.1.1", "8.8.8.8", "100.63.255.254", "172.32.0.1", "198.51.100.42", "2001:db8:abcd:1234::1",
+    };
+    for (const std::string_view s : public_ips) {
+      const auto ip = parse_bytes(s);
+      CHECK(is_public_routable_ip(ip.bytes, ip.family == IpFamily::V6));
+    }
+  }
+
+  SECTION("make_ecs_subnet masks host bits for IPv4 /24, non-aligned /20, and IPv6 /56") {
+    const auto v4 = parse_bytes("198.51.100.219");
+    const EcsSubnet ecs24 = make_ecs_subnet(v4.bytes, false, 24);
+    CHECK(ecs24.valid());
+    CHECK(ecs24.family == kEdnsFamilyIpv4);
+    CHECK(ecs24.source_prefix_len == 24);
+    CHECK(ecs24.addr[0] == 198);
+    CHECK(ecs24.addr[1] == 51);
+    CHECK(ecs24.addr[2] == 100);
+    CHECK(ecs24.addr[3] == 0);
+    CHECK(ecs24.cache_key_hash() != 0);
+
+    const auto v4_same = parse_bytes("198.51.100.1");
+    CHECK(make_ecs_subnet(v4_same.bytes, false, 24).cache_key_hash() == ecs24.cache_key_hash());
+
+    const auto v4_other = parse_bytes("198.51.101.1");
+    CHECK(make_ecs_subnet(v4_other.bytes, false, 24).cache_key_hash() != ecs24.cache_key_hash());
+    CHECK(make_ecs_subnet(v4.bytes, false, 16).cache_key_hash() != ecs24.cache_key_hash());
+
+    const EcsSubnet ecs20 = make_ecs_subnet(parse_bytes("198.51.255.123").bytes, false, 20);
+    CHECK(ecs20.addr[2] == 0xF0);
+    CHECK(ecs20.addr[3] == 0);
+
+    const auto v6 = parse_bytes("2001:db8:abcd:12ff:fedc:ba98:7654:3210");
+    const EcsSubnet ecs56 = make_ecs_subnet(v6.bytes, true, 56);
+    CHECK(ecs56.valid());
+    CHECK(ecs56.family == kEdnsFamilyIpv6);
+    CHECK(ecs56.source_prefix_len == 56);
+    CHECK(ecs56.addr[6] == 0x12);
+    CHECK(ecs56.addr[7] == 0x00);
+    for (std::size_t i = 8; i < 16; ++i) {
+      CHECK(ecs56.addr[i] == 0);
+    }
+
+    const EcsSubnet invalid{};
+    CHECK_FALSE(invalid.valid());
+    CHECK(invalid.cache_key_hash() == 0);
+  }
+
+  SECTION("attach_edns_client_subnet appends OPT RR when absent and round-trips") {
+    const auto qwire = NXDROP_TU::make_query(0xE101, "cdn.example.com", kDnsTypeA, false, false);
+    const EcsSubnet ecs = make_ecs_subnet(parse_bytes("198.51.100.77").bytes, false, 24);
+    std::vector<std::byte> out;
+    REQUIRE(attach_edns_client_subnet(qwire, ecs, out).has_value());
+
+    DnsQuestion parsed{};
+    REQUIRE(parse_dns_query(out, parsed).has_value());
+    CHECK(parsed.has_edns);
+    CHECK(parsed.edns_udp_size == kDefaultEdnsUdpSize);
+    CHECK_FALSE(parsed.dnssec_ok);
+
+    DnsHeader hdr{};
+    REQUIRE(parse_dns_header(out, hdr).has_value());
+    CHECK(hdr.arcount == 1);
+
+    const auto extracted = extract_edns_client_subnet(out);
+    REQUIRE(extracted.has_value());
+    REQUIRE(extracted->has_value());
+    CHECK(**extracted == ecs);
+  }
+
+  SECTION("attach_edns_client_subnet preserves existing OPT RR DO bit, UDP size, and other options") {
+    std::vector<std::byte> qwire = NXDROP_TU::make_query(0xE102, "dnssec.example.com", kDnsTypeA, true, true, 1400);
+    qwire[qwire.size() - 2] = std::byte{0};
+    qwire[qwire.size() - 1] = std::byte{6};
+    NXDROP_TU::append_u16(qwire, 3);
+    NXDROP_TU::append_u16(qwire, 2);
+    qwire.push_back(std::byte{'h'});
+    qwire.push_back(std::byte{'i'});
+
+    const EcsSubnet ecs = make_ecs_subnet(parse_bytes("2001:db8:abcd:1234::9").bytes, true, 56);
+    std::vector<std::byte> out;
+    REQUIRE(attach_edns_client_subnet(qwire, ecs, out).has_value());
+
+    DnsHeader hdr{};
+    REQUIRE(parse_dns_header(out, hdr).has_value());
+    CHECK(hdr.arcount == 1);
+
+    DnsQuestion parsed{};
+    REQUIRE(parse_dns_query(out, parsed).has_value());
+    CHECK(parsed.has_edns);
+    CHECK(parsed.edns_udp_size == 1400);
+    CHECK(parsed.dnssec_ok);
+
+    const auto extracted = extract_edns_client_subnet(out);
+    REQUIRE(extracted.has_value());
+    REQUIRE(extracted->has_value());
+    CHECK(**extracted == ecs);
+
+    const EcsSubnet ecs_v4 = make_ecs_subnet(parse_bytes("203.0.113.55").bytes, false, 24);
+    std::vector<std::byte> replaced;
+    REQUIRE(attach_edns_client_subnet(out, ecs_v4, replaced).has_value());
+    CHECK(replaced.size() == out.size() - 4U);
+
+    DnsQuestion parsed2{};
+    REQUIRE(parse_dns_query(replaced, parsed2).has_value());
+    CHECK(parsed2.edns_udp_size == 1400);
+    CHECK(parsed2.dnssec_ok);
+
+    const auto extracted2 = extract_edns_client_subnet(replaced);
+    REQUIRE(extracted2.has_value());
+    REQUIRE(extracted2->has_value());
+    CHECK(**extracted2 == ecs_v4);
+  }
+
+  SECTION("attach_edns_client_subnet and extract_edns_client_subnet reject malformed compression pointers") {
+    std::vector<std::byte> bad;
+    NXDROP_TU::append_u16(bad, 0x0001);
+    NXDROP_TU::append_u16(bad, kDnsFlagRd);
+    NXDROP_TU::append_u16(bad, 1);
+    NXDROP_TU::append_u16(bad, 0);
+    NXDROP_TU::append_u16(bad, 0);
+    NXDROP_TU::append_u16(bad, 0);
+    NXDROP_TU::append_u16(bad, 0xC00CU);
+    NXDROP_TU::append_u16(bad, kDnsTypeA);
+    NXDROP_TU::append_u16(bad, kDnsClassIn);
+
+    const EcsSubnet ecs = make_ecs_subnet(parse_bytes("198.51.100.1").bytes, false, 24);
+    std::vector<std::byte> out;
+    CHECK_FALSE(attach_edns_client_subnet(bad, ecs, out).has_value());
+    CHECK_FALSE(extract_edns_client_subnet(bad).has_value());
+  }
+
+  SECTION("DnsCache isolates entries by ecs_hash") {
+    DnsCache cache(DnsCacheConfig{.shard_count = 1, .max_entries_per_shard = 16});
+    const auto t0 = DnsCache::Clock::now();
+    std::array<std::byte, 512> out{};
+
+    const auto h1 = make_ecs_subnet(parse_bytes("198.51.100.1").bytes, false, 24).cache_key_hash();
+    const auto h2 = make_ecs_subnet(parse_bytes("203.0.113.1").bytes, false, 24).cache_key_hash();
+
+    const DnsCacheKeyView k1{.qname = "geo.example", .qtype = kDnsTypeA, .qclass = kDnsClassIn, .ecs_hash = h1};
+    const DnsCacheKeyView k2{.qname = "geo.example", .qtype = kDnsTypeA, .qclass = kDnsClassIn, .ecs_hash = h2};
+    const DnsCacheKeyView k0{.qname = "geo.example", .qtype = kDnsTypeA, .qclass = kDnsClassIn, .ecs_hash = 0};
+
+    const auto r1 = NXDROP_TU::make_a_response(0x0001, "geo.example", 60, {10, 0, 0, 1}, false, false);
+    const auto r2 = NXDROP_TU::make_a_response(0x0002, "geo.example", 60, {10, 0, 0, 2}, false, false);
+    cache.insert(k1, r1, 60, t0);
+    cache.insert(k2, r2, 60, t0);
+
+    CHECK(cache.lookup(k0, t0, out, 0x10)->status == CacheLookupStatus::Miss);
+    const auto hit1 = cache.lookup(k1, t0, out, 0x11);
+    REQUIRE(hit1->status == CacheLookupStatus::Hit);
+    CHECK(out[hit1->bytes_written - 1] == std::byte{1});
+    const auto hit2 = cache.lookup(k2, t0, out, 0x12);
+    REQUIRE(hit2->status == CacheLookupStatus::Hit);
+    CHECK(out[hit2->bytes_written - 1] == std::byte{2});
+  }
+}

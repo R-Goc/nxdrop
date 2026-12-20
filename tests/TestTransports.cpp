@@ -10,6 +10,7 @@
 #include <dns/DnsServer.hpp>
 #include <io/SocketUtil.hpp>
 #include <memory>
+#include <mutex>
 #include <openssl/bio.h>
 #include <openssl/evp.h>
 #include <openssl/pem.h>
@@ -895,4 +896,152 @@ TEST_CASE("Bootstrap DNS resolves hostname-based upstreams via configured bootst
   REQUIRE(std::to_integer<std::uint8_t>(r2->wire.back()) == 42);
   CHECK(bootstrap_srv.hits.load() == 1);
   CHECK(mock_upstream.hits.load() == 2);
+}
+
+TEST_CASE("ForwardingResolver attaches RFC 7871 ECS Option 8, guards private IPs, and isolates cache by subnet",
+          "[resolver][ecs]") {
+  const auto lo = SocketAddr::from_ipv4("127.0.0.1", 0);
+  REQUIRE(lo.has_value());
+  const auto fd_res = create_udp_socket(*lo, false);
+  REQUIRE(fd_res.has_value());
+  const int upstream_fd = *fd_res;
+  const auto bound_res = get_bound_addr(upstream_fd);
+  REQUIRE(bound_res.has_value());
+  const SocketAddr upstream_addr = *bound_res;
+
+  std::mutex capture_mu;
+  std::vector<std::vector<std::byte>> captured_queries;
+  std::atomic<bool> stop_flag{false};
+  std::thread upstream_thread([&] {
+    std::array<std::byte, 4096> buf{};
+    while (!stop_flag.load(std::memory_order_relaxed)) {
+      pollfd pfd{};
+      pfd.fd = upstream_fd;
+      pfd.events = POLLIN;
+      if (::poll(&pfd, 1, 10) <= 0) {
+        continue;
+      }
+      SocketAddr client{};
+      client.len = sizeof(client.storage);
+      const ssize_t n = ::recvfrom(upstream_fd, buf.data(), buf.size(), 0, client.raw(), &client.len);
+      if (n <= 0) {
+        continue;
+      }
+      const auto pkt = std::vector<std::byte>(buf.begin(), buf.begin() + n);
+      DnsQuestion q{};
+      if (!parse_dns_query(pkt, q)) {
+        continue;
+      }
+      std::uint8_t last_octet = 9;
+      {
+        const std::scoped_lock lock(capture_mu);
+        captured_queries.push_back(pkt);
+        last_octet = static_cast<std::uint8_t>(captured_queries.size());
+      }
+      const auto resp = NXDROP_TU::make_a_response(q.id, q.qname(), 60, {203, 0, 113, last_octet});
+      (void)::sendto(upstream_fd, resp.data(), resp.size(), 0, client.raw(), client.len);
+    }
+  });
+
+  struct Cleanup {
+    std::atomic<bool> &stop;
+    std::thread &worker;
+    int fd;
+    ~Cleanup() {
+      stop.store(true, std::memory_order_relaxed);
+      if (worker.joinable()) {
+        worker.join();
+      }
+      ::close(fd);
+    }
+  };
+  const Cleanup cleanup{.stop = stop_flag, .worker = upstream_thread, .fd = upstream_fd};
+
+  const auto parse_ip = [](std::string_view s) {
+    const auto ip = IpAddr::parse(s);
+    REQUIRE(ip.has_value());
+    return *ip;
+  };
+
+  SECTION("public subnets attach masked ECS and isolate cache entries; private IPs omit ECS") {
+    auto resolver_res = ForwardingResolver::create(ForwardingResolverConfig{
+        .upstreams = {upstream_addr},
+        .upstream_timeout_ms = 1000,
+        .cache_config = DnsCacheConfig{.shard_count = 1, .max_entries_per_shard = 64},
+        .edns_client_subnet = true,
+        .ecs_ipv4_prefix = 24,
+        .ecs_ipv6_prefix = 56,
+    });
+    REQUIRE(resolver_res.has_value());
+    auto resolver = std::move(*resolver_res);
+
+    const auto q1 = NXDROP_TU::make_query(0xE001, "cdn.example.com");
+    const auto r1 = resolver->resolve(DnsQueryView{.wire = q1, .client_ip = parse_ip("198.51.100.123")}).sync_wait();
+    REQUIRE(r1.has_value());
+    CHECK_FALSE(r1->from_cache);
+    CHECK(std::to_integer<std::uint8_t>(r1->wire.back()) == 1);
+
+    // Same /24 hits the cached entry.
+    const auto q2 = NXDROP_TU::make_query(0xE002, "cdn.example.com");
+    const auto r2 = resolver->resolve(DnsQueryView{.wire = q2, .client_ip = parse_ip("198.51.100.200")}).sync_wait();
+    REQUIRE(r2.has_value());
+    CHECK(r2->from_cache);
+    CHECK(std::to_integer<std::uint8_t>(r2->wire.back()) == 1);
+
+    // Different /24 misses cache and sends its own masked ECS.
+    const auto q3 = NXDROP_TU::make_query(0xE003, "cdn.example.com");
+    const auto r3 = resolver->resolve(DnsQueryView{.wire = q3, .client_ip = parse_ip("203.0.113.45")}).sync_wait();
+    REQUIRE(r3.has_value());
+    CHECK_FALSE(r3->from_cache);
+    CHECK(std::to_integer<std::uint8_t>(r3->wire.back()) == 2);
+
+    // Private LAN IP without ecs_custom_ip omits ECS completely.
+    const auto q4 = NXDROP_TU::make_query(0xE004, "cdn.example.com");
+    const auto r4 = resolver->resolve(DnsQueryView{.wire = q4, .client_ip = parse_ip("192.168.1.50")}).sync_wait();
+    REQUIRE(r4.has_value());
+    CHECK_FALSE(r4->from_cache);
+    CHECK(std::to_integer<std::uint8_t>(r4->wire.back()) == 3);
+
+    const std::scoped_lock lock(capture_mu);
+    REQUIRE(captured_queries.size() == 3);
+
+    const auto ecs1 = extract_edns_client_subnet(captured_queries[0]);
+    REQUIRE(ecs1.has_value());
+    REQUIRE(ecs1->has_value());
+    CHECK(**ecs1 == make_ecs_subnet(parse_ip("198.51.100.0").bytes, false, 24));
+
+    const auto ecs2 = extract_edns_client_subnet(captured_queries[1]);
+    REQUIRE(ecs2.has_value());
+    REQUIRE(ecs2->has_value());
+    CHECK(**ecs2 == make_ecs_subnet(parse_ip("203.0.113.0").bytes, false, 24));
+
+    const auto ecs3 = extract_edns_client_subnet(captured_queries[2]);
+    REQUIRE(ecs3.has_value());
+    CHECK_FALSE(ecs3->has_value());
+  }
+
+  SECTION("ecs_custom_ip supplies ECS for NATted private LAN clients") {
+    auto resolver_res = ForwardingResolver::create(ForwardingResolverConfig{
+        .upstreams = {upstream_addr},
+        .upstream_timeout_ms = 1000,
+        .cache_config = DnsCacheConfig{.shard_count = 1, .max_entries_per_shard = 64},
+        .edns_client_subnet = true,
+        .ecs_ipv4_prefix = 24,
+        .ecs_ipv6_prefix = 56,
+        .ecs_custom_ip = parse_ip("198.51.100.77"),
+    });
+    REQUIRE(resolver_res.has_value());
+    auto resolver = std::move(*resolver_res);
+
+    const auto q = NXDROP_TU::make_query(0xE010, "nat.example.com");
+    const auto r = resolver->resolve(DnsQueryView{.wire = q, .client_ip = parse_ip("192.168.1.50")}).sync_wait();
+    REQUIRE(r.has_value());
+
+    const std::scoped_lock lock(capture_mu);
+    REQUIRE(captured_queries.size() == 1);
+    const auto ecs = extract_edns_client_subnet(captured_queries[0]);
+    REQUIRE(ecs.has_value());
+    REQUIRE(ecs->has_value());
+    CHECK(**ecs == make_ecs_subnet(parse_ip("198.51.100.0").bytes, false, 24));
+  }
 }

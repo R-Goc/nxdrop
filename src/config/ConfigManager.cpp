@@ -145,8 +145,12 @@ namespace {
          !NXDROP_TU::endpoints_equal(cur.upstreams.fallbacks, next.upstreams.fallbacks) ||
          cur.upstreams.bootstrap != next.upstreams.bootstrap ||
          !NXDROP_TU::conditional_rules_equal(cur.upstreams.conditional, next.upstreams.conditional) ||
-         cur.cache != next.cache || (clients_changed && !has_client_registry) ||
-         cur.rules.dhcp_leases_path != next.rules.dhcp_leases_path || cur.admin != next.admin;
+         cur.upstreams.edns_client_subnet != next.upstreams.edns_client_subnet ||
+         cur.upstreams.ecs_ipv4_prefix != next.upstreams.ecs_ipv4_prefix ||
+         cur.upstreams.ecs_ipv6_prefix != next.upstreams.ecs_ipv6_prefix ||
+         cur.upstreams.ecs_custom_ip != next.upstreams.ecs_custom_ip || cur.cache != next.cache ||
+         (clients_changed && !has_client_registry) || cur.rules.dhcp_leases_path != next.rules.dhcp_leases_path ||
+         cur.admin != next.admin;
 }
 
 [[nodiscard]] bool preserve_admin_secrets(const AdminConfig &cur, AdminConfig &next) {

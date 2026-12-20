@@ -53,6 +53,12 @@ servers = [
 #     "9.9.9.9:53",
 #     "1.1.1.1:53",
 # ]
+# EDNS Client Subnet (RFC 7871 Option 8) forwarding with subnet-aware cache keying:
+edns_client_subnet = false
+ecs_ipv4_prefix = 24       # 0..32 bits
+ecs_ipv6_prefix = 56       # 0..128 bits
+# Optional public IP override for clients on private/NATted LANs (empty = omit ECS for private IPs):
+# ecs_custom_ip = "203.0.113.10"
 
 [[upstreams.conditional]]
 domain = "lan"

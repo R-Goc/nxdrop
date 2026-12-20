@@ -605,8 +605,324 @@ struct EncodedSvcParam {
       Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "unsupported rrtype in dnsrewrite"});
 }
 
+[[nodiscard]] bool is_public_ipv4_octets(std::uint8_t b0, std::uint8_t b1) noexcept {
+  if (b0 == 0 || b0 == 10 || b0 == 127 || b0 >= 224) {
+    return false;
+  }
+  if (b0 == 100 && (b1 & 0xC0U) == 64U) {
+    return false;
+  }
+  if (b0 == 169 && b1 == 254) {
+    return false;
+  }
+  if (b0 == 172 && (b1 & 0xF0U) == 16U) {
+    return false;
+  }
+  if (b0 == 192 && b1 == 168) {
+    return false;
+  }
+  return true;
+}
+
+[[nodiscard]] bool is_v4_mapped_v6(const std::array<std::uint8_t, 16> &ip_bytes) noexcept {
+  for (std::size_t i = 0; i < 10; ++i) {
+    if (ip_bytes[i] != 0) {
+      return false;
+    }
+  }
+  return ip_bytes[10] == 0xFFU && ip_bytes[11] == 0xFFU;
+}
+
+[[nodiscard]] bool is_all_zero_v6(const std::array<std::uint8_t, 16> &ip_bytes) noexcept {
+  return std::ranges::all_of(ip_bytes, [](std::uint8_t b) noexcept { return b == 0; });
+}
+
+[[nodiscard]] bool is_loopback_v6(const std::array<std::uint8_t, 16> &ip_bytes) noexcept {
+  for (std::size_t i = 0; i < 15; ++i) {
+    if (ip_bytes[i] != 0) {
+      return false;
+    }
+  }
+  return ip_bytes[15] == 1;
+}
+
+[[nodiscard]] constexpr std::size_t ecs_addr_byte_len(std::uint8_t prefix_len) noexcept {
+  return (static_cast<std::size_t>(prefix_len) + 7U) / 8U;
+}
+
+void mask_ecs_addr(std::array<std::uint8_t, 16> &addr, std::size_t max_bytes, std::uint8_t prefix_len) noexcept {
+  const std::size_t full_bytes = static_cast<std::size_t>(prefix_len) / 8U;
+  const auto rem_bits = static_cast<std::uint8_t>(prefix_len % 8U);
+  std::size_t zero_from = full_bytes;
+  if (rem_bits > 0 && full_bytes < max_bytes) {
+    const auto mask = static_cast<std::uint8_t>((0xFFU << (8U - rem_bits)) & 0xFFU);
+    addr[full_bytes] = static_cast<std::uint8_t>(addr[full_bytes] & mask);
+    zero_from = full_bytes + 1U;
+  }
+  for (std::size_t i = zero_from; i < addr.size(); ++i) {
+    addr[i] = 0;
+  }
+}
+
+[[nodiscard]] std::uint8_t ecs_max_prefix(std::uint16_t family) noexcept {
+  return (family == kEdnsFamilyIpv6) ? std::uint8_t{128} : std::uint8_t{32};
+}
+
+[[nodiscard]] Status find_opt_rr_validated(std::span<const std::byte> wire, DnsHeader &hdr,
+                                           std::optional<ParsedRrHeader> &opt_out) noexcept {
+  if (const auto st = parse_dns_header(wire, hdr); !st) {
+    return st;
+  }
+  std::size_t offset = kDnsHeaderSize;
+  if (const auto st = skip_questions(wire, hdr.qdcount, offset); !st) {
+    return st;
+  }
+  const auto skip_count = static_cast<std::uint32_t>(hdr.ancount) + static_cast<std::uint32_t>(hdr.nscount);
+  for (std::uint32_t i = 0; i < skip_count; ++i) {
+    ParsedRrHeader rr{};
+    if (const auto st = parse_rr_header(wire, offset, rr); !st) {
+      return st;
+    }
+    offset = rr.next_offset;
+  }
+  opt_out.reset();
+  for (std::uint16_t i = 0; i < hdr.arcount; ++i) {
+    ParsedRrHeader rr{};
+    if (const auto st = parse_rr_header(wire, offset, rr); !st) {
+      return st;
+    }
+    if (rr.type == kDnsTypeOpt && !opt_out.has_value()) {
+      opt_out = rr;
+    }
+    offset = rr.next_offset;
+  }
+  return {};
+}
+
+void append_ecs_option_bytes(const EcsSubnet &ecs, std::vector<std::byte> &out) {
+  const std::size_t addr_len = ecs_addr_byte_len(ecs.source_prefix_len);
+  const auto opt_len = static_cast<std::uint16_t>(4U + addr_len);
+  const std::size_t base = out.size();
+  out.resize(base + 4U + opt_len);
+  const std::span<std::byte> dst(out.data() + base, 4U + opt_len);
+  write_u16_be(dst, 0, kEdnsOptionEcs);
+  write_u16_be(dst, 2, opt_len);
+  write_u16_be(dst, 4, ecs.family);
+  dst[6] = static_cast<std::byte>(ecs.source_prefix_len);
+  dst[7] = static_cast<std::byte>(ecs.scope_prefix_len);
+  if (addr_len > 0) {
+    std::array<std::uint8_t, 16> masked = ecs.addr;
+    mask_ecs_addr(masked, (ecs.family == kEdnsFamilyIpv6) ? 16U : 4U, ecs.source_prefix_len);
+    std::memcpy(dst.data() + 8, masked.data(), addr_len);
+  }
+}
+
+[[nodiscard]] Status copy_opt_options_without_ecs(std::span<const std::byte> rdata, std::vector<std::byte> &out) {
+  std::size_t pos = 0;
+  while (pos < rdata.size()) {
+    if (pos + 4U > rdata.size()) {
+      return std::unexpected(
+          Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "truncated EDNS option header"});
+    }
+    const std::uint16_t code = read_u16_be(rdata, pos);
+    const std::uint16_t len = read_u16_be(rdata, pos + 2U);
+    if (pos + 4U + len > rdata.size()) {
+      return std::unexpected(
+          Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "truncated EDNS option data"});
+    }
+    if (code != kEdnsOptionEcs) {
+      const auto slice = rdata.subspan(pos, 4U + len);
+      out.insert(out.end(), slice.begin(), slice.end());
+    }
+    pos += 4U + len;
+  }
+  return {};
+}
+
+[[nodiscard]] Result<EcsSubnet> parse_ecs_option_data(std::span<const std::byte> data) noexcept {
+  if (data.size() < 4U) {
+    return std::unexpected(
+        Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "truncated ECS option payload"});
+  }
+  const std::uint16_t family = read_u16_be(data, 0);
+  if (family != kEdnsFamilyIpv4 && family != kEdnsFamilyIpv6) {
+    return std::unexpected(
+        Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "unsupported ECS address family"});
+  }
+  const std::uint8_t src_prefix = u8_at(data, 2);
+  const std::uint8_t scope_prefix = u8_at(data, 3);
+  const std::uint8_t max_prefix = ecs_max_prefix(family);
+  if (src_prefix > max_prefix || scope_prefix > max_prefix) {
+    return std::unexpected(
+        Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "ECS prefix length out of range"});
+  }
+  const std::size_t addr_len = ecs_addr_byte_len(src_prefix);
+  if (data.size() != 4U + addr_len) {
+    return std::unexpected(
+        Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "ECS option address length mismatch"});
+  }
+  EcsSubnet ecs{};
+  ecs.family = family;
+  ecs.source_prefix_len = src_prefix;
+  ecs.scope_prefix_len = scope_prefix;
+  if (addr_len > 0) {
+    std::memcpy(ecs.addr.data(), data.data() + 4U, addr_len);
+  }
+  mask_ecs_addr(ecs.addr, (family == kEdnsFamilyIpv6) ? 16U : 4U, src_prefix);
+  return ecs;
+}
+
 } // namespace NXDROP_TU
 } // namespace
+
+std::uint64_t EcsSubnet::cache_key_hash() const noexcept {
+  if (!valid()) {
+    return 0;
+  }
+  std::uint64_t h = 14695981039346656037ULL;
+  const auto mix = [&h](std::uint8_t b) noexcept {
+    h ^= static_cast<std::uint64_t>(b);
+    h *= 1099511628211ULL;
+  };
+  mix(static_cast<std::uint8_t>(family >> 8U));
+  mix(static_cast<std::uint8_t>(family & 0xFFU));
+  mix(source_prefix_len);
+  const std::size_t addr_len = (family == kEdnsFamilyIpv6) ? 16U : 4U;
+  std::array<std::uint8_t, 16> masked = addr;
+  NXDROP_TU::mask_ecs_addr(masked, addr_len, source_prefix_len);
+  for (std::size_t i = 0; i < addr_len; ++i) {
+    mix(masked[i]);
+  }
+  return (h == 0) ? 1ULL : h;
+}
+
+bool is_public_routable_ip(const std::array<std::uint8_t, 16> &ip_bytes, bool is_v6) noexcept {
+  if (!is_v6) {
+    return NXDROP_TU::is_public_ipv4_octets(ip_bytes[0], ip_bytes[1]);
+  }
+  if (NXDROP_TU::is_all_zero_v6(ip_bytes) || NXDROP_TU::is_loopback_v6(ip_bytes)) {
+    return false;
+  }
+  if (NXDROP_TU::is_v4_mapped_v6(ip_bytes)) {
+    return NXDROP_TU::is_public_ipv4_octets(ip_bytes[12], ip_bytes[13]);
+  }
+  if ((ip_bytes[0] & 0xFEU) == 0xFCU) {
+    return false;
+  }
+  if (ip_bytes[0] == 0xFEU && (ip_bytes[1] & 0xC0U) == 0x80U) {
+    return false;
+  }
+  return ip_bytes[0] != 0xFFU;
+}
+
+EcsSubnet make_ecs_subnet(const std::array<std::uint8_t, 16> &ip_bytes, bool is_v6, std::uint8_t prefix_len) noexcept {
+  const std::uint8_t max_prefix = is_v6 ? std::uint8_t{128} : std::uint8_t{32};
+  const std::uint8_t clamped = std::min(prefix_len, max_prefix);
+  const std::size_t max_bytes = is_v6 ? 16U : 4U;
+
+  EcsSubnet ecs{};
+  ecs.family = is_v6 ? kEdnsFamilyIpv6 : kEdnsFamilyIpv4;
+  ecs.source_prefix_len = clamped;
+  ecs.scope_prefix_len = 0;
+  std::memcpy(ecs.addr.data(), ip_bytes.data(), max_bytes);
+  NXDROP_TU::mask_ecs_addr(ecs.addr, max_bytes, clamped);
+  return ecs;
+}
+
+Status attach_edns_client_subnet(std::span<const std::byte> query_wire, const EcsSubnet &ecs,
+                                 std::vector<std::byte> &out) {
+  if (!ecs.valid() || ecs.source_prefix_len > NXDROP_TU::ecs_max_prefix(ecs.family)) {
+    return std::unexpected(
+        Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "invalid EcsSubnet for ECS attach"});
+  }
+
+  DnsHeader hdr{};
+  std::optional<NXDROP_TU::ParsedRrHeader> opt_rr;
+  if (const auto st = NXDROP_TU::find_opt_rr_validated(query_wire, hdr, opt_rr); !st) {
+    return st;
+  }
+
+  out.clear();
+  const std::size_t ecs_opt_size = 8U + NXDROP_TU::ecs_addr_byte_len(ecs.source_prefix_len);
+
+  if (!opt_rr.has_value()) {
+    if (hdr.arcount == 65535U) {
+      return std::unexpected(
+          Error{.code = ErrorCode::ResourceExhausted, .sys_errno = 0, .message = "DNS ARCOUNT overflow"});
+    }
+    out.reserve(query_wire.size() + 11U + ecs_opt_size);
+    out.insert(out.end(), query_wire.begin(), query_wire.end());
+    NXDROP_TU::write_u16_be(out, 10, static_cast<std::uint16_t>(hdr.arcount + 1U));
+
+    const std::size_t opt_off = out.size();
+    out.resize(opt_off + 11U);
+    out[opt_off] = std::byte{0}; // root owner
+    const std::span<std::byte> opt_hdr(out.data() + opt_off + 1U, 10U);
+    NXDROP_TU::write_u16_be(opt_hdr, 0, kDnsTypeOpt);
+    NXDROP_TU::write_u16_be(opt_hdr, 2, kDefaultEdnsUdpSize);
+    NXDROP_TU::write_u32_be(opt_hdr, 4, 0U);
+    NXDROP_TU::write_u16_be(opt_hdr, 8, static_cast<std::uint16_t>(ecs_opt_size));
+    NXDROP_TU::append_ecs_option_bytes(ecs, out);
+    return {};
+  }
+
+  out.reserve(query_wire.size() + ecs_opt_size);
+  out.insert(out.end(), query_wire.begin(), query_wire.begin() + static_cast<std::ptrdiff_t>(opt_rr->rdata_offset));
+
+  const std::size_t new_rdata_start = out.size();
+  const auto existing_rdata = query_wire.subspan(opt_rr->rdata_offset, opt_rr->rdlength);
+  if (const auto st = NXDROP_TU::copy_opt_options_without_ecs(existing_rdata, out); !st) {
+    return st;
+  }
+  NXDROP_TU::append_ecs_option_bytes(ecs, out);
+
+  const std::size_t new_rdlen = out.size() - new_rdata_start;
+  if (new_rdlen > 65535U) {
+    return std::unexpected(
+        Error{.code = ErrorCode::ResourceExhausted, .sys_errno = 0, .message = "EDNS OPT RDATA exceeds 65535 bytes"});
+  }
+  NXDROP_TU::write_u16_be(out, opt_rr->rdata_offset - 2U, static_cast<std::uint16_t>(new_rdlen));
+
+  if (opt_rr->next_offset < query_wire.size()) {
+    out.insert(out.end(), query_wire.begin() + static_cast<std::ptrdiff_t>(opt_rr->next_offset), query_wire.end());
+  }
+  return {};
+}
+
+Result<std::optional<EcsSubnet>> extract_edns_client_subnet(std::span<const std::byte> wire) noexcept {
+  DnsHeader hdr{};
+  std::optional<NXDROP_TU::ParsedRrHeader> opt_rr;
+  if (const auto st = NXDROP_TU::find_opt_rr_validated(wire, hdr, opt_rr); !st) {
+    return std::unexpected(st.error());
+  }
+  if (!opt_rr.has_value()) {
+    return std::optional<EcsSubnet>{std::nullopt};
+  }
+
+  const auto rdata = wire.subspan(opt_rr->rdata_offset, opt_rr->rdlength);
+  std::size_t pos = 0;
+  while (pos < rdata.size()) {
+    if (pos + 4U > rdata.size()) {
+      return std::unexpected(
+          Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "truncated EDNS option header"});
+    }
+    const std::uint16_t code = NXDROP_TU::read_u16_be(rdata, pos);
+    const std::uint16_t len = NXDROP_TU::read_u16_be(rdata, pos + 2U);
+    if (pos + 4U + len > rdata.size()) {
+      return std::unexpected(
+          Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "truncated EDNS option data"});
+    }
+    if (code == kEdnsOptionEcs) {
+      const auto ecs = NXDROP_TU::parse_ecs_option_data(rdata.subspan(pos + 4U, len));
+      if (!ecs) {
+        return std::unexpected(ecs.error());
+      }
+      return std::optional<EcsSubnet>{*ecs};
+    }
+    pos += 4U + len;
+  }
+  return std::optional<EcsSubnet>{std::nullopt};
+}
 
 Status parse_dns_header(std::span<const std::byte> wire, DnsHeader &out) noexcept {
   if (wire.size() < kDnsHeaderSize) {

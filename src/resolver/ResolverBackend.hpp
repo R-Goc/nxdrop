@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <dns/DnsMessage.hpp>
+#include <rules/ClientMatcher.hpp>
 #include <span>
 #include <vector>
 
@@ -15,6 +16,7 @@ struct DnsQueryView {
   std::uint16_t client_port{0};
   bool is_tcp{false};
   bool bypass_cache{false};
+  IpAddr client_ip{};
 };
 
 struct DnsResponse {
@@ -37,7 +39,7 @@ struct ResolverBackend {
   void (*destroy)(void *ctx) = nullptr;
   void *ctx = nullptr;
   const char *name = nullptr;
-  Result<CachedResolveResult> (*try_resolve_cached)(void *ctx, const DnsQuestion &question,
+  Result<CachedResolveResult> (*try_resolve_cached)(void *ctx, const DnsQuestion &question, const IpAddr &client_ip,
                                                     std::span<std::byte> out_buf) = nullptr;
 };
 

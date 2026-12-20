@@ -48,7 +48,28 @@ inline constexpr std::uint16_t kDnsRcodeNotImp = 4;
 inline constexpr std::uint16_t kDnsRcodeRefused = 5;
 
 inline constexpr std::uint32_t kEdnsDoBit = 0x00008000U;
+inline constexpr std::uint16_t kEdnsOptionEcs = 8;
+inline constexpr std::uint16_t kEdnsFamilyIpv4 = 1;
+inline constexpr std::uint16_t kEdnsFamilyIpv6 = 2;
+inline constexpr std::uint16_t kDefaultEdnsUdpSize = 4096;
 inline constexpr std::uint32_t kDefaultBlockedTtl = 60;
+
+struct EcsSubnet {
+  std::uint16_t family{0};
+  std::uint8_t source_prefix_len{0};
+  std::uint8_t scope_prefix_len{0};
+  std::array<std::uint8_t, 16> addr{};
+
+  [[nodiscard]] constexpr bool valid() const noexcept { return family == kEdnsFamilyIpv4 || family == kEdnsFamilyIpv6; }
+  [[nodiscard]] std::uint64_t cache_key_hash() const noexcept;
+
+  constexpr bool operator==(const EcsSubnet &) const = default;
+};
+
+[[nodiscard]] bool is_public_routable_ip(const std::array<std::uint8_t, 16> &ip_bytes, bool is_v6) noexcept;
+
+[[nodiscard]] EcsSubnet make_ecs_subnet(const std::array<std::uint8_t, 16> &ip_bytes, bool is_v6,
+                                        std::uint8_t prefix_len) noexcept;
 
 enum class BlockMode : std::uint8_t {
   NullIp = 0,
@@ -125,5 +146,10 @@ struct DnsQuestion {
 [[nodiscard]] Status extract_cname_targets(std::span<const std::byte> response_wire, std::vector<std::string> &out);
 
 [[nodiscard]] Status extract_answer_ips(std::span<const std::byte> response_wire, std::vector<std::string> &out);
+
+[[nodiscard]] Status attach_edns_client_subnet(std::span<const std::byte> query_wire, const EcsSubnet &ecs,
+                                               std::vector<std::byte> &out);
+
+[[nodiscard]] Result<std::optional<EcsSubnet>> extract_edns_client_subnet(std::span<const std::byte> wire) noexcept;
 
 } // namespace nxdrop

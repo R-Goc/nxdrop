@@ -1373,6 +1373,18 @@
     if (u.bootstrap && u.bootstrap.length) {
       lines.push('bootstrap = ' + tomlStrArray(u.bootstrap));
     }
+    lines.push('edns_client_subnet = ' + (u.edns_client_subnet ? 'true' : 'false'));
+    const ecsV4 = (u.ecs_ipv4_prefix === undefined || u.ecs_ipv4_prefix === null)
+      ? 24
+      : Math.max(0, Math.min(32, Number(u.ecs_ipv4_prefix)));
+    const ecsV6 = (u.ecs_ipv6_prefix === undefined || u.ecs_ipv6_prefix === null)
+      ? 56
+      : Math.max(0, Math.min(128, Number(u.ecs_ipv6_prefix)));
+    lines.push('ecs_ipv4_prefix = ' + ecsV4);
+    lines.push('ecs_ipv6_prefix = ' + ecsV6);
+    if (u.ecs_custom_ip) {
+      lines.push('ecs_custom_ip = ' + tomlQuote(u.ecs_custom_ip));
+    }
     (u.conditional || []).forEach((c) => {
       if (!c.domain) return;
       lines.push('');
@@ -1573,6 +1585,10 @@
     $('cfg_up_timeout').value = u.timeout_ms ?? 2000;
     $('cfg_up_fallbacks').value = (u.fallbacks || []).join(', ');
     $('cfg_up_bootstrap').value = (u.bootstrap || []).join(', ');
+    $('cfg_up_ecs_enabled').checked = Boolean(u.edns_client_subnet);
+    $('cfg_up_ecs_ipv4_prefix').value = u.ecs_ipv4_prefix ?? 24;
+    $('cfg_up_ecs_ipv6_prefix').value = u.ecs_ipv6_prefix ?? 56;
+    $('cfg_up_ecs_custom_ip').value = u.ecs_custom_ip || '';
     $('cfgUpstreamsList').innerHTML = '';
     (u.servers || []).forEach((srv) => addUpstreamRow(srv));
     $('cfgCondList').innerHTML = '';
@@ -1692,7 +1708,15 @@
         servers: upServers,
         fallbacks: splitCsv($('cfg_up_fallbacks').value),
         bootstrap: splitCsv($('cfg_up_bootstrap').value),
-        conditional
+        conditional,
+        edns_client_subnet: $('cfg_up_ecs_enabled').checked,
+        ecs_ipv4_prefix: $('cfg_up_ecs_ipv4_prefix').value === ''
+          ? 24
+          : Math.max(0, Math.min(32, Number($('cfg_up_ecs_ipv4_prefix').value))),
+        ecs_ipv6_prefix: $('cfg_up_ecs_ipv6_prefix').value === ''
+          ? 56
+          : Math.max(0, Math.min(128, Number($('cfg_up_ecs_ipv6_prefix').value))),
+        ecs_custom_ip: $('cfg_up_ecs_custom_ip').value.trim()
       },
       cache: {
         shard_count: Number($('cfg_cache_shards').value || 16),

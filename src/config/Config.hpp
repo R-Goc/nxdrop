@@ -46,6 +46,10 @@ struct UpstreamsConfig {
   std::vector<UpstreamEndpoint> fallbacks;
   std::vector<std::string> bootstrap;
   std::vector<ConditionalRule> conditional;
+  bool edns_client_subnet{false};
+  std::uint8_t ecs_ipv4_prefix{24};
+  std::uint8_t ecs_ipv6_prefix{56};
+  std::string ecs_custom_ip;
 };
 
 struct FilterListConfig {

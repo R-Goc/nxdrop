@@ -5,6 +5,7 @@
 #include <dns/DnsCache.hpp>
 #include <memory>
 #include <resolver/ResolverBackend.hpp>
+#include <rules/ClientMatcher.hpp>
 #include <string>
 #include <transport/ConnectionPool.hpp>
 #include <transport/UpstreamEndpoint.hpp>
@@ -42,6 +43,10 @@ struct ForwardingResolverConfig {
   ConnectionPoolConfig connection_pool_config{};
   std::vector<UpstreamEndpoint> fallbacks{};   // NOLINT(readability-redundant-member-init)
   std::vector<SocketAddr> bootstrap_servers{}; // NOLINT(readability-redundant-member-init)
+  bool edns_client_subnet{false};
+  std::uint8_t ecs_ipv4_prefix{24};
+  std::uint8_t ecs_ipv6_prefix{56};
+  IpAddr ecs_custom_ip{};
 };
 
 class ForwardingResolver {
@@ -64,7 +69,7 @@ public:
   [[nodiscard]] std::size_t cache_size() const noexcept;
   std::size_t clear_cache() noexcept;
 
-  [[nodiscard]] Result<CachedResolveResult> try_resolve_cached(const DnsQuestion &question,
+  [[nodiscard]] Result<CachedResolveResult> try_resolve_cached(const DnsQuestion &question, const IpAddr &client_ip,
                                                                std::span<std::byte> out_buf);
   [[nodiscard]] Task<Result<DnsResponse>> resolve(DnsQueryView query);
 

@@ -162,6 +162,10 @@ struct ForwardingResolver::Impl {
   DnsCache cache;
   ConnectionPool conn_pool;
   std::atomic<std::uint8_t> policy{static_cast<std::uint8_t>(UpstreamPolicy::Fastest)};
+  bool edns_client_subnet{false};
+  std::uint8_t ecs_ipv4_prefix{24};
+  std::uint8_t ecs_ipv6_prefix{56};
+  IpAddr ecs_custom_ip{};
   std::mutex race_threads_mu;
   std::vector<std::thread> race_threads;
 
@@ -169,7 +173,9 @@ struct ForwardingResolver::Impl {
       : default_pool(std::make_unique<NXDROP_TU::UpstreamPool>(cfg.upstreams)),
         fallback_pool(cfg.fallbacks.empty() ? nullptr : std::make_unique<NXDROP_TU::UpstreamPool>(cfg.fallbacks)),
         upstream_timeout_ms(cfg.upstream_timeout_ms), cache(cfg.cache_config),
-        conn_pool(NXDROP_TU::make_pool_config(cfg)), policy(static_cast<std::uint8_t>(cfg.policy)) {
+        conn_pool(NXDROP_TU::make_pool_config(cfg)), policy(static_cast<std::uint8_t>(cfg.policy)),
+        edns_client_subnet(cfg.edns_client_subnet), ecs_ipv4_prefix(cfg.ecs_ipv4_prefix),
+        ecs_ipv6_prefix(cfg.ecs_ipv6_prefix), ecs_custom_ip(cfg.ecs_custom_ip) {
     conditional_rules.reserve(cfg.conditional_rules.size());
     for (const ConditionalRule &rule : cfg.conditional_rules) {
       conditional_rules.push_back(NXDROP_TU::CompiledConditionalRule{
@@ -193,6 +199,23 @@ struct ForwardingResolver::Impl {
         t.join();
       }
     }
+  }
+
+  [[nodiscard]] std::optional<EcsSubnet> compute_ecs(const IpAddr &client_ip) const noexcept {
+    if (!edns_client_subnet) {
+      return std::nullopt;
+    }
+    IpAddr effective{};
+    if (client_ip.valid() && is_public_routable_ip(client_ip.bytes, client_ip.family == IpFamily::V6)) {
+      effective = client_ip;
+    } else if (ecs_custom_ip.valid()) {
+      effective = ecs_custom_ip;
+    } else {
+      return std::nullopt;
+    }
+    const bool is_v6 = (effective.family == IpFamily::V6);
+    const std::uint8_t prefix = is_v6 ? ecs_ipv6_prefix : ecs_ipv4_prefix;
+    return make_ecs_subnet(effective.bytes, is_v6, prefix);
   }
 
   [[nodiscard]] NXDROP_TU::UpstreamPool &select_pool(std::string_view qname) const noexcept {
@@ -341,6 +364,14 @@ Result<std::unique_ptr<ForwardingResolver>> ForwardingResolver::create(const For
           Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "invalid bootstrap server address"});
     }
   }
+  if (config.ecs_ipv4_prefix > 32) {
+    return std::unexpected(
+        Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "ecs_ipv4_prefix must be in range 0..32"});
+  }
+  if (config.ecs_ipv6_prefix > 128) {
+    return std::unexpected(Error{
+        .code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "ecs_ipv6_prefix must be in range 0..128"});
+  }
 
   auto impl = std::make_unique<Impl>(config);
   return std::unique_ptr<ForwardingResolver>(new ForwardingResolver(std::move(impl)));
@@ -378,13 +409,15 @@ std::vector<UpstreamHealthSnapshot> ForwardingResolver::upstream_health() const 
   return out;
 }
 
-Result<CachedResolveResult> ForwardingResolver::try_resolve_cached(const DnsQuestion &question,
+Result<CachedResolveResult> ForwardingResolver::try_resolve_cached(const DnsQuestion &question, const IpAddr &client_ip,
                                                                    std::span<std::byte> out_buf) {
+  const auto ecs = impl_->compute_ecs(client_ip);
   const DnsCacheKeyView cache_key{
       .qname = question.qname(),
       .qtype = question.qtype,
       .qclass = question.qclass,
       .dnssec_ok = question.dnssec_ok,
+      .ecs_hash = ecs.has_value() ? ecs->cache_key_hash() : 0U,
   };
 
   const auto lookup_res = impl_->cache.lookup(cache_key, DnsCache::Clock::now(), out_buf, question.id);
@@ -405,11 +438,13 @@ Task<Result<DnsResponse>> ForwardingResolver::resolve(DnsQueryView query) {
     co_return std::unexpected(st.error());
   }
 
+  const auto ecs = impl_->compute_ecs(query.client_ip);
   const DnsCacheKeyView cache_key{
       .qname = question.qname(),
       .qtype = question.qtype,
       .qclass = question.qclass,
       .dnssec_ok = question.dnssec_ok,
+      .ecs_hash = ecs.has_value() ? ecs->cache_key_hash() : 0U,
   };
 
   if (!query.bypass_cache) {
@@ -429,12 +464,21 @@ Task<Result<DnsResponse>> ForwardingResolver::resolve(DnsQueryView query) {
     }
   }
 
+  std::vector<std::byte> ecs_wire;
+  std::span<const std::byte> upstream_wire = query.wire;
+  if (ecs.has_value()) {
+    if (const auto st = attach_edns_client_subnet(query.wire, *ecs, ecs_wire); !st) {
+      co_return std::unexpected(st.error());
+    }
+    upstream_wire = ecs_wire;
+  }
+
   NXDROP_TU::UpstreamPool &pool = impl_->select_pool(question.qname());
   const UpstreamPolicy active_policy = policy();
 
-  Result<std::vector<std::byte>> upstream_res = impl_->query_pool(pool, active_policy, query.wire, question.id);
+  Result<std::vector<std::byte>> upstream_res = impl_->query_pool(pool, active_policy, upstream_wire, question.id);
   if (!upstream_res && impl_->fallback_pool != nullptr) {
-    upstream_res = impl_->query_pool(*impl_->fallback_pool, active_policy, query.wire, question.id);
+    upstream_res = impl_->query_pool(*impl_->fallback_pool, active_policy, upstream_wire, question.id);
   }
 
   if (!upstream_res) {
@@ -465,9 +509,9 @@ Task<Result<DnsResponse>> forwarding_resolve_trampoline(void *raw_ctx, DnsQueryV
 }
 
 Result<CachedResolveResult> forwarding_try_cached_trampoline(void *raw_ctx, const DnsQuestion &question,
-                                                             std::span<std::byte> out_buf) {
+                                                             const IpAddr &client_ip, std::span<std::byte> out_buf) {
   auto *resolver = static_cast<ForwardingResolver *>(raw_ctx);
-  return resolver->try_resolve_cached(question, out_buf);
+  return resolver->try_resolve_cached(question, client_ip, out_buf);
 }
 
 void forwarding_destroy_trampoline(void *raw_ctx) { delete static_cast<ForwardingResolver *>(raw_ctx); }

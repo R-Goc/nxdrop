@@ -3525,3 +3525,49 @@ TEST_CASE("AdminServer rejects invalid custom rules with 400 and resolves Client
 
   admin.stop();
 }
+
+TEST_CASE("Config upstreams ECS fields round-trip TOML/JSON and validate bounds", "[config][ecs]") {
+  constexpr std::string_view kToml = R"(
+[upstreams]
+policy = "fastest"
+servers = ["udp://1.1.1.1:53"]
+edns_client_subnet = true
+ecs_ipv4_prefix = 20
+ecs_ipv6_prefix = 48
+ecs_custom_ip = "203.0.113.10"
+)";
+
+  const auto cfg = nxdrop::load_config_from_string(kToml);
+  REQUIRE(cfg.has_value());
+  CHECK(cfg->upstreams.edns_client_subnet);
+  CHECK(cfg->upstreams.ecs_ipv4_prefix == 20);
+  CHECK(cfg->upstreams.ecs_ipv6_prefix == 48);
+  CHECK(cfg->upstreams.ecs_custom_ip == "203.0.113.10");
+
+  const std::string emitted = nxdrop::serialize_config_to_toml(*cfg);
+  const auto rt = nxdrop::load_config_from_string(emitted);
+  REQUIRE(rt.has_value());
+  CHECK(rt->upstreams.edns_client_subnet);
+  CHECK(rt->upstreams.ecs_ipv4_prefix == 20);
+  CHECK(rt->upstreams.ecs_ipv6_prefix == 48);
+  CHECK(rt->upstreams.ecs_custom_ip == "203.0.113.10");
+
+  const std::string json = nxdrop::format_config_json(*cfg, "/etc/nxdrop/config.toml", true);
+  CHECK(json.contains(R"("edns_client_subnet":true)"));
+  CHECK(json.contains(R"("ecs_ipv4_prefix":20)"));
+  CHECK(json.contains(R"("ecs_ipv6_prefix":48)"));
+  CHECK(json.contains(R"("ecs_custom_ip":"203.0.113.10")"));
+
+  CHECK_FALSE(nxdrop::load_config_from_string("[upstreams]\nservers = [\"udp://1.1.1.1:53\"]\necs_ipv4_prefix = 33\n")
+                  .has_value());
+  CHECK_FALSE(nxdrop::load_config_from_string("[upstreams]\nservers = [\"udp://1.1.1.1:53\"]\necs_ipv4_prefix = -1\n")
+                  .has_value());
+  CHECK_FALSE(nxdrop::load_config_from_string("[upstreams]\nservers = [\"udp://1.1.1.1:53\"]\necs_ipv6_prefix = 129\n")
+                  .has_value());
+  CHECK_FALSE(
+      nxdrop::load_config_from_string("[upstreams]\nservers = [\"udp://1.1.1.1:53\"]\necs_custom_ip = \"not-an-ip\"\n")
+          .has_value());
+  CHECK(nxdrop::load_config_from_string(
+            "[upstreams]\nservers = [\"udp://1.1.1.1:53\"]\necs_custom_ip = \"2001:db8::10\"\n")
+            .has_value());
+}

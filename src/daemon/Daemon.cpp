@@ -207,6 +207,11 @@ Status validate_daemon_config(const NxdropConfig &cfg) {
     return std::unexpected(
         Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "upstreams.servers must not be empty"});
   }
+  if (!cfg.upstreams.ecs_custom_ip.empty()) {
+    if (const auto ip = IpAddr::parse(cfg.upstreams.ecs_custom_ip); !ip) {
+      return std::unexpected(ip.error());
+    }
+  }
   ClientRegistry test_reg;
   if (const auto st = NXDROP_TU::populate_clients(cfg, test_reg); !st) {
     return std::unexpected(st.error());
@@ -252,6 +257,17 @@ int run_daemon(const NxdropConfig &cfg, const std::string &config_path, DaemonSi
     bootstrap_addrs.push_back(*addr);
   }
 
+  IpAddr ecs_custom_ip{};
+  if (!cfg.upstreams.ecs_custom_ip.empty()) {
+    auto ip_res = IpAddr::parse(cfg.upstreams.ecs_custom_ip);
+    if (!ip_res) {
+      std::println(stderr, "nxdrop: invalid upstreams.ecs_custom_ip '{}': {}", cfg.upstreams.ecs_custom_ip,
+                   ip_res.error().message);
+      return 1;
+    }
+    ecs_custom_ip = *ip_res;
+  }
+
   const ForwardingResolverConfig resolver_cfg{
       .upstreams = cfg.upstreams.servers,
       .upstream_timeout_ms = cfg.upstreams.timeout_ms,
@@ -260,6 +276,10 @@ int run_daemon(const NxdropConfig &cfg, const std::string &config_path, DaemonSi
       .conditional_rules = cfg.upstreams.conditional,
       .fallbacks = cfg.upstreams.fallbacks,
       .bootstrap_servers = std::move(bootstrap_addrs),
+      .edns_client_subnet = cfg.upstreams.edns_client_subnet,
+      .ecs_ipv4_prefix = cfg.upstreams.ecs_ipv4_prefix,
+      .ecs_ipv6_prefix = cfg.upstreams.ecs_ipv6_prefix,
+      .ecs_custom_ip = ecs_custom_ip,
   };
   auto resolver_res = ForwardingResolver::create(resolver_cfg);
   if (!resolver_res) {
