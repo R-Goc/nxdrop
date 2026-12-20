@@ -106,6 +106,7 @@ void ConfigManager::persist_rules_snapshot() {
     current_.rules.blocked_services = ov.blocked_services;
     current_.rules.safe_search_enabled = ov.safe_search_enabled;
     current_.rules.safe_search_engines = ov.safe_search_engines;
+    current_.rules.service_schedules = ov.service_schedules;
   }
   if (!config_path_.empty()) {
     const std::string toml_text = serialize_config_to_toml(current_);
@@ -128,6 +129,7 @@ ConfigSnapshot ConfigManager::snapshot() const {
     cfg.rules.blocked_services = ov.blocked_services;
     cfg.rules.safe_search_enabled = ov.safe_search_enabled;
     cfg.rules.safe_search_engines = ov.safe_search_engines;
+    cfg.rules.service_schedules = ov.service_schedules;
   }
   return ConfigSnapshot{
       .config = std::move(cfg),
@@ -187,8 +189,9 @@ namespace {
     return reloaded_rules;
   }
   if (services_changed) {
-    if (const auto st = rule_manager->set_services(next.rules.blocked_services, next.rules.safe_search_enabled,
-                                                   next.rules.safe_search_engines, false);
+    if (const auto st = rule_manager->set_services_and_schedules(
+            next.rules.blocked_services, next.rules.safe_search_enabled, next.rules.safe_search_engines,
+            next.rules.service_schedules, false);
         !st) {
       return std::unexpected(st.error());
     }
@@ -245,7 +248,8 @@ Result<ConfigSaveResult> ConfigManager::save(std::string_view toml_text) {
       current_.rules.lists != next_cfg.rules.lists || current_.rules.custom_rules != next_cfg.rules.custom_rules;
   const bool services_changed = current_.rules.blocked_services != next_cfg.rules.blocked_services ||
                                 current_.rules.safe_search_enabled != next_cfg.rules.safe_search_enabled ||
-                                current_.rules.safe_search_engines != next_cfg.rules.safe_search_engines;
+                                current_.rules.safe_search_engines != next_cfg.rules.safe_search_engines ||
+                                current_.rules.service_schedules != next_cfg.rules.service_schedules;
 
   if (clients_changed && client_registry_ != nullptr) {
     client_registry_->replace_static_clients(std::move(next_client_defs));

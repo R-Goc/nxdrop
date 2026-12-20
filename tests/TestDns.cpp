@@ -1921,8 +1921,7 @@ TEST_CASE("RFC 7871 ECS subnet masking, public IP classification, and OPT RR cod
 
     const auto extracted = extract_edns_client_subnet(out);
     REQUIRE(extracted.has_value());
-    REQUIRE(extracted->has_value());
-    CHECK(**extracted == ecs);
+    CHECK(*extracted == ecs);
   }
 
   SECTION("attach_edns_client_subnet preserves existing OPT RR DO bit, UDP size, and other options") {
@@ -1950,8 +1949,7 @@ TEST_CASE("RFC 7871 ECS subnet masking, public IP classification, and OPT RR cod
 
     const auto extracted = extract_edns_client_subnet(out);
     REQUIRE(extracted.has_value());
-    REQUIRE(extracted->has_value());
-    CHECK(**extracted == ecs);
+    CHECK(*extracted == ecs);
 
     const EcsSubnet ecs_v4 = make_ecs_subnet(parse_bytes("203.0.113.55").bytes, false, 24);
     std::vector<std::byte> replaced;
@@ -1965,8 +1963,7 @@ TEST_CASE("RFC 7871 ECS subnet masking, public IP classification, and OPT RR cod
 
     const auto extracted2 = extract_edns_client_subnet(replaced);
     REQUIRE(extracted2.has_value());
-    REQUIRE(extracted2->has_value());
-    CHECK(**extracted2 == ecs_v4);
+    CHECK(*extracted2 == ecs_v4);
   }
 
   SECTION("attach_edns_client_subnet and extract_edns_client_subnet reject malformed compression pointers") {

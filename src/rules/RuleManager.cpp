@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <format>
+#include <limits>
 #include <print>
 #include <rules/ListFetcher.hpp>
 #include <rules/RuleParser.hpp>
@@ -68,6 +69,41 @@ namespace NXDROP_TU {
   return out;
 }
 
+[[nodiscard]] Status validate_service_schedules(std::span<const BlockedServiceScheduleConfig> schedules) {
+  for (const BlockedServiceScheduleConfig &sched : schedules) {
+    if (sched.service_id.empty() || find_blocked_service(sched.service_id) == nullptr) {
+      return std::unexpected(Error{.code = ErrorCode::InvalidArgument,
+                                   .sys_errno = 0,
+                                   .message = std::format("unknown blocked service id '{}'", sched.service_id)});
+    }
+    if (const auto win = parse_service_schedule_window(sched.days, sched.start, sched.end); !win) {
+      return std::unexpected(win.error());
+    }
+  }
+  return {};
+}
+
+[[nodiscard]] ListScope build_list_scope_from_tokens(std::span<const std::string> clients,
+                                                     std::span<const std::string> tags, std::string_view label) {
+  ListScope scope;
+  for (const std::string &token : clients) {
+    auto entry = parse_client_spec_entry(token);
+    if (!entry) {
+      std::println(stderr, "nxdrop: warning: ignoring invalid client scope '{}' in '{}': {}", token, label,
+                   entry.error().message);
+      continue;
+    }
+    scope.clients.push_back(std::move(*entry));
+  }
+  for (const std::string &tag : tags) {
+    const std::string_view trimmed = trim_ascii(tag);
+    if (!trimmed.empty()) {
+      scope.tags.emplace_back(trimmed);
+    }
+  }
+  return scope;
+}
+
 } // namespace NXDROP_TU
 } // namespace
 
@@ -107,11 +143,12 @@ std::string sanitize_list_filename(std::string_view name) {
 RuleManager::RuleManager(std::vector<FilterListConfig> lists, std::vector<std::string> custom_rules,
                          std::string lists_dir, std::uint32_t update_interval_secs, RuleStore *store,
                          RuleAnnotator *annotator, std::vector<std::string> blocked_services, bool safe_search_enabled,
-                         std::vector<std::string> safe_search_engines)
+                         std::vector<std::string> safe_search_engines,
+                         std::vector<BlockedServiceScheduleConfig> service_schedules)
     : lists_(std::move(lists)), custom_rules_(std::move(custom_rules)), blocked_services_(std::move(blocked_services)),
       safe_search_enabled_(safe_search_enabled), safe_search_engines_(std::move(safe_search_engines)),
-      lists_dir_(std::move(lists_dir)), update_interval_secs_(update_interval_secs), store_(store),
-      annotator_(annotator) {
+      service_schedules_(std::move(service_schedules)), lists_dir_(std::move(lists_dir)),
+      update_interval_secs_(update_interval_secs), store_(store), annotator_(annotator) {
   if (update_interval_secs_ > 0) {
     next_update_check_ms_ = NXDROP_TU::now_epoch_ms() + (static_cast<std::int64_t>(update_interval_secs_) * 1000);
   }
@@ -212,6 +249,64 @@ Status RuleManager::set_services(std::vector<std::string> blocked_services, bool
     blocked_services_ = std::move(*valid_services);
     safe_search_enabled_ = safe_search_enabled;
     safe_search_engines_ = std::move(*valid_engines);
+    if (const auto st = compile_and_publish_locked(); !st) {
+      return std::unexpected(st.error());
+    }
+    if (persist) {
+      persist_cb = on_persist_;
+    }
+  }
+  if (persist_cb) {
+    persist_cb();
+  }
+  return {};
+}
+
+Status RuleManager::set_service_schedules(std::vector<BlockedServiceScheduleConfig> service_schedules, bool persist) {
+  if (const auto st = NXDROP_TU::validate_service_schedules(service_schedules); !st) {
+    return st;
+  }
+
+  std::function<void()> persist_cb;
+  {
+    const std::scoped_lock lock(mu_);
+    service_schedules_ = std::move(service_schedules);
+    if (const auto st = compile_and_publish_locked(); !st) {
+      return std::unexpected(st.error());
+    }
+    if (persist) {
+      persist_cb = on_persist_;
+    }
+  }
+  if (persist_cb) {
+    persist_cb();
+  }
+  return {};
+}
+
+Status RuleManager::set_services_and_schedules(std::vector<std::string> blocked_services, bool safe_search_enabled,
+                                               std::vector<std::string> safe_search_engines,
+                                               std::vector<BlockedServiceScheduleConfig> service_schedules,
+                                               bool persist) {
+  auto valid_services = NXDROP_TU::validate_and_dedupe_services(std::move(blocked_services));
+  if (!valid_services) {
+    return std::unexpected(valid_services.error());
+  }
+  auto valid_engines = NXDROP_TU::validate_and_dedupe_engines(std::move(safe_search_engines));
+  if (!valid_engines) {
+    return std::unexpected(valid_engines.error());
+  }
+  if (const auto st = NXDROP_TU::validate_service_schedules(service_schedules); !st) {
+    return st;
+  }
+
+  std::function<void()> persist_cb;
+  {
+    const std::scoped_lock lock(mu_);
+    blocked_services_ = std::move(*valid_services);
+    safe_search_enabled_ = safe_search_enabled;
+    safe_search_engines_ = std::move(*valid_engines);
+    service_schedules_ = std::move(service_schedules);
     if (const auto st = compile_and_publish_locked(); !st) {
       return std::unexpected(st.error());
     }
@@ -376,6 +471,7 @@ RulesOverview RuleManager::overview_locked() const {
   out.blocked_services = blocked_services_;
   out.safe_search_enabled = safe_search_enabled_;
   out.safe_search_engines = safe_search_engines_;
+  out.service_schedules = service_schedules_;
   out.update_interval_secs = update_interval_secs_;
   out.last_update_check_ms = last_update_check_ms_;
   out.last_update_changed_ms = last_update_changed_ms_;
@@ -393,23 +489,32 @@ RulesOverview RuleManager::overview_locked() const {
 namespace {
 
 [[nodiscard]] ListScope build_list_scope_for_filter(const FilterListConfig &fl) {
-  ListScope scope;
-  for (const std::string &token : fl.clients) {
-    auto entry = parse_client_spec_entry(token);
-    if (!entry) {
-      std::println(stderr, "nxdrop: warning: ignoring invalid client scope '{}' in list '{}': {}", token, fl.name,
-                   entry.error().message);
+  return NXDROP_TU::build_list_scope_from_tokens(fl.clients, fl.tags, fl.name);
+}
+
+void compile_service_schedules(RuleCompiler &compiler, std::uint16_t base_list_idx,
+                               std::span<const BlockedServiceScheduleConfig> schedules) {
+  std::uint32_t next_idx = base_list_idx;
+  for (const BlockedServiceScheduleConfig &sched : schedules) {
+    if (next_idx >= std::numeric_limits<std::uint16_t>::max()) {
+      break;
+    }
+    const BlockedServiceInfo *svc = find_blocked_service(sched.service_id);
+    if (svc == nullptr) {
       continue;
     }
-    scope.clients.push_back(std::move(*entry));
-  }
-  for (const std::string &tag : fl.tags) {
-    const std::string_view trimmed = NXDROP_TU::trim_ascii(tag);
-    if (!trimmed.empty()) {
-      scope.tags.emplace_back(trimmed);
+    const auto win = parse_service_schedule_window(sched.days, sched.start, sched.end);
+    if (!win) {
+      continue;
+    }
+    ListScope scope = NXDROP_TU::build_list_scope_from_tokens(sched.clients, sched.tags, sched.service_id);
+    scope.schedule_windows.push_back(*win);
+    const auto sched_list_idx = static_cast<std::uint16_t>(next_idx++);
+    compiler.set_list_scope(sched_list_idx, std::move(scope));
+    for (const std::string_view rule : svc->rules) {
+      compiler.add_list(rule, sched_list_idx);
     }
   }
-  return scope;
 }
 
 void compile_safe_search_rules(RuleCompiler &compiler, std::uint16_t safe_search_list_idx,
@@ -489,6 +594,10 @@ Status RuleManager::compile_and_publish_locked() {
     if (safe_search_enabled_) {
       compile_safe_search_rules(compiler, static_cast<std::uint16_t>(custom_list_idx + 2U), blocked_services_,
                                 safe_search_engines_);
+    }
+
+    if (!service_schedules_.empty()) {
+      compile_service_schedules(compiler, static_cast<std::uint16_t>(custom_list_idx + 3U), service_schedules_);
     }
 
     const std::uint64_t next_gen = ++generation_;

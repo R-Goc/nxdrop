@@ -1,6 +1,8 @@
 #include <rules/ServiceCatalog.hpp>
 
 #include <array>
+#include <cctype>
+#include <format>
 
 namespace nxdrop {
 namespace {
@@ -145,8 +147,157 @@ constexpr std::array<SafeSearchEngineInfo, 6> kSafeSearchEngines = {{
     {.id = "yandex", .name = "Yandex", .target = "familysearch.yandex.ru", .rules = kSafeSearchYandexRules},
 }};
 
+[[nodiscard]] bool iequals_ascii(std::string_view a, std::string_view b) noexcept {
+  if (a.size() != b.size()) {
+    return false;
+  }
+  for (std::size_t i = 0; i < a.size(); ++i) {
+    if (std::tolower(static_cast<unsigned char>(a[i])) != std::tolower(static_cast<unsigned char>(b[i]))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+[[nodiscard]] std::string_view trim_ascii(std::string_view sv) noexcept {
+  while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.front())) != 0) {
+    sv.remove_prefix(1);
+  }
+  while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.back())) != 0) {
+    sv.remove_suffix(1);
+  }
+  return sv;
+}
+
+[[nodiscard]] bool is_ascii_digit(char c) noexcept { return c >= '0' && c <= '9'; }
+
+[[nodiscard]] std::uint8_t day_token_mask(std::string_view token) noexcept {
+  if (iequals_ascii(token, "sun")) {
+    return std::uint8_t{1U << 0U};
+  }
+  if (iequals_ascii(token, "mon")) {
+    return std::uint8_t{1U << 1U};
+  }
+  if (iequals_ascii(token, "tue")) {
+    return std::uint8_t{1U << 2U};
+  }
+  if (iequals_ascii(token, "wed")) {
+    return std::uint8_t{1U << 3U};
+  }
+  if (iequals_ascii(token, "thu")) {
+    return std::uint8_t{1U << 4U};
+  }
+  if (iequals_ascii(token, "fri")) {
+    return std::uint8_t{1U << 5U};
+  }
+  if (iequals_ascii(token, "sat")) {
+    return std::uint8_t{1U << 6U};
+  }
+  if (iequals_ascii(token, "weekdays")) {
+    return std::uint8_t{0x3EU};
+  }
+  if (iequals_ascii(token, "weekends")) {
+    return std::uint8_t{0x41U};
+  }
+  if (iequals_ascii(token, "all")) {
+    return std::uint8_t{0x7FU};
+  }
+  return 0U;
+}
+
 } // namespace NXDROP_TU
 } // namespace
+
+bool ServiceScheduleWindow::is_active(int wday, int minute_of_day) const noexcept {
+  if (wday < 0 || wday > 6 || minute_of_day < 0 || minute_of_day >= 1440 || days_mask == 0U) {
+    return false;
+  }
+  if (start_minute == end_minute) {
+    return false;
+  }
+  const auto min_u = static_cast<std::uint16_t>(minute_of_day);
+  const auto cur_bit = static_cast<std::uint8_t>(1U << static_cast<unsigned>(wday));
+  if (start_minute < end_minute) {
+    return (days_mask & cur_bit) != 0U && min_u >= start_minute && min_u < end_minute;
+  }
+  // Overnight wrap: start_minute..23:59 on day D, 00:00..end_minute-1 on (D + 1) % 7.
+  if (min_u >= start_minute) {
+    return (days_mask & cur_bit) != 0U;
+  }
+  if (min_u < end_minute) {
+    const auto prev_bit = static_cast<std::uint8_t>(1U << static_cast<unsigned>((wday + 6) % 7));
+    return (days_mask & prev_bit) != 0U;
+  }
+  return false;
+}
+
+std::optional<std::uint16_t> parse_schedule_time_hhmm(std::string_view text) noexcept {
+  const std::string_view s = NXDROP_TU::trim_ascii(text);
+  if (s.size() != 5U || s[2] != ':') {
+    return std::nullopt;
+  }
+  if (!NXDROP_TU::is_ascii_digit(s[0]) || !NXDROP_TU::is_ascii_digit(s[1]) || !NXDROP_TU::is_ascii_digit(s[3]) ||
+      !NXDROP_TU::is_ascii_digit(s[4])) {
+    return std::nullopt;
+  }
+  const int hour = ((s[0] - '0') * 10) + (s[1] - '0');
+  const int minute = ((s[3] - '0') * 10) + (s[4] - '0');
+  if (hour > 24 || minute > 59 || (hour == 24 && minute != 0)) {
+    return std::nullopt;
+  }
+  return static_cast<std::uint16_t>((hour * 60) + minute);
+}
+
+std::optional<std::uint8_t> parse_schedule_days(std::span<const std::string> days) noexcept {
+  if (days.empty()) {
+    return std::uint8_t{0x7FU};
+  }
+  std::uint8_t mask = 0U;
+  for (const std::string &raw : days) {
+    const std::string_view token = NXDROP_TU::trim_ascii(raw);
+    const std::uint8_t bit = NXDROP_TU::day_token_mask(token);
+    if (bit == 0U) {
+      return std::nullopt;
+    }
+    mask |= bit;
+  }
+  return mask;
+}
+
+std::string format_schedule_time_hhmm(std::uint16_t minute) {
+  const std::uint16_t clamped = (minute > 1440U) ? std::uint16_t{1440U} : minute;
+  return std::format("{:02d}:{:02d}", clamped / 60U, clamped % 60U);
+}
+
+Result<ServiceScheduleWindow> parse_service_schedule_window(std::span<const std::string> days,
+                                                            std::string_view start_hhmm, std::string_view end_hhmm) {
+  const auto days_mask = parse_schedule_days(days);
+  if (!days_mask.has_value()) {
+    return std::unexpected(Error{.code = ErrorCode::InvalidArgument,
+                                 .sys_errno = 0,
+                                 .message = "invalid schedule day (expected sun..sat, weekdays, weekends, or all)"});
+  }
+  const auto start_min = parse_schedule_time_hhmm(start_hhmm);
+  if (!start_min.has_value() || *start_min >= 1440U) {
+    return std::unexpected(Error{
+        .code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "schedule start must be HH:MM in 00:00..23:59"});
+  }
+  const auto end_min = parse_schedule_time_hhmm(end_hhmm);
+  if (!end_min.has_value() || *end_min > 1440U) {
+    return std::unexpected(Error{
+        .code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "schedule end must be HH:MM in 00:00..24:00"});
+  }
+  if (*start_min == *end_min) {
+    return std::unexpected(
+        Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "schedule start and end must differ"});
+  }
+  const std::uint16_t normalized_end = (*end_min == 0U) ? std::uint16_t{1440U} : *end_min;
+  return ServiceScheduleWindow{
+      .days_mask = *days_mask,
+      .start_minute = *start_min,
+      .end_minute = normalized_end,
+  };
+}
 
 std::span<const BlockedServiceInfo> blocked_service_catalog() noexcept { return NXDROP_TU::kBlockedServices; }
 

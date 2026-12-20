@@ -958,6 +958,7 @@ TEST_CASE("AdminServer extended API: stats summary, querylog filters, rules CRUD
                 .blocked_services = {},
                 .safe_search_enabled = false,
                 .safe_search_engines = {},
+                .service_schedules = {},
             };
           },
       .on_remove_rule = [&](std::string_view rule) -> nxdrop::Status {
@@ -1345,6 +1346,7 @@ TEST_CASE("AdminServer list catalog, add/remove lists, and ETag-aware check-upda
         .blocked_services = {},
         .safe_search_enabled = false,
         .safe_search_engines = {},
+        .service_schedules = {},
         .update_interval_secs = 3600,
         .last_update_check_ms = last_check_ms,
         .last_update_changed_ms = last_changed_ms,
@@ -3220,6 +3222,143 @@ TEST_CASE("AdminServer GET and POST /api/services manage blocked services and Sa
   CHECK(cli.Post("/api/services", auth_hdr, R"({"safe_search_enabled":"yes"})", "application/json")->status == 400);
   CHECK(cli.Post("/api/services", auth_hdr, R"({"blocked_services":[123]})", "application/json")->status == 400);
   CHECK(persist_calls == 1);
+
+  admin.stop();
+}
+
+TEST_CASE("Config round-trips and validates rules.service_schedules", "[config][services][schedule]") {
+  constexpr std::string_view kToml = R"(
+[server]
+listen_udp = "127.0.0.1:5353"
+
+[rules]
+blocked_services = ["roblox"]
+
+[[rules.service_schedules]]
+service_id = "tiktok"
+days = ["mon", "tue", "wed", "thu", "fri"]
+start = "22:00"
+end = "07:00"
+clients = ["192.168.1.50"]
+tags = ["kids"]
+
+[[rules.service_schedules]]
+service_id = "youtube"
+start = "22:00"
+end = "00:00"
+)";
+
+  const auto orig = nxdrop::load_config_from_string(kToml);
+  REQUIRE(orig.has_value());
+  REQUIRE(orig->rules.service_schedules.size() == 2U);
+  CHECK(orig->rules.service_schedules[0].service_id == "tiktok");
+  CHECK(orig->rules.service_schedules[0].days == std::vector<std::string>{"mon", "tue", "wed", "thu", "fri"});
+  CHECK(orig->rules.service_schedules[0].start == "22:00");
+  CHECK(orig->rules.service_schedules[0].end == "07:00");
+  CHECK(orig->rules.service_schedules[0].clients == std::vector<std::string>{"192.168.1.50"});
+  CHECK(orig->rules.service_schedules[0].tags == std::vector<std::string>{"kids"});
+  CHECK(orig->rules.service_schedules[1].service_id == "youtube");
+  CHECK(orig->rules.service_schedules[1].days.empty());
+  CHECK(orig->rules.service_schedules[1].end == "00:00");
+
+  const std::string emitted = nxdrop::serialize_config_to_toml(*orig);
+  const auto roundtrip = nxdrop::load_config_from_string(emitted);
+  REQUIRE(roundtrip.has_value());
+  CHECK(roundtrip->rules.service_schedules == orig->rules.service_schedules);
+
+  const std::string json = nxdrop::format_config_json(*orig, "/etc/nxdrop/config.toml", true);
+  CHECK(json.contains(
+      R"("service_schedules":[{"service_id":"tiktok","days":["mon","tue","wed","thu","fri"],"start":"22:00","end":"07:00","clients":["192.168.1.50"],"tags":["kids"]})"));
+
+  // Validation errors:
+  CHECK_FALSE(nxdrop::load_config_from_string(
+                  "[[rules.service_schedules]]\nservice_id = \"no_such\"\nstart = \"09:00\"\nend = \"17:00\"\n")
+                  .has_value());
+  CHECK_FALSE(nxdrop::load_config_from_string("[[rules.service_schedules]]\nservice_id = \"tiktok\"\ndays = "
+                                              "[\"funday\"]\nstart = \"09:00\"\nend = \"17:00\"\n")
+                  .has_value());
+  CHECK_FALSE(nxdrop::load_config_from_string(
+                  "[[rules.service_schedules]]\nservice_id = \"tiktok\"\nstart = \"09:00\"\nend = \"09:00\"\n")
+                  .has_value());
+  CHECK_FALSE(nxdrop::load_config_from_string(
+                  "[[rules.service_schedules]]\nservice_id = \"tiktok\"\nstart = \"24:00\"\nend = \"07:00\"\n")
+                  .has_value());
+  CHECK_FALSE(nxdrop::load_config_from_string(
+                  "[[rules.service_schedules]]\nservice_id = \"tiktok\"\nstart = \"9:00\"\nend = \"17:00\"\n")
+                  .has_value());
+}
+
+TEST_CASE("AdminServer GET and POST /api/services manage service_schedules live and preserve backward compat",
+          "[admin][services][schedule]") {
+  nxdrop::RuleStore store;
+  nxdrop::RuleManager mgr({}, {}, "", 0, &store, nullptr);
+  REQUIRE(mgr.reload().has_value());
+
+  int persist_calls = 0;
+  mgr.set_persist_callback([&] { ++persist_calls; });
+
+  auto server_res = nxdrop::AdminServer::create(nxdrop::AdminServerConfig{
+      .listen_host = "127.0.0.1",
+      .listen_port = 0,
+      .auth_token = "sched-secret",
+      .rule_store = &store,
+      .on_get_rules = [&mgr] { return mgr.overview(); },
+      .on_set_services =
+          [&mgr](const nxdrop::ServicesState &s) {
+            return mgr.set_services_and_schedules(s.blocked_services, s.safe_search_enabled, s.safe_search_engines,
+                                                  s.service_schedules);
+          },
+  });
+  REQUIRE(server_res.has_value());
+  nxdrop::AdminServer &admin = **server_res;
+  REQUIRE(admin.start().has_value());
+
+  httplib::Client cli("127.0.0.1", admin.bound_port());
+  const httplib::Headers auth_hdr = {{"Authorization", "Bearer sched-secret"}};
+
+  const auto get1 = cli.Get("/api/services", auth_hdr);
+  REQUIRE(get1 != nullptr);
+  CHECK(get1->status == 200);
+  CHECK(get1->body.contains(R"("service_schedules":[])"));
+
+  // Add a full-day schedule (00:00..24:00) so live matching is deterministic at any wall-clock time.
+  const auto post1 = cli.Post(
+      "/api/services", auth_hdr,
+      R"({"service_schedules":[{"service_id":"tiktok","days":["all"],"start":"00:00","end":"24:00","clients":[],"tags":[]}]})",
+      "application/json");
+  REQUIRE(post1 != nullptr);
+  CHECK(post1->status == 200);
+  CHECK(post1->body.contains(
+      R"("service_schedules":[{"service_id":"tiktok","days":["all"],"start":"00:00","end":"24:00","clients":[],"tags":[]}])"));
+  CHECK(persist_calls == 1);
+
+  const auto test_sched = cli.Get("/api/rules/test?domain=www.tiktok.com&qtype=A", auth_hdr);
+  REQUIRE(test_sched != nullptr);
+  CHECK(test_sched->status == 200);
+  CHECK(test_sched->body.contains(R"("action":"block")"));
+  CHECK(test_sched->body.contains(R"("list_name":"service_schedule")"));
+
+  // Updating blocked_services without service_schedules preserves existing schedules.
+  const auto post2 = cli.Post("/api/services", auth_hdr, R"({"blocked_services":["roblox"]})", "application/json");
+  REQUIRE(post2 != nullptr);
+  CHECK(post2->status == 200);
+  CHECK(post2->body.contains(R"("blocked_services":["roblox"])"));
+  CHECK(post2->body.contains(R"("service_id":"tiktok")"));
+  CHECK(persist_calls == 2);
+
+  // Invalid schedule payloads return 400 and leave state intact.
+  CHECK(cli.Post("/api/services", auth_hdr,
+                 R"({"service_schedules":[{"service_id":"bad","start":"22:00","end":"07:00"}]})", "application/json")
+            ->status == 400);
+  CHECK(cli.Post("/api/services", auth_hdr,
+                 R"({"service_schedules":[{"service_id":"tiktok","start":"10:00","end":"10:00"}]})", "application/json")
+            ->status == 400);
+  CHECK(cli.Post("/api/services", auth_hdr, R"({"service_schedules":"nope"})", "application/json")->status == 400);
+  CHECK(cli.Post("/api/services", auth_hdr,
+                 R"({"service_schedules":[{"service_id":"tiktok","days":[123],"start":"22:00","end":"07:00"}]})",
+                 "application/json")
+            ->status == 400);
+  CHECK(persist_calls == 2);
 
   admin.stop();
 }

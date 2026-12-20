@@ -5,6 +5,7 @@
 #include <config/Config.hpp>
 #include <cstdint>
 #include <cstring>
+#include <ctime>
 #include <dns/DnsMessage.hpp>
 #include <filesystem>
 #include <fstream>
@@ -847,12 +848,163 @@ TEST_CASE("RuleManager compiles blocked services and Safe Search presets into Ti
   CHECK(store.load()->match(MatchQuery{.qname = "www.google.com", .qtype = kDnsTypeA}).action == MatchAction::Allow);
 }
 
+namespace {
+
+[[nodiscard]] std::int64_t make_local_epoch_secs(int year, int mon, int mday, int hour, int min) {
+  std::tm t{};
+  t.tm_year = year - 1900;
+  t.tm_mon = mon - 1;
+  t.tm_mday = mday;
+  t.tm_hour = hour;
+  t.tm_min = min;
+  t.tm_sec = 0;
+  t.tm_isdst = -1;
+  return static_cast<std::int64_t>(::mktime(&t));
+}
+
+} // namespace
+
+TEST_CASE("ServiceScheduleWindow parses times/days and evaluates same-day and overnight windows",
+          "[rules][services][schedule]") {
+  CHECK(parse_schedule_time_hhmm("00:00") == std::uint16_t{0});
+  CHECK(parse_schedule_time_hhmm("07:30") == std::uint16_t{450});
+  CHECK(parse_schedule_time_hhmm("23:59") == std::uint16_t{1439});
+  CHECK(parse_schedule_time_hhmm("24:00") == std::uint16_t{1440});
+  CHECK_FALSE(parse_schedule_time_hhmm("24:01").has_value());
+  CHECK_FALSE(parse_schedule_time_hhmm("25:00").has_value());
+  CHECK_FALSE(parse_schedule_time_hhmm("7:00").has_value());
+  CHECK_FALSE(parse_schedule_time_hhmm("12:60").has_value());
+  CHECK_FALSE(parse_schedule_time_hhmm("").has_value());
+
+  CHECK(format_schedule_time_hhmm(0) == "00:00");
+  CHECK(format_schedule_time_hhmm(1320) == "22:00");
+  CHECK(format_schedule_time_hhmm(1440) == "24:00");
+
+  CHECK(parse_schedule_days({}) == std::uint8_t{0x7FU});
+  const std::vector<std::string> wd = {"Weekdays"};
+  CHECK(parse_schedule_days(wd) == std::uint8_t{0x3EU});
+  const std::vector<std::string> we = {"WEEKENDS"};
+  CHECK(parse_schedule_days(we) == std::uint8_t{0x41U});
+  const std::vector<std::string> all_days = {"all"};
+  CHECK(parse_schedule_days(all_days) == std::uint8_t{0x7FU});
+  const std::vector<std::string> mon_fri = {"Mon", "FRI"};
+  CHECK(parse_schedule_days(mon_fri) == std::uint8_t{(1U << 1U) | (1U << 5U)});
+  const std::vector<std::string> bad_day = {"funday"};
+  CHECK_FALSE(parse_schedule_days(bad_day).has_value());
+
+  // Same-day window: Mon..Fri 09:00..17:00.
+  const auto day_win = parse_service_schedule_window(wd, "09:00", "17:00");
+  REQUIRE(day_win.has_value());
+  CHECK_FALSE(day_win->is_active(1, (8 * 60) + 59));
+  CHECK(day_win->is_active(1, 9 * 60));
+  CHECK(day_win->is_active(5, (16 * 60) + 59));
+  CHECK_FALSE(day_win->is_active(5, 17 * 60));
+  CHECK_FALSE(day_win->is_active(6, 12 * 60));
+  CHECK_FALSE(day_win->is_active(0, 12 * 60));
+
+  // Overnight wrap: Mon..Fri 22:00..07:00 crosses midnight into Tue..Sat 00:00..06:59.
+  const auto night_win = parse_service_schedule_window(wd, "22:00", "07:00");
+  REQUIRE(night_win.has_value());
+  CHECK_FALSE(night_win->is_active(1, (21 * 60) + 59));
+  CHECK(night_win->is_active(1, 22 * 60));
+  CHECK(night_win->is_active(1, (23 * 60) + 59));
+  CHECK(night_win->is_active(2, 0));
+  CHECK(night_win->is_active(2, (6 * 60) + 59));
+  CHECK_FALSE(night_win->is_active(2, 7 * 60));
+  // Friday night wraps into Saturday morning, not Saturday night or Monday morning.
+  CHECK(night_win->is_active(5, 23 * 60));
+  CHECK(night_win->is_active(6, 3 * 60));
+  CHECK_FALSE(night_win->is_active(6, 7 * 60));
+  CHECK_FALSE(night_win->is_active(6, 23 * 60));
+  CHECK_FALSE(night_win->is_active(0, 1 * 60));
+  CHECK_FALSE(night_win->is_active(0, 23 * 60));
+  CHECK_FALSE(night_win->is_active(1, 1 * 60));
+
+  // End == 00:00 with start != 00:00 normalizes to end-of-day (1440).
+  const auto to_midnight = parse_service_schedule_window(mon_fri, "22:00", "00:00");
+  REQUIRE(to_midnight.has_value());
+  CHECK(to_midnight->end_minute == std::uint16_t{1440});
+  CHECK(to_midnight->is_active(1, (23 * 60) + 59));
+  CHECK_FALSE(to_midnight->is_active(2, 0));
+
+  // Invalid windows.
+  CHECK_FALSE(parse_service_schedule_window(wd, "10:00", "10:00").has_value());
+  CHECK_FALSE(parse_service_schedule_window(wd, "24:00", "07:00").has_value());
+}
+
+TEST_CASE("RuleManager evaluates scheduled blocked services via ListScope with zero extra rule bytes",
+          "[rules][services][schedule]") {
+  STATIC_CHECK(sizeof(Tier1Rule) == 16);
+
+  RuleStore store;
+  RuleManager mgr({}, {}, "", 0, &store, nullptr);
+  REQUIRE(mgr.reload().has_value());
+  CHECK_FALSE(store.load()->has_scheduled_lists);
+
+  const std::vector<BlockedServiceScheduleConfig> schedules = {
+      BlockedServiceScheduleConfig{
+          .service_id = "tiktok",
+          .days = {"mon", "tue", "wed", "thu", "fri"},
+          .start = "22:00",
+          .end = "07:00",
+          .clients = {},
+          .tags = {"kids"},
+      },
+  };
+  REQUIRE(mgr.set_service_schedules(schedules).has_value());
+
+  const auto snap = store.load();
+  REQUIRE(snap->has_scoped_lists);
+  REQUIRE(snap->has_scheduled_lists);
+
+  ClientContext kids_client{};
+  kids_client.tags = {"kids"};
+  ClientContext adult_client{};
+  adult_client.tags = {"adults"};
+
+  // 2026-12-21 is Monday.
+  const std::int64_t mon_2159 = make_local_epoch_secs(2026, 12, 21, 21, 59);
+  const std::int64_t mon_2200 = make_local_epoch_secs(2026, 12, 21, 22, 0);
+  const std::int64_t tue_0659 = make_local_epoch_secs(2026, 12, 22, 6, 59);
+  const std::int64_t tue_0700 = make_local_epoch_secs(2026, 12, 22, 7, 0);
+  const std::int64_t sat_0100 = make_local_epoch_secs(2026, 12, 26, 1, 0);
+  const std::int64_t sat_2300 = make_local_epoch_secs(2026, 12, 26, 23, 0);
+  const std::int64_t mon_0100 = make_local_epoch_secs(2026, 12, 21, 1, 0);
+
+  // Inside window: blocked for kids, allowed for adults and untagged/null client.
+  CHECK(snap->match(MatchQuery{.qname = "www.tiktok.com", .client = &kids_client, .now_epoch_secs = mon_2200}).action ==
+        MatchAction::Block);
+  CHECK(snap->match(MatchQuery{.qname = "www.tiktok.com", .client = &kids_client, .now_epoch_secs = tue_0659}).action ==
+        MatchAction::Block);
+  CHECK(snap->match(MatchQuery{.qname = "www.tiktok.com", .client = &kids_client, .now_epoch_secs = sat_0100}).action ==
+        MatchAction::Block);
+  CHECK(
+      snap->match(MatchQuery{.qname = "www.tiktok.com", .client = &adult_client, .now_epoch_secs = mon_2200}).action ==
+      MatchAction::Allow);
+  CHECK(snap->match(MatchQuery{.qname = "www.tiktok.com", .client = nullptr, .now_epoch_secs = mon_2200}).action ==
+        MatchAction::Allow);
+
+  // Outside window: allowed even for kids.
+  CHECK(snap->match(MatchQuery{.qname = "www.tiktok.com", .client = &kids_client, .now_epoch_secs = mon_2159}).action ==
+        MatchAction::Allow);
+  CHECK(snap->match(MatchQuery{.qname = "www.tiktok.com", .client = &kids_client, .now_epoch_secs = tue_0700}).action ==
+        MatchAction::Allow);
+  CHECK(snap->match(MatchQuery{.qname = "www.tiktok.com", .client = &kids_client, .now_epoch_secs = sat_2300}).action ==
+        MatchAction::Allow);
+  CHECK(snap->match(MatchQuery{.qname = "www.tiktok.com", .client = &kids_client, .now_epoch_secs = mon_0100}).action ==
+        MatchAction::Allow);
+
+  // Unrelated domain stays allowed during window.
+  CHECK(snap->match(MatchQuery{.qname = "example.com", .client = &kids_client, .now_epoch_secs = mon_2200}).action ==
+        MatchAction::Allow);
+}
+
 TEST_CASE("RuleSnapshot scopes lists by tags and clients using bitmask and >=64 fallback", "[rules][scope][bitmask]") {
   RuleCompiler compiler;
   // List 0: global
   compiler.add_list("||global-ad.test^\n", 0);
   // List 1: kids tag (Tier 1, Tier 2 wildcard, Tier 3 alternation regex)
-  compiler.set_list_scope(1, ListScope{.clients = {}, .tags = {"kids"}});
+  compiler.set_list_scope(1, ListScope{.clients = {}, .tags = {"kids"}, .schedule_windows = {}});
   compiler.add_list("||kids-only.test^\n"
                     "||kids-wild-*.example.org^\n"
                     "/^(foo|bar)\\.kids-rx\\.test$/\n",
@@ -871,10 +1023,11 @@ TEST_CASE("RuleSnapshot scopes lists by tags and clients using bitmask and >=64 
                         ClientMatcherEntry{
                             .kind = ClientMatcherKind::Cidr, .negated = false, .ip = {}, .cidr = *cidr_lab, .name = {}},
                     },
-                .tags = {}});
+                .tags = {},
+                .schedule_windows = {}});
   compiler.add_list("||vip-only.test^\n", 2);
   // List 65 (>= 64 bitmask fallback)
-  compiler.set_list_scope(65, ListScope{.clients = {}, .tags = {"iot"}});
+  compiler.set_list_scope(65, ListScope{.clients = {}, .tags = {"iot"}, .schedule_windows = {}});
   compiler.add_list("||iot-high.test^\n", 65);
 
   const auto snap = compiler.build(7);

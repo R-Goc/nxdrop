@@ -721,6 +721,173 @@ struct JsonStringArrayResult {
   return format_string_array_json(items);
 }
 
+struct JsonSchedulesResult {
+  bool present{false};
+  bool valid{false};
+  std::vector<BlockedServiceScheduleConfig> values;
+};
+
+[[nodiscard]] bool parse_schedule_object_field(std::string_view body, std::size_t &pos, std::string_view field_key,
+                                               BlockedServiceScheduleConfig &out) {
+  if (field_key == "service_id" || field_key == "start" || field_key == "end") {
+    auto val = parse_json_string(body, pos);
+    if (!val.has_value()) {
+      return false;
+    }
+    if (field_key == "service_id") {
+      out.service_id = std::move(*val);
+    } else if (field_key == "start") {
+      out.start = std::move(*val);
+    } else {
+      out.end = std::move(*val);
+    }
+    return true;
+  }
+  if (field_key == "days" || field_key == "clients" || field_key == "tags") {
+    auto arr = parse_json_string_array_value(body, pos);
+    if (!arr.valid || pos >= body.size() || body[pos] != ']') {
+      return false;
+    }
+    ++pos;
+    if (field_key == "days") {
+      out.days = std::move(arr.values);
+    } else if (field_key == "clients") {
+      out.clients = std::move(arr.values);
+    } else {
+      out.tags = std::move(arr.values);
+    }
+    return true;
+  }
+  return skip_json_value(body, pos);
+}
+
+[[nodiscard]] std::optional<BlockedServiceScheduleConfig> parse_single_schedule_object(std::string_view body,
+                                                                                       std::size_t &pos) {
+  if (pos >= body.size() || body[pos] != '{') {
+    return std::nullopt;
+  }
+  ++pos;
+  skip_json_ws(body, pos);
+  BlockedServiceScheduleConfig sched;
+  if (pos < body.size() && body[pos] == '}') {
+    ++pos;
+    return sched;
+  }
+  while (pos < body.size()) {
+    skip_json_ws(body, pos);
+    const auto field_key = parse_json_string(body, pos);
+    if (!field_key.has_value()) {
+      return std::nullopt;
+    }
+    skip_json_ws(body, pos);
+    if (pos >= body.size() || body[pos] != ':') {
+      return std::nullopt;
+    }
+    ++pos;
+    skip_json_ws(body, pos);
+    if (!parse_schedule_object_field(body, pos, *field_key, sched)) {
+      return std::nullopt;
+    }
+    skip_json_ws(body, pos);
+    if (pos >= body.size()) {
+      return std::nullopt;
+    }
+    if (body[pos] == ',') {
+      ++pos;
+      continue;
+    }
+    if (body[pos] == '}') {
+      ++pos;
+      return sched;
+    }
+    return std::nullopt;
+  }
+  return std::nullopt;
+}
+
+[[nodiscard]] JsonSchedulesResult parse_json_schedules_array_value(std::string_view body, std::size_t &pos) {
+  if (pos >= body.size() || body[pos] != '[') {
+    return {.present = true, .valid = false, .values = {}};
+  }
+  ++pos;
+  skip_json_ws(body, pos);
+  std::vector<BlockedServiceScheduleConfig> out;
+  if (pos < body.size() && body[pos] == ']') {
+    ++pos;
+    return {.present = true, .valid = true, .values = std::move(out)};
+  }
+  while (pos < body.size()) {
+    skip_json_ws(body, pos);
+    auto item = parse_single_schedule_object(body, pos);
+    if (!item.has_value()) {
+      return {.present = true, .valid = false, .values = {}};
+    }
+    out.push_back(std::move(*item));
+    skip_json_ws(body, pos);
+    if (pos >= body.size()) {
+      return {.present = true, .valid = false, .values = {}};
+    }
+    if (body[pos] == ',') {
+      ++pos;
+      continue;
+    }
+    if (body[pos] == ']') {
+      ++pos;
+      return {.present = true, .valid = true, .values = std::move(out)};
+    }
+    return {.present = true, .valid = false, .values = {}};
+  }
+  return {.present = true, .valid = false, .values = {}};
+}
+
+[[nodiscard]] JsonSchedulesResult extract_json_schedules_field(std::string_view body, std::string_view key) {
+  std::size_t pos = 0;
+  skip_json_ws(body, pos);
+  if (pos >= body.size() || body[pos] != '{') {
+    return {.present = false, .valid = false, .values = {}};
+  }
+  ++pos;
+  skip_json_ws(body, pos);
+  if (pos < body.size() && body[pos] == '}') {
+    return {.present = false, .valid = true, .values = {}};
+  }
+  while (pos < body.size()) {
+    skip_json_ws(body, pos);
+    const auto field_key = parse_json_string(body, pos);
+    if (!field_key.has_value()) {
+      return {.present = false, .valid = false, .values = {}};
+    }
+    skip_json_ws(body, pos);
+    if (pos >= body.size() || body[pos] != ':') {
+      return {.present = false, .valid = false, .values = {}};
+    }
+    ++pos;
+    skip_json_ws(body, pos);
+    if (pos >= body.size()) {
+      return {.present = false, .valid = false, .values = {}};
+    }
+    if (*field_key == key) {
+      return parse_json_schedules_array_value(body, pos);
+    }
+    if (!skip_json_value(body, pos)) {
+      return {.present = false, .valid = false, .values = {}};
+    }
+    skip_json_ws(body, pos);
+    if (pos >= body.size()) {
+      return {.present = false, .valid = false, .values = {}};
+    }
+    if (body[pos] == ',') {
+      ++pos;
+      continue;
+    }
+    if (body[pos] == '}') {
+      return {.present = false, .valid = true, .values = {}};
+    }
+    return {.present = false, .valid = false, .values = {}};
+  }
+  return {.present = false, .valid = false, .values = {}};
+}
+
 [[nodiscard]] std::string format_services_json(const RulesOverview &overview) {
   std::string services_json = "[";
   const auto catalog = blocked_service_catalog();
@@ -753,10 +920,11 @@ struct JsonStringArrayResult {
   engines_catalog_json.push_back(']');
 
   return std::format(
-      R"({{"services":{},"blocked_services":{},"safe_search_enabled":{},"safe_search_engines":{},"safe_search_catalog":{},"generation":{},"rule_count":{}}})",
+      R"({{"services":{},"blocked_services":{},"service_schedules":{},"safe_search_enabled":{},"safe_search_engines":{},"safe_search_catalog":{},"generation":{},"rule_count":{}}})",
       services_json, format_string_array_json(overview.blocked_services),
-      overview.safe_search_enabled ? "true" : "false", format_string_array_json(overview.safe_search_engines),
-      engines_catalog_json, overview.generation, overview.rule_count);
+      format_service_schedules_json(overview.service_schedules), overview.safe_search_enabled ? "true" : "false",
+      format_string_array_json(overview.safe_search_engines), engines_catalog_json, overview.generation,
+      overview.rule_count);
 }
 
 [[nodiscard]] std::string format_clients_overview_json(const ClientsOverview &ov) {
@@ -1831,6 +1999,66 @@ struct AdminServer::Impl {
     res.set_content(NXDROP_TU::format_services_json(overview), "application/json");
   }
 
+  [[nodiscard]] static std::optional<std::string>
+  validate_service_schedules(std::span<const BlockedServiceScheduleConfig> schedules) {
+    for (const BlockedServiceScheduleConfig &sched : schedules) {
+      if (sched.service_id.empty() || find_blocked_service(sched.service_id) == nullptr) {
+        return std::format(R"({{"error":"unknown blocked service id '{}'"}})", escape_json_string(sched.service_id));
+      }
+      if (const auto win = parse_service_schedule_window(sched.days, sched.start, sched.end); !win) {
+        return std::format(R"({{"error":"{}"}})", escape_json_string(win.error().message));
+      }
+    }
+    return std::nullopt;
+  }
+
+  [[nodiscard]] ClientContext resolve_test_client_context(std::string_view client_raw) const {
+    ClientContext client_ctx{};
+    if (const auto parsed_ip = IpAddr::parse(client_raw); parsed_ip.has_value()) {
+      if (config.client_registry != nullptr) {
+        return config.client_registry->resolve(*parsed_ip);
+      }
+      client_ctx.ip = *parsed_ip;
+      return client_ctx;
+    }
+    client_ctx.name = std::string(client_raw);
+    if (config.client_registry == nullptr) {
+      return client_ctx;
+    }
+    for (const ClientDefinition &def : config.client_registry->list_clients()) {
+      if (!NXDROP_TU::iequals_ascii(def.name, client_raw)) {
+        continue;
+      }
+      client_ctx.name = def.name;
+      if (!def.filtering_enabled) {
+        client_ctx.filtering_enabled = false;
+      }
+      for (const std::string &tag : def.tags) {
+        if (!client_ctx.has_tag(tag)) {
+          client_ctx.tags.push_back(tag);
+        }
+      }
+    }
+    return client_ctx;
+  }
+
+  [[nodiscard]] static std::string resolve_rule_list_name(const RulesOverview &ov, std::uint16_t list_idx) {
+    if (list_idx < ov.lists.size()) {
+      const FilterListConfig &fl = ov.lists[list_idx];
+      return !fl.name.empty() ? fl.name : fl.path;
+    }
+    if (list_idx == ov.lists.size()) {
+      return "custom_rules";
+    }
+    if (list_idx == ov.lists.size() + 1U) {
+      return "blocked_services";
+    }
+    if (list_idx == ov.lists.size() + 2U) {
+      return "safe_search";
+    }
+    return "service_schedule";
+  }
+
   void handle_set_services(const httplib::Request &req, httplib::Response &res) const {
     if (!check_auth(req, res) || !check_json_content_type(req, res)) {
       return;
@@ -1846,6 +2074,7 @@ struct AdminServer::Impl {
         .blocked_services = current.blocked_services,
         .safe_search_enabled = current.safe_search_enabled,
         .safe_search_engines = current.safe_search_engines,
+        .service_schedules = current.service_schedules,
     };
 
     const auto blocked_arr = NXDROP_TU::extract_json_string_array_field(req.body, "blocked_services");
@@ -1894,6 +2123,21 @@ struct AdminServer::Impl {
       next.safe_search_engines = engines_arr.values;
     }
 
+    const auto schedules_arr = NXDROP_TU::extract_json_schedules_field(req.body, "service_schedules");
+    if (!schedules_arr.valid) {
+      res.status = 400;
+      res.set_content(R"({"error":"service_schedules must be an array of schedule objects"})", "application/json");
+      return;
+    }
+    if (schedules_arr.present) {
+      if (const auto err_json = validate_service_schedules(schedules_arr.values); err_json.has_value()) {
+        res.status = 400;
+        res.set_content(*err_json, "application/json");
+        return;
+      }
+      next.service_schedules = schedules_arr.values;
+    }
+
     if (const auto st = config.on_set_services(next); !st) {
       res.status = (st.error().code == ErrorCode::InvalidArgument) ? 400 : 500;
       res.set_content(std::format(R"({{"error":"{}"}})", escape_json_string(st.error().message)), "application/json");
@@ -1907,6 +2151,7 @@ struct AdminServer::Impl {
       updated.blocked_services = std::move(next.blocked_services);
       updated.safe_search_enabled = next.safe_search_enabled;
       updated.safe_search_engines = std::move(next.safe_search_engines);
+      updated.service_schedules = std::move(next.service_schedules);
       if (config.rule_store != nullptr) {
         if (const auto snap = config.rule_store->load(); snap != nullptr) {
           updated.generation = snap->generation;
@@ -1943,31 +2188,7 @@ struct AdminServer::Impl {
       const std::string client_val = req.get_param_value("client");
       const std::string_view client_raw = NXDROP_TU::trim_ascii(client_val);
       if (!client_raw.empty()) {
-        if (const auto parsed_ip = IpAddr::parse(client_raw); parsed_ip.has_value()) {
-          if (config.client_registry != nullptr) {
-            client_ctx = config.client_registry->resolve(*parsed_ip);
-          } else {
-            client_ctx.ip = *parsed_ip;
-          }
-        } else {
-          client_ctx.name = std::string(client_raw);
-          if (config.client_registry != nullptr) {
-            for (const ClientDefinition &def : config.client_registry->list_clients()) {
-              if (!NXDROP_TU::iequals_ascii(def.name, client_raw)) {
-                continue;
-              }
-              client_ctx.name = def.name;
-              if (!def.filtering_enabled) {
-                client_ctx.filtering_enabled = false;
-              }
-              for (const std::string &tag : def.tags) {
-                if (!client_ctx.has_tag(tag)) {
-                  client_ctx.tags.push_back(tag);
-                }
-              }
-            }
-          }
-        }
+        client_ctx = resolve_test_client_context(client_raw);
         client_ptr = &client_ctx;
       }
     }
@@ -1992,17 +2213,7 @@ struct AdminServer::Impl {
         }
       }
       if (config.on_get_rules) {
-        const RulesOverview ov = config.on_get_rules();
-        if (match.list_idx < ov.lists.size()) {
-          const FilterListConfig &fl = ov.lists[match.list_idx];
-          list_name = !fl.name.empty() ? fl.name : fl.path;
-        } else if (match.list_idx == ov.lists.size()) {
-          list_name = "custom_rules";
-        } else if (match.list_idx == ov.lists.size() + 1U) {
-          list_name = "blocked_services";
-        } else if (match.list_idx == ov.lists.size() + 2U) {
-          list_name = "safe_search";
-        }
+        list_name = resolve_rule_list_name(config.on_get_rules(), match.list_idx);
       }
     }
 

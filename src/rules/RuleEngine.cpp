@@ -6,6 +6,7 @@
 #include <common/BumpArena.hpp>
 #include <common/Trace.hpp>
 #include <cstring>
+#include <ctime>
 #include <dns/DnsMessage.hpp>
 #include <pcre2.h>
 #include <unordered_map>
@@ -887,8 +888,8 @@ Pcre2MatchOutcome Pcre2Pattern::match_outcome(std::string_view subject, std::uin
   return Pcre2MatchOutcome::LimitOrError;
 }
 
-bool ListScope::matches(const ClientContext *client) const noexcept {
-  if (is_global()) {
+bool ListScope::matches_client(const ClientContext *client) const noexcept {
+  if (clients.empty() && tags.empty()) {
     return true;
   }
   if (client == nullptr) {
@@ -900,11 +901,34 @@ bool ListScope::matches(const ClientContext *client) const noexcept {
   return std::ranges::any_of(tags, [client](const std::string &tag) noexcept { return client->has_tag(tag); });
 }
 
+bool ListScope::matches_schedule(int wday, int minute_of_day) const noexcept {
+  if (schedule_windows.empty()) {
+    return true;
+  }
+  return std::ranges::any_of(schedule_windows, [wday, minute_of_day](const ServiceScheduleWindow &win) noexcept {
+    return win.is_active(wday, minute_of_day);
+  });
+}
+
+bool ListScope::matches(const ClientContext *client, int wday, int minute_of_day) const noexcept {
+  return matches_client(client) && matches_schedule(wday, minute_of_day);
+}
+
+bool ListScope::matches(const ClientContext *client) const noexcept {
+  if (schedule_windows.empty()) {
+    return matches_client(client);
+  }
+  const std::time_t now_t = ::time(nullptr);
+  std::tm local_tm{};
+  ::localtime_r(&now_t, &local_tm);
+  return matches(client, local_tm.tm_wday, (local_tm.tm_hour * 60) + local_tm.tm_min);
+}
+
 namespace {
 namespace NXDROP_TU {
 
 [[nodiscard]] bool is_list_active(const RuleSnapshot &snap, std::uint16_t list_idx, std::uint64_t active_list_mask,
-                                  const ClientContext *client) noexcept {
+                                  const ClientContext *client, int wday, int minute_of_day) noexcept {
   if (!snap.has_scoped_lists) [[likely]] {
     return true;
   }
@@ -914,7 +938,7 @@ namespace NXDROP_TU {
   if (list_idx >= snap.list_scopes.size()) {
     return true;
   }
-  return snap.list_scopes[list_idx].matches(client);
+  return snap.list_scopes[list_idx].matches(client, wday, minute_of_day);
 }
 
 bool regex_has_backreference(std::string_view rx) noexcept {
@@ -983,7 +1007,7 @@ std::string_view canonical_key_for_plain(RuleKind kind, std::uint16_t flags, std
 }
 
 void match_tier1(const RuleSnapshot &snap, const MatchQuery &query, std::string_view norm_qname,
-                 std::uint64_t active_list_mask, BestMatch &best) noexcept {
+                 std::uint64_t active_list_mask, int wday, int minute_of_day, BestMatch &best) noexcept {
   NXDROP_TRACE_SCOPE_N("RuleSnapshot::match_tier1");
   if (snap.tier1_domains.empty()) {
     return;
@@ -996,7 +1020,7 @@ void match_tier1(const RuleSnapshot &snap, const MatchQuery &query, std::string_
       if (r.exact_only() && !is_exact) {
         return true;
       }
-      if (!is_list_active(snap, r.list_idx, active_list_mask, query.client)) {
+      if (!is_list_active(snap, r.list_idx, active_list_mask, query.client, wday, minute_of_day)) {
         return true;
       }
       const auto rule_flags = static_cast<std::uint16_t>(
@@ -1017,8 +1041,8 @@ void match_tier1(const RuleSnapshot &snap, const MatchQuery &query, std::string_
 }
 
 void match_tier2(const RuleSnapshot &snap, const ShortcutIndex &index, std::uint8_t max_priority, bool has_rewrites,
-                 const MatchQuery &query, std::string_view norm_qname, std::uint64_t active_list_mask,
-                 BestMatch &best) noexcept {
+                 const MatchQuery &query, std::string_view norm_qname, std::uint64_t active_list_mask, int wday,
+                 int minute_of_day, BestMatch &best) noexcept {
   NXDROP_TRACE_SCOPE_N("RuleSnapshot::match_tier2");
   if (index.empty() || norm_qname.size() < kShortcutWidth) {
     return;
@@ -1040,7 +1064,7 @@ void match_tier2(const RuleSnapshot &snap, const ShortcutIndex &index, std::uint
         return;
       }
       const RegexRule &rr = snap.regex_rules[rule_idx];
-      if (!is_list_active(snap, rr.list_idx, active_list_mask, query.client)) {
+      if (!is_list_active(snap, rr.list_idx, active_list_mask, query.client, wday, minute_of_day)) {
         return;
       }
       if ((rr.flags & kRuleFlagHasRewrite) == 0U && priority_for_flags(rr.flags) <= best.priority) {
@@ -1065,7 +1089,7 @@ void match_tier2(const RuleSnapshot &snap, const ShortcutIndex &index, std::uint
 
 void match_tier3(const RuleSnapshot &snap, std::span<const std::uint32_t> indices, const Pcre2Pattern *prefilter,
                  std::uint8_t max_priority, bool has_rewrites, const MatchQuery &query, std::string_view norm_qname,
-                 std::uint64_t active_list_mask, BestMatch &best) noexcept {
+                 std::uint64_t active_list_mask, int wday, int minute_of_day, BestMatch &best) noexcept {
   NXDROP_TRACE_SCOPE_N("RuleSnapshot::match_tier3");
   if (indices.empty()) {
     return;
@@ -1076,7 +1100,7 @@ void match_tier3(const RuleSnapshot &snap, std::span<const std::uint32_t> indice
   }
   for (const std::uint32_t rule_idx : indices) {
     const RegexRule &rr = snap.regex_rules[rule_idx];
-    if (!is_list_active(snap, rr.list_idx, active_list_mask, query.client)) {
+    if (!is_list_active(snap, rr.list_idx, active_list_mask, query.client, wday, minute_of_day)) {
       continue;
     }
     if ((rr.flags & kRuleFlagHasRewrite) == 0U && priority_for_flags(rr.flags) <= best.priority) {
@@ -1161,12 +1185,22 @@ MatchResult RuleSnapshot::match(const MatchQuery &query) const noexcept {
     }
   }
 
+  int wday = 0;
+  int minute_of_day = 0;
   std::uint64_t active_list_mask = ~std::uint64_t{0};
   if (has_scoped_lists) {
+    if (has_scheduled_lists) {
+      const std::time_t now_t =
+          query.now_epoch_secs.has_value() ? static_cast<std::time_t>(*query.now_epoch_secs) : ::time(nullptr);
+      std::tm local_tm{};
+      ::localtime_r(&now_t, &local_tm);
+      wday = local_tm.tm_wday;
+      minute_of_day = (local_tm.tm_hour * 60) + local_tm.tm_min;
+    }
     active_list_mask = 0;
     const std::size_t n = std::min<std::size_t>(64U, list_scopes.size());
     for (std::size_t i = 0; i < n; ++i) {
-      if (list_scopes[i].matches(query.client)) {
+      if (list_scopes[i].matches(query.client, wday, minute_of_day)) {
         active_list_mask |= (std::uint64_t{1} << i);
       }
     }
@@ -1175,14 +1209,14 @@ MatchResult RuleSnapshot::match(const MatchQuery &query) const noexcept {
     }
   }
 
-  NXDROP_TU::match_tier1(*this, query, norm_qname, active_list_mask, best);
+  NXDROP_TU::match_tier1(*this, query, norm_qname, active_list_mask, wday, minute_of_day, best);
   const bool need_tier2 = (static_cast<std::uint8_t>(best.priority) < tier2_max_priority) ||
                           (has_tier2_rewrites && best.priority != NXDROP_TU::MatchPriority::ImportantAllow);
   if (need_tier2) {
     const ShortcutIndex &idx =
         (best.priority >= NXDROP_TU::MatchPriority::NormalBlock) ? tier2_override_shortcuts : tier2_shortcuts;
     NXDROP_TU::match_tier2(*this, idx, tier2_max_priority, has_tier2_rewrites, query, norm_qname, active_list_mask,
-                           best);
+                           wday, minute_of_day, best);
   }
   const bool need_tier3 = (static_cast<std::uint8_t>(best.priority) < tier3_max_priority) ||
                           (has_tier3_rewrites && best.priority != NXDROP_TU::MatchPriority::ImportantAllow);
@@ -1191,7 +1225,7 @@ MatchResult RuleSnapshot::match(const MatchQuery &query) const noexcept {
     const auto &indices = overrides_only ? tier3_override_indices : tier3_fallback_indices;
     const Pcre2Pattern *prefilter = overrides_only ? &tier3_override_prefilter : &tier3_all_prefilter;
     NXDROP_TU::match_tier3(*this, indices, prefilter, tier3_max_priority, has_tier3_rewrites, query, norm_qname,
-                           active_list_mask, best);
+                           active_list_mask, wday, minute_of_day, best);
   }
 
   if (auto rw_res = NXDROP_TU::finalize_rewrites(best); rw_res.has_value()) {
@@ -1303,6 +1337,8 @@ std::shared_ptr<const RuleSnapshot> RuleCompiler::build_impl(std::uint64_t gener
   snap->list_scopes = list_scopes;
   snap->has_scoped_lists =
       std::ranges::any_of(snap->list_scopes, [](const ListScope &s) noexcept { return !s.is_global(); });
+  snap->has_scheduled_lists =
+      std::ranges::any_of(snap->list_scopes, [](const ListScope &s) noexcept { return !s.schedule_windows.empty(); });
 
   std::unordered_set<std::string_view> badfilter_keys;
   for (const CompactRule &r : rules) {

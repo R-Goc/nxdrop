@@ -130,8 +130,8 @@ start_admin_server(const AdminConfig &admin_cfg, Metrics &metrics, QueryLog &que
       .on_check_updates = [&rule_manager] { return rule_manager.check_for_updates(); },
       .on_set_services =
           [&rule_manager](const ServicesState &state) {
-            return rule_manager.set_services(state.blocked_services, state.safe_search_enabled,
-                                             state.safe_search_engines);
+            return rule_manager.set_services_and_schedules(state.blocked_services, state.safe_search_enabled,
+                                                           state.safe_search_engines, state.service_schedules);
           },
       .on_clear_cache = [resolver] { return (resolver != nullptr) ? resolver->clear_cache() : std::size_t{0}; },
       .on_get_clients =
@@ -299,7 +299,7 @@ int run_daemon(const NxdropConfig &cfg, const std::string &config_path, DaemonSi
   const std::string lists_dir = resolve_lists_dir(cfg.rules.lists_dir, config_path);
   RuleManager rule_manager(cfg.rules.lists, cfg.rules.custom_rules, lists_dir, cfg.rules.update_interval_secs,
                            &rule_store, annotator.get(), cfg.rules.blocked_services, cfg.rules.safe_search_enabled,
-                           cfg.rules.safe_search_engines);
+                           cfg.rules.safe_search_engines, cfg.rules.service_schedules);
   if (const auto st = rule_manager.reload(); !st) {
     std::println(stderr, "nxdrop: failed to load initial rules: {}", st.error().message);
     return 1;

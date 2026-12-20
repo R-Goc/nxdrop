@@ -64,10 +64,22 @@ struct FilterListConfig {
   bool operator==(const FilterListConfig &) const = default;
 };
 
+struct BlockedServiceScheduleConfig {
+  std::string service_id;
+  std::vector<std::string> days;
+  std::string start;
+  std::string end;
+  std::vector<std::string> clients;
+  std::vector<std::string> tags;
+
+  bool operator==(const BlockedServiceScheduleConfig &) const = default;
+};
+
 struct RulesConfig {
   std::vector<FilterListConfig> lists;
   std::vector<std::string> custom_rules;
   std::vector<std::string> blocked_services;
+  std::vector<BlockedServiceScheduleConfig> service_schedules;
   bool safe_search_enabled{false};
   std::vector<std::string> safe_search_engines;
   std::string dhcp_leases_path;
@@ -159,6 +171,7 @@ struct NxdropConfig {
 [[nodiscard]] Result<NxdropConfig> load_config_from_string(std::string_view toml_text);
 [[nodiscard]] Result<NxdropConfig> load_config_from_file(const std::string &path);
 [[nodiscard]] std::string serialize_config_to_toml(const NxdropConfig &cfg);
+[[nodiscard]] std::string format_service_schedules_json(std::span<const BlockedServiceScheduleConfig> schedules);
 [[nodiscard]] std::string format_config_json(const NxdropConfig &cfg, std::string_view config_path, bool writable);
 [[nodiscard]] Status save_config_to_file(const std::string &path, std::string_view toml_text);
 

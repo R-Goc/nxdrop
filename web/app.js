@@ -58,10 +58,12 @@
     catalog: [],
     services: [],
     blockedServices: [],
+    serviceSchedules: [],
     safeSearchEnabled: false,
     safeSearchEngines: [],
     safeSearchCatalog: [],
     cfgBlockedServices: [],
+    cfgServiceSchedules: [],
     cfgSafeSearchEnabled: false,
     cfgSafeSearchEngines: [],
     servicesBusy: false,
@@ -899,12 +901,14 @@
     const grid = $('servicesGrid');
     const items = state.services || [];
     const blockedCount = (state.blockedServices || []).length;
+    const schedCount = (state.serviceSchedules || []).length;
     const ssText = state.safeSearchEnabled
       ? (state.safeSearchEngines.length
           ? 'Safe Search: ' + state.safeSearchEngines.length + ' engine' + (state.safeSearchEngines.length === 1 ? '' : 's')
           : 'Safe Search: all engines')
       : 'Safe Search: off';
-    $('servicesSummaryMeta').textContent = blockedCount + ' blocked · ' + ssText;
+    $('servicesSummaryMeta').textContent = blockedCount + ' blocked · ' +
+      schedCount + ' schedule' + (schedCount === 1 ? '' : 's') + ' · ' + ssText;
 
     if (!items.length) {
       grid.innerHTML = '<div class="empty-state">No blocked services catalog available.</div>';
@@ -944,11 +948,50 @@
         '</span>' +
       '</label>';
     }).join('');
+
+    renderServiceSchedules();
+  }
+
+  function renderServiceSchedules() {
+    const schedules = state.serviceSchedules || [];
+    $('serviceSchedulesMeta').textContent = schedules.length + ' schedule' + (schedules.length === 1 ? '' : 's');
+
+    const sel = $('schedService');
+    const prevVal = sel.value;
+    const svcMap = new Map((state.services || []).map((s) => [s.id, s.name]));
+    sel.innerHTML = '<option value="">Select service...</option>' +
+      (state.services || []).map((svc) =>
+        '<option value="' + esc(svc.id) + '">' + esc(svc.name) + '</option>'
+      ).join('');
+    if (prevVal && svcMap.has(prevVal)) sel.value = prevVal;
+
+    const body = $('serviceSchedulesBody');
+    if (!schedules.length) {
+      body.innerHTML = '<tr><td colspan="5" class="empty-cell">No service schedules configured.</td></tr>';
+      return;
+    }
+    body.innerHTML = schedules.map((sch, idx) => {
+      const svcName = svcMap.get(sch.service_id) || sch.service_id;
+      const daysText = (sch.days && sch.days.length) ? sch.days.join(', ') : 'All days';
+      const scopeParts = [];
+      if (sch.clients && sch.clients.length) scopeParts.push('clients: ' + sch.clients.join(', '));
+      if (sch.tags && sch.tags.length) scopeParts.push('tags: ' + sch.tags.join(', '));
+      const scopeText = scopeParts.length ? scopeParts.join(' · ') : 'All clients';
+      return '<tr>' +
+        '<td>' + esc(svcName) + '</td>' +
+        '<td>' + esc(daysText) + '</td>' +
+        '<td><code>' + esc(sch.start) + '–' + esc(sch.end) + '</code></td>' +
+        '<td>' + esc(scopeText) + '</td>' +
+        '<td class="num"><button type="button" class="btn btn-danger btn-sm" data-del-schedule="' + idx + '"' +
+          (state.servicesBusy ? ' disabled' : '') + '>Remove</button></td>' +
+      '</tr>';
+    }).join('');
   }
 
   function applyServicesData(data) {
     state.services = data.services || [];
     state.blockedServices = data.blocked_services || [];
+    state.serviceSchedules = Array.isArray(data.service_schedules) ? data.service_schedules : [];
     state.safeSearchEnabled = Boolean(data.safe_search_enabled);
     state.safeSearchEngines = data.safe_search_engines || [];
     state.safeSearchCatalog = data.safe_search_catalog || [];
@@ -958,15 +1001,19 @@
     renderServices();
   }
 
-  async function saveServices(blockedServices, safeSearchEnabled, safeSearchEngines, toastMsg) {
+  async function saveServices(blockedServices, safeSearchEnabled, safeSearchEngines, toastMsg, serviceSchedules) {
     state.servicesBusy = true;
     renderServices();
     try {
-      const data = await apiJson('/api/services', 'POST', {
+      const payload = {
         blocked_services: blockedServices,
         safe_search_enabled: Boolean(safeSearchEnabled),
         safe_search_engines: safeSearchEngines
-      });
+      };
+      if (serviceSchedules !== undefined) {
+        payload.service_schedules = serviceSchedules;
+      }
+      const data = await apiJson('/api/services', 'POST', payload);
       state.servicesBusy = false;
       state.cfgLoaded = false;
       applyServicesData(data);
@@ -1425,6 +1472,17 @@
     if (r.safe_search_engines && r.safe_search_engines.length) {
       lines.push('safe_search_engines = ' + tomlStrArray(r.safe_search_engines));
     }
+    (r.service_schedules || []).forEach((sch) => {
+      if (!sch.service_id || !sch.start || !sch.end) return;
+      lines.push('');
+      lines.push('[[rules.service_schedules]]');
+      lines.push('service_id = ' + tomlQuote(sch.service_id));
+      if (sch.days && sch.days.length) lines.push('days = ' + tomlStrArray(sch.days));
+      lines.push('start = ' + tomlQuote(sch.start));
+      lines.push('end = ' + tomlQuote(sch.end));
+      if (sch.clients && sch.clients.length) lines.push('clients = ' + tomlStrArray(sch.clients));
+      if (sch.tags && sch.tags.length) lines.push('tags = ' + tomlStrArray(sch.tags));
+    });
     (r.lists || []).forEach((fl) => {
       if (!fl.path) return;
       lines.push('');
@@ -1612,6 +1670,16 @@
     (r.lists || []).forEach((fl) => addFilterListRow(fl.name, fl.path, fl.url, fl.enabled, fl.whitelist, fl.clients, fl.tags));
     $('cfg_custom_rules').value = (r.custom_rules || []).join('\n');
     state.cfgBlockedServices = Array.isArray(r.blocked_services) ? r.blocked_services.slice() : [];
+    state.cfgServiceSchedules = Array.isArray(r.service_schedules)
+      ? r.service_schedules.map((sch) => ({
+          service_id: sch.service_id || '',
+          days: Array.isArray(sch.days) ? sch.days.slice() : [],
+          start: sch.start || '',
+          end: sch.end || '',
+          clients: Array.isArray(sch.clients) ? sch.clients.slice() : [],
+          tags: Array.isArray(sch.tags) ? sch.tags.slice() : []
+        }))
+      : [];
     state.cfgSafeSearchEnabled = Boolean(r.safe_search_enabled);
     state.cfgSafeSearchEngines = Array.isArray(r.safe_search_engines) ? r.safe_search_engines.slice() : [];
 
@@ -1739,6 +1807,14 @@
         lists,
         custom_rules,
         blocked_services: state.cfgBlockedServices.slice(),
+        service_schedules: state.cfgServiceSchedules.map((sch) => ({
+          service_id: sch.service_id,
+          days: (sch.days || []).slice(),
+          start: sch.start,
+          end: sch.end,
+          clients: (sch.clients || []).slice(),
+          tags: (sch.tags || []).slice()
+        })),
         safe_search_enabled: state.cfgSafeSearchEnabled,
         safe_search_engines: state.cfgSafeSearchEngines.slice()
       },
@@ -2096,6 +2172,42 @@
       else next.delete(id);
       saveServices(state.blockedServices, state.safeSearchEnabled, Array.from(next),
         'Updated Safe Search engines');
+    });
+    $('addScheduleForm').addEventListener('submit', (ev) => {
+      ev.preventDefault();
+      const serviceId = $('schedService').value;
+      const start = $('schedStart').value;
+      const end = $('schedEnd').value;
+      if (!serviceId || !start || !end) return;
+      if (start === end) {
+        showToast('Schedule start and end times must differ', 'err');
+        return;
+      }
+      const checkedDays = Array.from($('schedDaysGroup').querySelectorAll('input[type="checkbox"]:checked'))
+        .map((el) => el.value);
+      const days = (checkedDays.length === 0 || checkedDays.length === 7) ? [] : checkedDays;
+      const nextSched = {
+        service_id: serviceId,
+        days,
+        start,
+        end,
+        clients: splitCsv($('schedClients').value),
+        tags: splitCsv($('schedTags').value)
+      };
+      const next = (state.serviceSchedules || []).concat([nextSched]);
+      $('schedClients').value = '';
+      $('schedTags').value = '';
+      saveServices(state.blockedServices, state.safeSearchEnabled, state.safeSearchEngines,
+        'Added schedule for ' + serviceId, next);
+    });
+    $('serviceSchedulesBody').addEventListener('click', (ev) => {
+      const btn = ev.target.closest('[data-del-schedule]');
+      if (!btn) return;
+      const idx = Number(btn.dataset.delSchedule);
+      if (!Number.isInteger(idx) || idx < 0 || idx >= (state.serviceSchedules || []).length) return;
+      const next = state.serviceSchedules.filter((_, i) => i !== idx);
+      saveServices(state.blockedServices, state.safeSearchEnabled, state.safeSearchEngines,
+        'Removed service schedule', next);
     });
 
     // Rules controls
