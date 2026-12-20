@@ -455,6 +455,7 @@
             <label>IPs (comma-separated)<input id="clientIps" type="text" placeholder="192.168.1.20, 2001:db8::20"></label>
             <label>CIDRs (comma-separated)<input id="clientCidrs" type="text" placeholder="192.168.2.0/24"></label>
             <label>Tags (comma-separated)<input id="clientTags" type="text" placeholder="kids, iot"></label>
+            <label>Custom Upstreams (comma-separated)<input id="clientUpstreams" type="text" placeholder="udp://192.168.1.1:53, tls://1.1.1.1:853"></label>
             <label class="check-label"><input id="clientFilteringEnabled" type="checkbox" checked><span>Filtering Enabled</span></label>
           </div>
           <div class="client-form-actions mt-sm">
@@ -477,12 +478,13 @@
                 <th>IPs</th>
                 <th>CIDRs</th>
                 <th>Tags</th>
+                <th>Upstreams</th>
                 <th>Filtering</th>
                 <th class="num">Action</th>
               </tr>
             </thead>
             <tbody id="staticClientsBody">
-              <tr><td colspan="6" class="empty-cell">No static client overrides configured.</td></tr>
+              <tr><td colspan="7" class="empty-cell">No static client overrides configured.</td></tr>
             </tbody>
           </table>
         </div>
@@ -540,6 +542,13 @@
               <label>Listen UDP<input id="cfg_listen_udp" type="text" placeholder="0.0.0.0:53"></label>
               <label>Listen TCP<input id="cfg_listen_tcp" type="text" placeholder="0.0.0.0:53 (optional)"></label>
               <label>Workers (0 = auto)<input id="cfg_workers" type="number" min="0"></label>
+              <label>I/O Backend
+                <select id="cfg_io_backend">
+                  <option value="auto">auto</option>
+                  <option value="io_uring">io_uring</option>
+                  <option value="epoll">epoll</option>
+                </select>
+              </label>
               <label>Block Mode
                 <select id="cfg_block_mode">
                   <option value="null_ip">null_ip</option>
@@ -579,6 +588,8 @@
               <label>Timeout (ms)<input id="cfg_up_timeout" type="number" min="50"></label>
               <label>Fallback Servers (comma-sep)<input id="cfg_up_fallbacks" type="text" placeholder="udp://9.9.9.9:53"></label>
               <label>Bootstrap DNS (comma-sep)<input id="cfg_up_bootstrap" type="text" placeholder="1.1.1.1:53, 8.8.8.8:53"></label>
+              <label class="check-label"><input id="cfg_up_use_private_rdns" type="checkbox"><span>Use Private rDNS</span></label>
+              <label>Private rDNS Servers (comma-sep)<input id="cfg_up_private_rdns" type="text" placeholder="udp://192.168.1.1:53"></label>
             </div>
             <div class="dyn-block">
               <div class="dyn-head">

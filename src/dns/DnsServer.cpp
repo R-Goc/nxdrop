@@ -582,12 +582,15 @@ void DnsServer::async_worker_loop() {
     }
 
     if (job.background_refresh) {
-      const auto refresh_res = resolver_
-                                   .resolve(resolver_.ctx, DnsQueryView{.wire = job.query_wire,
-                                                                        .client_port = job.peer.port(),
-                                                                        .is_tcp = false,
-                                                                        .bypass_cache = true})
-                                   .sync_wait();
+      const auto refresh_res =
+          resolver_
+              .resolve(resolver_.ctx, DnsQueryView{.wire = job.query_wire,
+                                                   .client_port = job.peer.port(),
+                                                   .is_tcp = false,
+                                                   .bypass_cache = true,
+                                                   .override_upstreams = job.client_ctx.upstreams,
+                                                   .upstream_group_hash = job.client_ctx.upstream_group_hash})
+              .sync_wait();
       if (!refresh_res && config_.metrics != nullptr) {
         config_.metrics->inc_upstream_errors(config_.worker_id);
       }
@@ -596,8 +599,11 @@ void DnsServer::async_worker_loop() {
 
     const auto resp_res =
         resolver_
-            .resolve(resolver_.ctx,
-                     DnsQueryView{.wire = job.query_wire, .client_port = job.peer.port(), .is_tcp = false})
+            .resolve(resolver_.ctx, DnsQueryView{.wire = job.query_wire,
+                                                 .client_port = job.peer.port(),
+                                                 .is_tcp = false,
+                                                 .override_upstreams = job.client_ctx.upstreams,
+                                                 .upstream_group_hash = job.client_ctx.upstream_group_hash})
             .sync_wait();
     const auto final_res = finalize_resolved_response(job.query_wire, job.question, job.client_ctx, job.snapshot,
                                                       job.started_at, resp_res, reply_buf);
@@ -746,9 +752,13 @@ Result<std::size_t> DnsServer::process_query(std::span<const std::byte> query_wi
     }
   }
 
-  const auto resp_res =
-      resolver_.resolve(resolver_.ctx, DnsQueryView{.wire = query_wire, .client_port = peer.port(), .is_tcp = is_tcp})
-          .sync_wait();
+  const auto resp_res = resolver_
+                            .resolve(resolver_.ctx, DnsQueryView{.wire = query_wire,
+                                                                 .client_port = peer.port(),
+                                                                 .is_tcp = is_tcp,
+                                                                 .override_upstreams = client_ctx.upstreams,
+                                                                 .upstream_group_hash = client_ctx.upstream_group_hash})
+                            .sync_wait();
   const auto finalized =
       finalize_resolved_response(query_wire, question, client_ctx, snapshot, started_at, resp_res, response_buf);
   if (resp_res && resp_res->from_cache && resp_res->needs_refresh) {
@@ -831,7 +841,8 @@ void DnsServer::handle_query(std::span<const std::byte> query_wire, const Socket
 
   // Fast path: serve cache hits synchronously on the worker loop with zero heap allocations.
   if (resolver_.try_resolve_cached != nullptr) {
-    if (const auto cached_res = resolver_.try_resolve_cached(resolver_.ctx, question, reply_buf);
+    if (const auto cached_res =
+            resolver_.try_resolve_cached(resolver_.ctx, question, reply_buf, client_ctx.upstream_group_hash);
         cached_res.has_value()) {
       const CacheLookupStatus cache_status =
           cached_res->stale_hit ? CacheLookupStatus::StaleHit : CacheLookupStatus::Hit;

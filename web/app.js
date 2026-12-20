@@ -1203,6 +1203,7 @@
     $('clientIps').value = '';
     $('clientCidrs').value = '';
     $('clientTags').value = '';
+    $('clientUpstreams').value = '';
     $('clientFilteringEnabled').checked = true;
     $('clientCancelEditBtn').classList.add('hidden');
   }
@@ -1217,6 +1218,7 @@
     $('clientIps').value = (client.ips || []).join(', ');
     $('clientCidrs').value = (client.cidrs || []).join(', ');
     $('clientTags').value = (client.tags || []).join(', ');
+    $('clientUpstreams').value = (client.upstreams || []).join(', ');
     $('clientFilteringEnabled').checked = client.filtering_enabled !== false;
     $('clientCancelEditBtn').classList.toggle('hidden', !isEdit);
     (isEdit ? $('clientIps') : nameInp).focus();
@@ -1238,6 +1240,9 @@
       const tagsHtml = (cl.tags && cl.tags.length)
         ? cl.tags.map((t) => '<span class="badge b-category">' + esc(t) + '</span>').join(' ')
         : '<span class="meta-text">-</span>';
+      const upstreamsHtml = (cl.upstreams && cl.upstreams.length)
+        ? cl.upstreams.map((u) => '<code>' + esc(u) + '</code>').join(' ')
+        : '<span class="meta-text">-</span>';
       const filtOn = cl.filtering_enabled !== false;
       const filtBadge = filtOn
         ? '<span class="badge b-allow">Enabled</span>'
@@ -1247,13 +1252,14 @@
         '<td>' + ipsHtml + '</td>' +
         '<td>' + cidrsHtml + '</td>' +
         '<td>' + tagsHtml + '</td>' +
+        '<td>' + upstreamsHtml + '</td>' +
         '<td>' + filtBadge + '</td>' +
         '<td class="num"><span class="row-actions">' +
           '<button type="button" class="btn btn-sec btn-sm" data-edit-client-idx="' + idx + '">Edit</button>' +
           '<button type="button" class="btn btn-danger btn-sm" data-del-client="' + esc(cl.name) + '">Remove</button>' +
         '</span></td>' +
       '</tr>';
-    }).join('') : '<tr><td colspan="6" class="empty-cell">No static client overrides configured.</td></tr>';
+    }).join('') : '<tr><td colspan="7" class="empty-cell">No static client overrides configured.</td></tr>';
 
     $('dhcpLeasesMeta').textContent = fmtNum(leases.length) + ' lease' + (leases.length === 1 ? '' : 's');
     $('dhcpLeasesBody').innerHTML = leases.length ? leases.map((lease, idx) =>
@@ -1336,6 +1342,7 @@
     lines.push('listen_udp = ' + tomlQuote(s.listen_udp || '0.0.0.0:53'));
     lines.push('workers = ' + Math.max(0, Number(s.workers || 0)));
     lines.push('reuse_port = ' + (s.reuse_port ? 'true' : 'false'));
+    lines.push('io_backend = ' + tomlQuote(s.io_backend || 'auto'));
     lines.push('block_mode = ' + tomlQuote(s.block_mode || 'null_ip'));
     if (s.block_ipv4) lines.push('block_ipv4 = ' + tomlQuote(s.block_ipv4));
     if (s.block_ipv6) lines.push('block_ipv6 = ' + tomlQuote(s.block_ipv6));
@@ -1372,6 +1379,10 @@
     }
     if (u.bootstrap && u.bootstrap.length) {
       lines.push('bootstrap = ' + tomlStrArray(u.bootstrap));
+    }
+    lines.push('use_private_rdns = ' + (u.use_private_rdns === false ? 'false' : 'true'));
+    if (u.private_rdns && u.private_rdns.length) {
+      lines.push('private_rdns = ' + tomlStrArray(u.private_rdns));
     }
     (u.conditional || []).forEach((c) => {
       if (!c.domain) return;
@@ -1434,6 +1445,7 @@
       if (cl.ips && cl.ips.length) lines.push('ips = ' + tomlStrArray(cl.ips));
       if (cl.cidrs && cl.cidrs.length) lines.push('cidrs = ' + tomlStrArray(cl.cidrs));
       if (cl.tags && cl.tags.length) lines.push('tags = ' + tomlStrArray(cl.tags));
+      if (cl.upstreams && cl.upstreams.length) lines.push('upstreams = ' + tomlStrArray(cl.upstreams));
       if (cl.filtering_enabled === false) lines.push('filtering_enabled = false');
     });
 
@@ -1533,12 +1545,13 @@
     ]));
   }
 
-  function addClientRow(name = '', ips = [], cidrs = [], tags = [], filteringEnabled = true) {
+  function addClientRow(name = '', ips = [], cidrs = [], tags = [], upstreams = [], filteringEnabled = true) {
     $('cfgClientsWrap').appendChild(makeDynRow([
       { name: 'name', placeholder: 'Client name', value: name },
       { name: 'ips', placeholder: 'IPs (comma-sep)', value: (ips || []).join(', ') },
       { name: 'cidrs', placeholder: 'CIDRs (comma-sep)', value: (cidrs || []).join(', ') },
       { name: 'tags', placeholder: 'Tags (comma-sep)', value: (tags || []).join(', ') },
+      { name: 'upstreams', placeholder: 'Custom upstreams (comma-sep)', value: (upstreams || []).join(', ') },
       { name: 'filtering_enabled', type: 'checkbox', label: 'Filter', checked: filteringEnabled !== false }
     ]));
   }
@@ -1553,6 +1566,7 @@
     $('cfg_listen_tcp').value = s.listen_tcp || '';
     $('cfg_workers').value = s.workers ?? 0;
     $('cfg_reuse_port').checked = Boolean(s.reuse_port);
+    $('cfg_io_backend').value = s.io_backend || 'auto';
     $('cfg_block_mode').value = s.block_mode || 'null_ip';
     $('cfg_block_ipv4').value = s.block_ipv4 || '';
     $('cfg_block_ipv6').value = s.block_ipv6 || '';
@@ -1573,6 +1587,8 @@
     $('cfg_up_timeout').value = u.timeout_ms ?? 2000;
     $('cfg_up_fallbacks').value = (u.fallbacks || []).join(', ');
     $('cfg_up_bootstrap').value = (u.bootstrap || []).join(', ');
+    $('cfg_up_use_private_rdns').checked = u.use_private_rdns !== false;
+    $('cfg_up_private_rdns').value = (u.private_rdns || []).join(', ');
     $('cfgUpstreamsList').innerHTML = '';
     (u.servers || []).forEach((srv) => addUpstreamRow(srv));
     $('cfgCondList').innerHTML = '';
@@ -1600,7 +1616,7 @@
     state.cfgSafeSearchEngines = Array.isArray(r.safe_search_engines) ? r.safe_search_engines.slice() : [];
 
     $('cfgClientsWrap').innerHTML = '';
-    (data.clients || []).forEach((cl) => addClientRow(cl.name, cl.ips, cl.cidrs, cl.tags, cl.filtering_enabled));
+    (data.clients || []).forEach((cl) => addClientRow(cl.name, cl.ips, cl.cidrs, cl.tags, cl.upstreams, cl.filtering_enabled));
 
     const a = data.admin || {};
     $('cfg_admin_enabled').checked = Boolean(a.enabled);
@@ -1659,6 +1675,7 @@
         ips: splitCsv(row.querySelector('[data-field="ips"]').value),
         cidrs: splitCsv(row.querySelector('[data-field="cidrs"]').value),
         tags: splitCsv(row.querySelector('[data-field="tags"]').value),
+        upstreams: splitCsv(row.querySelector('[data-field="upstreams"]').value),
         filtering_enabled: row.querySelector('[data-field="filtering_enabled"]').checked
       }))
       .filter((cl) => cl.name);
@@ -1669,6 +1686,7 @@
         listen_tcp: $('cfg_listen_tcp').value.trim(),
         workers: Number($('cfg_workers').value || 0),
         reuse_port: $('cfg_reuse_port').checked,
+        io_backend: $('cfg_io_backend').value || 'auto',
         block_mode: $('cfg_block_mode').value,
         block_ipv4: $('cfg_block_ipv4').value.trim(),
         block_ipv6: $('cfg_block_ipv6').value.trim(),
@@ -1692,6 +1710,8 @@
         servers: upServers,
         fallbacks: splitCsv($('cfg_up_fallbacks').value),
         bootstrap: splitCsv($('cfg_up_bootstrap').value),
+        use_private_rdns: $('cfg_up_use_private_rdns').checked,
+        private_rdns: splitCsv($('cfg_up_private_rdns').value),
         conditional
       },
       cache: {
@@ -2212,6 +2232,7 @@
         ips: splitCsv($('clientIps').value),
         cidrs: splitCsv($('clientCidrs').value),
         tags: splitCsv($('clientTags').value),
+        upstreams: splitCsv($('clientUpstreams').value),
         filtering_enabled: $('clientFilteringEnabled').checked
       };
       const btn = $('clientSaveBtn');

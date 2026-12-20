@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <dns/DnsMessage.hpp>
 #include <span>
+#include <transport/UpstreamEndpoint.hpp>
 #include <vector>
 
 namespace nxdrop {
@@ -15,6 +16,8 @@ struct DnsQueryView {
   std::uint16_t client_port{0};
   bool is_tcp{false};
   bool bypass_cache{false};
+  std::span<const UpstreamEndpoint> override_upstreams{};
+  std::uint64_t upstream_group_hash{0};
 };
 
 struct DnsResponse {
@@ -38,7 +41,8 @@ struct ResolverBackend {
   void *ctx = nullptr;
   const char *name = nullptr;
   Result<CachedResolveResult> (*try_resolve_cached)(void *ctx, const DnsQuestion &question,
-                                                    std::span<std::byte> out_buf) = nullptr;
+                                                    std::span<std::byte> out_buf,
+                                                    std::uint64_t upstream_group_hash) = nullptr;
 };
 
 } // namespace nxdrop

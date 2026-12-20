@@ -8,6 +8,7 @@
 #include <cstring>
 #include <dns/DnsMessage.hpp>
 #include <dns/DnsServer.hpp>
+#include <io/IoBackend.hpp>
 #include <io/SocketUtil.hpp>
 #include <memory>
 #include <openssl/bio.h>
@@ -16,6 +17,7 @@
 #include <openssl/x509.h>
 #include <poll.h>
 #include <resolver/ForwardingResolver.hpp>
+#include <rules/ClientMatcher.hpp>
 #include <rules/RuleEngine.hpp>
 #include <span>
 #include <string>
@@ -895,4 +897,161 @@ TEST_CASE("Bootstrap DNS resolves hostname-based upstreams via configured bootst
   REQUIRE(std::to_integer<std::uint8_t>(r2->wire.back()) == 42);
   CHECK(bootstrap_srv.hits.load() == 1);
   CHECK(mock_upstream.hits.load() == 2);
+}
+
+TEST_CASE("select_io_backend honors explicit Epoll preference", "[io][backend]") {
+  auto backend_res = select_io_backend(IoBackendConfig{
+      .sq_entries = 64,
+      .cq_entries = 128,
+      .batch_size = 16,
+      .prefer_io_uring = true,
+      .preference = IoBackendPreference::Epoll,
+  });
+  REQUIRE(backend_res.has_value());
+  CHECK(std::string_view(backend_res->name) == "epoll");
+  backend_res->destroy(backend_res->ctx);
+}
+
+TEST_CASE("is_private_rdns_qname matches RFC1918, CGNAT, link-local, loopback, and IPv6 ULA/link-local",
+          "[resolver][rdns]") {
+  CHECK(is_private_rdns_qname("1.1.168.192.in-addr.arpa"));
+  CHECK(is_private_rdns_qname("168.192.IN-ADDR.ARPA."));
+  CHECK(is_private_rdns_qname("5.4.3.10.in-addr.arpa"));
+  CHECK(is_private_rdns_qname("1.0.0.127.in-addr.arpa"));
+  CHECK(is_private_rdns_qname("10.1.254.169.in-addr.arpa"));
+  CHECK(is_private_rdns_qname("1.0.16.172.in-addr.arpa"));
+  CHECK(is_private_rdns_qname("1.0.31.172.in-addr.arpa"));
+  CHECK(is_private_rdns_qname("1.0.64.100.in-addr.arpa"));
+  CHECK(is_private_rdns_qname("1.0.127.100.in-addr.arpa"));
+  CHECK(is_private_rdns_qname("1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.c.f.ip6.arpa"));
+  CHECK(is_private_rdns_qname("1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.d.f.ip6.arpa."));
+  CHECK(is_private_rdns_qname("1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.8.e.f.ip6.arpa"));
+  CHECK(is_private_rdns_qname("1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.b.e.f.ip6.arpa"));
+
+  CHECK_FALSE(is_private_rdns_qname("8.8.8.8.in-addr.arpa"));
+  CHECK_FALSE(is_private_rdns_qname("1.0.15.172.in-addr.arpa"));
+  CHECK_FALSE(is_private_rdns_qname("1.0.32.172.in-addr.arpa"));
+  CHECK_FALSE(is_private_rdns_qname("1.0.63.100.in-addr.arpa"));
+  CHECK_FALSE(is_private_rdns_qname("1.0.128.100.in-addr.arpa"));
+  CHECK_FALSE(is_private_rdns_qname("1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.7.e.f.ip6.arpa"));
+  CHECK_FALSE(is_private_rdns_qname("example.com"));
+  CHECK_FALSE(is_private_rdns_qname(""));
+}
+
+TEST_CASE("ForwardingResolver routes private PTR queries to private_rdns and resolves hostnames", "[resolver][rdns]") {
+  const auto make_ptr_server = [](std::string_view hostname) {
+    struct PtrServer {
+      int fd{-1};
+      SocketAddr addr{};
+      std::atomic<bool> stop{false};
+      std::atomic<int> hits{0};
+      std::thread thr;
+
+      ~PtrServer() {
+        stop.store(true, std::memory_order_relaxed);
+        if (thr.joinable()) {
+          thr.join();
+        }
+        if (fd >= 0) {
+          ::close(fd);
+        }
+      }
+    };
+    auto srv = std::make_unique<PtrServer>();
+    const auto lo_zero = SocketAddr::from_ipv4("127.0.0.1", 0);
+    REQUIRE(lo_zero.has_value());
+    const auto fd_res = create_udp_socket(*lo_zero, false);
+    REQUIRE(fd_res.has_value());
+    srv->fd = *fd_res;
+    const auto addr_res = get_bound_addr(srv->fd);
+    REQUIRE(addr_res.has_value());
+    srv->addr = *addr_res;
+
+    const std::string target_name(hostname);
+    srv->thr = std::thread([ptr = srv.get(), target_name] {
+      std::array<std::byte, 4096> buf{};
+      while (!ptr->stop.load(std::memory_order_relaxed)) {
+        pollfd pfd{};
+        pfd.fd = ptr->fd;
+        pfd.events = POLLIN;
+        if (::poll(&pfd, 1, 20) <= 0) {
+          continue;
+        }
+        SocketAddr peer{};
+        peer.len = sizeof(peer.storage);
+        const ssize_t n = ::recvfrom(ptr->fd, buf.data(), buf.size(), 0, peer.raw(), &peer.len);
+        if (n <= 0) {
+          continue;
+        }
+        DnsQuestion q{};
+        if (!parse_dns_query(std::span<const std::byte>(buf.data(), static_cast<std::size_t>(n)), q)) {
+          continue;
+        }
+        ptr->hits.fetch_add(1, std::memory_order_relaxed);
+        std::vector<std::byte> resp;
+        NXDROP_TU::append_u16(resp, q.id);
+        NXDROP_TU::append_u16(resp, static_cast<std::uint16_t>(kDnsFlagQr | kDnsFlagRd | kDnsFlagRa));
+        NXDROP_TU::append_u16(resp, 1);
+        NXDROP_TU::append_u16(resp, 1);
+        NXDROP_TU::append_u16(resp, 0);
+        NXDROP_TU::append_u16(resp, 0);
+        NXDROP_TU::append_qname(resp, q.qname());
+        NXDROP_TU::append_u16(resp, q.qtype);
+        NXDROP_TU::append_u16(resp, kDnsClassIn);
+        NXDROP_TU::append_u16(resp, 0xC00CU);
+        NXDROP_TU::append_u16(resp, kDnsTypePtr);
+        NXDROP_TU::append_u16(resp, kDnsClassIn);
+        NXDROP_TU::append_u32(resp, 60);
+        std::vector<std::byte> rdata;
+        NXDROP_TU::append_qname(rdata, target_name);
+        NXDROP_TU::append_u16(resp, static_cast<std::uint16_t>(rdata.size()));
+        resp.insert(resp.end(), rdata.begin(), rdata.end());
+        (void)::sendto(ptr->fd, resp.data(), resp.size(), 0, peer.raw(), peer.len);
+      }
+    });
+    return srv;
+  };
+
+  auto private_srv = make_ptr_server("printer.lan");
+  auto global_srv = make_ptr_server("dns.google");
+
+  auto resolver_res = ForwardingResolver::create(ForwardingResolverConfig{
+      .upstreams = {global_srv->addr},
+      .upstream_timeout_ms = 1000,
+      .cache_config = DnsCacheConfig{.shard_count = 1, .max_entries_per_shard = 64},
+      .policy = UpstreamPolicy::Fastest,
+      .private_rdns = {private_srv->addr},
+      .use_private_rdns = true,
+  });
+  REQUIRE(resolver_res.has_value());
+  auto resolver = std::move(*resolver_res);
+
+  const auto q_priv = NXDROP_TU::make_query(0xE001, "1.1.168.192.in-addr.arpa", kDnsTypePtr);
+  const auto r_priv = resolver->resolve(DnsQueryView{.wire = q_priv}).sync_wait();
+  REQUIRE(r_priv.has_value());
+  std::vector<std::string> priv_targets;
+  REQUIRE(extract_ptr_targets(r_priv->wire, priv_targets).has_value());
+  REQUIRE(priv_targets == std::vector<std::string>{"printer.lan"});
+  CHECK(private_srv->hits.load() == 1);
+  CHECK(global_srv->hits.load() == 0);
+
+  const auto q_pub = NXDROP_TU::make_query(0xE002, "8.8.8.8.in-addr.arpa", kDnsTypePtr);
+  const auto r_pub = resolver->resolve(DnsQueryView{.wire = q_pub}).sync_wait();
+  REQUIRE(r_pub.has_value());
+  std::vector<std::string> pub_targets;
+  REQUIRE(extract_ptr_targets(r_pub->wire, pub_targets).has_value());
+  REQUIRE(pub_targets == std::vector<std::string>{"dns.google"});
+  CHECK(private_srv->hits.load() == 1);
+  CHECK(global_srv->hits.load() == 1);
+
+  const auto ip = IpAddr::parse("192.168.1.1");
+  REQUIRE(ip.has_value());
+  const std::array<UpstreamEndpoint, 1> rdns_eps{UpstreamEndpoint(private_srv->addr)};
+  const auto ptr_name = resolve_ptr_hostname(*ip, rdns_eps, 1000);
+  REQUIRE(ptr_name.has_value());
+  CHECK(*ptr_name == "printer.lan");
+
+  ClientRegistry registry;
+  registry.cache_rdns_name(*ip, *ptr_name);
+  CHECK(registry.resolve(*ip).name == "printer.lan");
 }

@@ -9,6 +9,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <transport/UpstreamEndpoint.hpp>
 #include <unordered_map>
 #include <vector>
 
@@ -63,6 +64,8 @@ struct ClientDefinition {
   std::vector<CidrPrefix> cidrs;
   std::vector<std::string> tags;
   bool filtering_enabled{true};
+  std::vector<UpstreamEndpoint> upstreams{}; // NOLINT(readability-redundant-member-init)
+  std::uint64_t upstream_group_hash{0};
 };
 
 struct ClientContext {
@@ -70,9 +73,13 @@ struct ClientContext {
   std::string name;
   std::vector<std::string> tags;
   bool filtering_enabled{true};
+  std::vector<UpstreamEndpoint> upstreams{}; // NOLINT(readability-redundant-member-init)
+  std::uint64_t upstream_group_hash{0};
 
   [[nodiscard]] bool has_tag(std::string_view tag) const noexcept;
 };
+
+[[nodiscard]] std::uint64_t hash_upstream_group(std::span<const UpstreamEndpoint> endpoints);
 
 struct DhcpLease {
   IpAddr ip{};
@@ -106,6 +113,7 @@ public:
   void replace_static_clients(std::vector<ClientDefinition> defs);
   std::size_t load_dhcp_leases(std::string_view contents);
   [[nodiscard]] Result<bool> reload_dhcp_leases_if_changed(const std::string &path);
+  void cache_rdns_name(const IpAddr &ip, std::string_view hostname);
 
   [[nodiscard]] ClientContext resolve(const IpAddr &ip) const;
   [[nodiscard]] ClientContext resolve(const SocketAddr &peer) const;
@@ -118,6 +126,7 @@ private:
   mutable std::shared_mutex mu_;
   std::vector<ClientDefinition> clients_;
   std::unordered_map<IpAddr, std::string, IpAddrHash> dhcp_leases_;
+  std::unordered_map<IpAddr, std::string, IpAddrHash> rdns_cache_;
   bool has_dhcp_stat_{false};
   std::int64_t last_dhcp_mtime_sec_{0};
   std::int64_t last_dhcp_mtime_nsec_{0};

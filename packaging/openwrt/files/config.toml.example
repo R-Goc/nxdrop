@@ -20,6 +20,7 @@ listen_udp = "0.0.0.0:53"
 listen_tcp = "0.0.0.0:53"
 workers = 0                # 0 = auto-detect CPU cores
 reuse_port = true
+io_backend = "auto"        # auto | io_uring | epoll
 block_mode = "null_ip"     # null_ip | nxdomain | refused | custom_ip
 # block_ipv4 = "192.168.1.1"
 # block_ipv6 = "fd00::1"
@@ -52,6 +53,11 @@ servers = [
 # bootstrap = [
 #     "9.9.9.9:53",
 #     "1.1.1.1:53",
+# ]
+# Private reverse DNS (PTR) servers for RFC 1918 / CGNAT / link-local / loopback / ULA ranges:
+use_private_rdns = true
+# private_rdns = [
+#     "udp://192.168.1.1:53",
 # ]
 
 [[upstreams.conditional]]
@@ -95,6 +101,7 @@ name = "kids-tablet"
 ips = ["192.168.1.50"]
 cidrs = ["192.168.10.0/24"]
 tags = ["kids", "safe"]
+# upstreams = ["tls://family.adguard-dns.com:853"]
 
 [admin]
 enabled = true

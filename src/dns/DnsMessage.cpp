@@ -943,6 +943,41 @@ Status extract_cname_targets(std::span<const std::byte> response_wire, std::vect
   return {};
 }
 
+Status extract_ptr_targets(std::span<const std::byte> response_wire, std::vector<std::string> &out) {
+  DnsHeader hdr{};
+  if (const auto st = parse_dns_header(response_wire, hdr); !st) {
+    return st;
+  }
+
+  std::size_t offset = kDnsHeaderSize;
+  if (const auto st = NXDROP_TU::skip_questions(response_wire, hdr.qdcount, offset); !st) {
+    return st;
+  }
+
+  for (std::uint16_t i = 0; i < hdr.ancount; ++i) {
+    NXDROP_TU::ParsedRrHeader rr{};
+    if (const auto st = NXDROP_TU::parse_rr_header(response_wire, offset, rr); !st) {
+      return st;
+    }
+    if (rr.rr_class == kDnsClassIn && rr.type == kDnsTypePtr) {
+      std::array<char, kMaxDnsNameLen + 1> name_buf{};
+      std::uint16_t name_len = 0;
+      std::size_t rdata_end = 0;
+      if (const auto st = NXDROP_TU::decode_dns_name(response_wire, rr.rdata_offset, name_buf.data(),
+                                                     name_buf.size() - 1, &name_len, rdata_end);
+          !st) {
+        return st;
+      }
+      if (name_len > 0) {
+        out.emplace_back(name_buf.data(), name_len);
+      }
+    }
+    offset = rr.next_offset;
+  }
+
+  return {};
+}
+
 Status extract_answer_ips(std::span<const std::byte> response_wire, std::vector<std::string> &out) {
   DnsHeader hdr{};
   if (const auto st = parse_dns_header(response_wire, hdr); !st) {

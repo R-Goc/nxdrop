@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <dns/DnsCache.hpp>
 #include <dns/DnsMessage.hpp>
+#include <io/IoBackend.hpp>
 #include <io/SocketUtil.hpp>
 #include <optional>
 #include <resolver/ForwardingResolver.hpp>
@@ -20,6 +21,7 @@ struct ServerConfig {
   std::string listen_udp{"0.0.0.0:53"};
   std::uint32_t workers{0};
   bool reuse_port{true};
+  IoBackendPreference io_backend{IoBackendPreference::Auto};
   BlockMode block_mode{BlockMode::NullIp};
   std::string block_ipv4;
   std::string block_ipv6;
@@ -45,6 +47,8 @@ struct UpstreamsConfig {
   std::vector<UpstreamEndpoint> servers;
   std::vector<UpstreamEndpoint> fallbacks;
   std::vector<std::string> bootstrap;
+  std::vector<UpstreamEndpoint> private_rdns;
+  bool use_private_rdns{true};
   std::vector<ConditionalRule> conditional;
 };
 
@@ -87,6 +91,7 @@ struct StaticClientConfig {
   std::vector<std::string> ips;
   std::vector<std::string> cidrs;
   std::vector<std::string> tags;
+  std::vector<std::string> upstreams;
   bool filtering_enabled{true};
 
   bool operator==(const StaticClientConfig &) const = default;
@@ -131,6 +136,19 @@ struct NxdropConfig {
     return "round_robin";
   }
   return "fastest";
+}
+
+[[nodiscard]] std::optional<IoBackendPreference> parse_io_backend_preference(std::string_view text) noexcept;
+[[nodiscard]] constexpr std::string_view io_backend_preference_name(IoBackendPreference pref) noexcept {
+  switch (pref) {
+  case IoBackendPreference::Auto:
+    return "auto";
+  case IoBackendPreference::IoUring:
+    return "io_uring";
+  case IoBackendPreference::Epoll:
+    return "epoll";
+  }
+  return "auto";
 }
 
 [[nodiscard]] std::optional<BlockMode> parse_block_mode(std::string_view text) noexcept;

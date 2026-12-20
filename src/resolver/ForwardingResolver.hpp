@@ -5,12 +5,16 @@
 #include <dns/DnsCache.hpp>
 #include <memory>
 #include <resolver/ResolverBackend.hpp>
+#include <span>
 #include <string>
+#include <string_view>
 #include <transport/ConnectionPool.hpp>
 #include <transport/UpstreamEndpoint.hpp>
 #include <vector>
 
 namespace nxdrop {
+
+struct IpAddr;
 
 enum class UpstreamPolicy : std::uint8_t {
   Fastest = 0,
@@ -40,8 +44,10 @@ struct ForwardingResolverConfig {
   UpstreamPolicy policy{UpstreamPolicy::Fastest};
   std::vector<ConditionalRule> conditional_rules{}; // NOLINT(readability-redundant-member-init)
   ConnectionPoolConfig connection_pool_config{};
-  std::vector<UpstreamEndpoint> fallbacks{};   // NOLINT(readability-redundant-member-init)
-  std::vector<SocketAddr> bootstrap_servers{}; // NOLINT(readability-redundant-member-init)
+  std::vector<UpstreamEndpoint> fallbacks{};    // NOLINT(readability-redundant-member-init)
+  std::vector<SocketAddr> bootstrap_servers{};  // NOLINT(readability-redundant-member-init)
+  std::vector<UpstreamEndpoint> private_rdns{}; // NOLINT(readability-redundant-member-init)
+  bool use_private_rdns{true};
 };
 
 class ForwardingResolver {
@@ -64,8 +70,8 @@ public:
   [[nodiscard]] std::size_t cache_size() const noexcept;
   std::size_t clear_cache() noexcept;
 
-  [[nodiscard]] Result<CachedResolveResult> try_resolve_cached(const DnsQuestion &question,
-                                                               std::span<std::byte> out_buf);
+  [[nodiscard]] Result<CachedResolveResult>
+  try_resolve_cached(const DnsQuestion &question, std::span<std::byte> out_buf, std::uint64_t upstream_group_hash = 0);
   [[nodiscard]] Task<Result<DnsResponse>> resolve(DnsQueryView query);
 
   // Returns a non-owning ResolverBackend referencing this ForwardingResolver.
@@ -75,6 +81,11 @@ private:
   explicit ForwardingResolver(std::unique_ptr<Impl> impl) noexcept;
   std::unique_ptr<Impl> impl_;
 };
+
+[[nodiscard]] bool is_private_rdns_qname(std::string_view qname) noexcept;
+
+[[nodiscard]] Result<std::string> resolve_ptr_hostname(const IpAddr &ip, std::span<const UpstreamEndpoint> private_rdns,
+                                                       int timeout_ms = 1000);
 
 [[nodiscard]] Result<ResolverBackend> create_forwarding_resolver(const ForwardingResolverConfig &config);
 

@@ -767,9 +767,10 @@ struct JsonStringArrayResult {
     }
     const StaticClientConfig &cl = ov.clients[i];
     clients_json +=
-        std::format(R"({{"name":"{}","ips":{},"cidrs":{},"tags":{},"filtering_enabled":{}}})",
+        std::format(R"({{"name":"{}","ips":{},"cidrs":{},"tags":{},"upstreams":{},"filtering_enabled":{}}})",
                     escape_json_string(cl.name), format_json_string_array(cl.ips), format_json_string_array(cl.cidrs),
-                    format_json_string_array(cl.tags), cl.filtering_enabled ? "true" : "false");
+                    format_json_string_array(cl.tags), format_json_string_array(cl.upstreams),
+                    cl.filtering_enabled ? "true" : "false");
   }
   clients_json.push_back(']');
 
@@ -2139,6 +2140,19 @@ struct AdminServer::Impl {
       res.status = 400;
       res.set_content(R"({"error":"tags must be an array of strings"})", "application/json");
       return;
+    }
+    if (!NXDROP_TU::parse_json_string_array_field(req.body, "upstreams", client.upstreams, found)) {
+      res.status = 400;
+      res.set_content(R"({"error":"upstreams must be an array of strings"})", "application/json");
+      return;
+    }
+    for (std::string &url_str : client.upstreams) {
+      url_str = std::string(NXDROP_TU::trim_ascii(url_str));
+      if (!parse_upstream_url(url_str)) {
+        res.status = 400;
+        res.set_content(R"({"error":"invalid upstream URL in upstreams"})", "application/json");
+        return;
+      }
     }
     for (std::string &ip_str : client.ips) {
       ip_str = std::string(NXDROP_TU::trim_ascii(ip_str));

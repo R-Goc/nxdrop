@@ -4,6 +4,7 @@
 #include <array>
 #include <atomic>
 #include <cctype>
+#include <charconv>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -12,11 +13,13 @@
 #include <memory>
 #include <mutex>
 #include <numeric>
+#include <rules/ClientMatcher.hpp>
 #include <string>
 #include <string_view>
 #include <thread>
 #include <transport/ConnectionPool.hpp>
 #include <transport/DnsTransport.hpp>
+#include <unordered_map>
 #include <vector>
 
 namespace nxdrop {
@@ -134,6 +137,117 @@ struct ParallelRaceState {
   return pool_cfg;
 }
 
+[[nodiscard]] bool endpoints_match(const std::vector<UpstreamEndpoint> &a, std::span<const UpstreamEndpoint> b) {
+  if (a.size() != b.size()) {
+    return false;
+  }
+  for (std::size_t i = 0; i < a.size(); ++i) {
+    if (format_upstream_url(a[i]) != format_upstream_url(b[i])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+[[nodiscard]] constexpr char lower_ascii_char(char c) noexcept {
+  if (c >= 'A' && c <= 'Z') {
+    return static_cast<char>(c + ('a' - 'A'));
+  }
+  return c;
+}
+
+[[nodiscard]] bool iequals_domain_suffix(std::string_view qname, std::string_view suffix) noexcept {
+  if (suffix.empty() || qname.size() < suffix.size()) {
+    return false;
+  }
+  const std::size_t offset = qname.size() - suffix.size();
+  for (std::size_t i = 0; i < suffix.size(); ++i) {
+    if (lower_ascii_char(qname[offset + i]) != lower_ascii_char(suffix[i])) {
+      return false;
+    }
+  }
+  return offset == 0 || qname[offset - 1] == '.';
+}
+
+[[nodiscard]] bool match_in_addr_octet_range(std::string_view qname, std::string_view parent_suffix,
+                                             std::uint32_t min_octet, std::uint32_t max_octet) noexcept {
+  if (!iequals_domain_suffix(qname, parent_suffix) || qname.size() <= parent_suffix.size() + 1U) {
+    return false;
+  }
+  const std::string_view prefix = qname.substr(0, qname.size() - parent_suffix.size() - 1U);
+  const std::size_t dot = prefix.rfind('.');
+  const std::string_view label = (dot == std::string_view::npos) ? prefix : prefix.substr(dot + 1U);
+  if (label.empty() || label.size() > 3U) {
+    return false;
+  }
+  for (const char c : label) {
+    if (c < '0' || c > '9') {
+      return false;
+    }
+  }
+  std::uint32_t val = 0;
+  const auto [ptr, ec] = std::from_chars(label.data(), label.data() + label.size(), val);
+  if (ec != std::errc{} || ptr != label.data() + label.size()) {
+    return false;
+  }
+  return val >= min_octet && val <= max_octet;
+}
+
+[[nodiscard]] std::string format_ptr_qname(const IpAddr &ip) {
+  if (ip.family == IpFamily::V4) {
+    return std::to_string(ip.bytes[3]) + "." + std::to_string(ip.bytes[2]) + "." + std::to_string(ip.bytes[1]) + "." +
+           std::to_string(ip.bytes[0]) + ".in-addr.arpa";
+  }
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::string out;
+  out.reserve(72);
+  for (std::size_t idx = 16; idx > 0; --idx) {
+    const std::uint8_t b = ip.bytes[idx - 1];
+    out.push_back(kHex[b & 0x0FU]);
+    out.push_back('.');
+    out.push_back(kHex[(b >> 4U) & 0x0FU]);
+    out.push_back('.');
+  }
+  out += "ip6.arpa";
+  return out;
+}
+
+[[nodiscard]] std::vector<std::byte> build_ptr_query(std::uint16_t id, std::string_view qname) {
+  std::vector<std::byte> pkt;
+  pkt.reserve(64);
+  const auto push16 = [&](std::uint16_t v) {
+    pkt.push_back(static_cast<std::byte>((static_cast<std::uint32_t>(v) >> 8U) & 0xFFU));
+    pkt.push_back(static_cast<std::byte>(static_cast<std::uint32_t>(v) & 0xFFU));
+  };
+  push16(id);
+  push16(kDnsFlagRd);
+  push16(1);
+  push16(0);
+  push16(0);
+  push16(0);
+
+  std::size_t pos = 0;
+  while (pos < qname.size()) {
+    const std::size_t dot = qname.find('.', pos);
+    const std::size_t end = (dot == std::string_view::npos) ? qname.size() : dot;
+    const std::size_t len = end - pos;
+    pkt.push_back(static_cast<std::byte>(len));
+    for (std::size_t i = pos; i < end; ++i) {
+      pkt.push_back(static_cast<std::byte>(qname[i]));
+    }
+    if (dot == std::string_view::npos) {
+      break;
+    }
+    pos = dot + 1;
+  }
+  pkt.push_back(std::byte{0});
+  push16(kDnsTypePtr);
+  push16(kDnsClassIn);
+  return pkt;
+}
+
+std::atomic<std::uint16_t> g_ptr_txid{1};
+
 void append_pool_health(const UpstreamPool &pool, bool is_fallback, std::vector<UpstreamHealthSnapshot> &out) {
   const std::scoped_lock lock(pool.stats_mu);
   for (std::size_t i = 0; i < pool.endpoints.size(); ++i) {
@@ -157,18 +271,24 @@ void append_pool_health(const UpstreamPool &pool, bool is_fallback, std::vector<
 struct ForwardingResolver::Impl {
   std::unique_ptr<NXDROP_TU::UpstreamPool> default_pool;
   std::unique_ptr<NXDROP_TU::UpstreamPool> fallback_pool;
+  std::unique_ptr<NXDROP_TU::UpstreamPool> private_rdns_pool;
+  bool use_private_rdns{true};
   std::vector<NXDROP_TU::CompiledConditionalRule> conditional_rules;
   int upstream_timeout_ms{2000};
   DnsCache cache;
   ConnectionPool conn_pool;
   std::atomic<std::uint8_t> policy{static_cast<std::uint8_t>(UpstreamPolicy::Fastest)};
+  std::mutex override_pools_mu;
+  std::unordered_map<std::uint64_t, std::shared_ptr<NXDROP_TU::UpstreamPool>> override_pools;
   std::mutex race_threads_mu;
   std::vector<std::thread> race_threads;
 
   explicit Impl(const ForwardingResolverConfig &cfg)
       : default_pool(std::make_unique<NXDROP_TU::UpstreamPool>(cfg.upstreams)),
         fallback_pool(cfg.fallbacks.empty() ? nullptr : std::make_unique<NXDROP_TU::UpstreamPool>(cfg.fallbacks)),
-        upstream_timeout_ms(cfg.upstream_timeout_ms), cache(cfg.cache_config),
+        private_rdns_pool(cfg.private_rdns.empty() ? nullptr
+                                                   : std::make_unique<NXDROP_TU::UpstreamPool>(cfg.private_rdns)),
+        use_private_rdns(cfg.use_private_rdns), upstream_timeout_ms(cfg.upstream_timeout_ms), cache(cfg.cache_config),
         conn_pool(NXDROP_TU::make_pool_config(cfg)), policy(static_cast<std::uint8_t>(cfg.policy)) {
     conditional_rules.reserve(cfg.conditional_rules.size());
     for (const ConditionalRule &rule : cfg.conditional_rules) {
@@ -193,6 +313,32 @@ struct ForwardingResolver::Impl {
         t.join();
       }
     }
+  }
+
+  [[nodiscard]] std::shared_ptr<NXDROP_TU::UpstreamPool>
+  get_or_create_override_pool(std::span<const UpstreamEndpoint> endpoints, std::uint64_t group_hash) {
+    {
+      const std::scoped_lock lock(override_pools_mu);
+      if (const auto it = override_pools.find(group_hash); it != override_pools.end()) {
+        if (NXDROP_TU::endpoints_match(it->second->endpoints, endpoints)) {
+          return it->second;
+        }
+      }
+    }
+    auto pool =
+        std::make_shared<NXDROP_TU::UpstreamPool>(std::vector<UpstreamEndpoint>(endpoints.begin(), endpoints.end()));
+    {
+      const std::scoped_lock lock(override_pools_mu);
+      constexpr std::size_t kMaxOverridePools = 256;
+      if (override_pools.size() < kMaxOverridePools) {
+        if (const auto [it, inserted] = override_pools.emplace(group_hash, pool); !inserted) {
+          if (NXDROP_TU::endpoints_match(it->second->endpoints, endpoints)) {
+            return it->second;
+          }
+        }
+      }
+    }
+    return pool;
   }
 
   [[nodiscard]] NXDROP_TU::UpstreamPool &select_pool(std::string_view qname) const noexcept {
@@ -335,6 +481,12 @@ Result<std::unique_ptr<ForwardingResolver>> ForwardingResolver::create(const For
           Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "invalid fallback upstream endpoint"});
     }
   }
+  for (const UpstreamEndpoint &ep : config.private_rdns) {
+    if (!ep.valid()) {
+      return std::unexpected(Error{
+          .code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "invalid private_rdns upstream endpoint"});
+    }
+  }
   for (const SocketAddr &bs : config.bootstrap_servers) {
     if (!bs.valid()) {
       return std::unexpected(
@@ -379,12 +531,14 @@ std::vector<UpstreamHealthSnapshot> ForwardingResolver::upstream_health() const 
 }
 
 Result<CachedResolveResult> ForwardingResolver::try_resolve_cached(const DnsQuestion &question,
-                                                                   std::span<std::byte> out_buf) {
+                                                                   std::span<std::byte> out_buf,
+                                                                   std::uint64_t upstream_group_hash) {
   const DnsCacheKeyView cache_key{
       .qname = question.qname(),
       .qtype = question.qtype,
       .qclass = question.qclass,
       .dnssec_ok = question.dnssec_ok,
+      .upstream_group_hash = upstream_group_hash,
   };
 
   const auto lookup_res = impl_->cache.lookup(cache_key, DnsCache::Clock::now(), out_buf, question.id);
@@ -405,11 +559,18 @@ Task<Result<DnsResponse>> ForwardingResolver::resolve(DnsQueryView query) {
     co_return std::unexpected(st.error());
   }
 
+  const bool has_override = !query.override_upstreams.empty();
+  const std::uint64_t effective_group_hash =
+      has_override ? ((query.upstream_group_hash != 0) ? query.upstream_group_hash
+                                                       : hash_upstream_group(query.override_upstreams))
+                   : 0ULL;
+
   const DnsCacheKeyView cache_key{
       .qname = question.qname(),
       .qtype = question.qtype,
       .qclass = question.qclass,
       .dnssec_ok = question.dnssec_ok,
+      .upstream_group_hash = effective_group_hash,
   };
 
   if (!query.bypass_cache) {
@@ -429,12 +590,22 @@ Task<Result<DnsResponse>> ForwardingResolver::resolve(DnsQueryView query) {
     }
   }
 
-  NXDROP_TU::UpstreamPool &pool = impl_->select_pool(question.qname());
   const UpstreamPolicy active_policy = policy();
+  Result<std::vector<std::byte>> upstream_res =
+      std::unexpected(Error{.code = ErrorCode::IoError, .sys_errno = 0, .message = "no upstreams configured"});
 
-  Result<std::vector<std::byte>> upstream_res = impl_->query_pool(pool, active_policy, query.wire, question.id);
-  if (!upstream_res && impl_->fallback_pool != nullptr) {
-    upstream_res = impl_->query_pool(*impl_->fallback_pool, active_policy, query.wire, question.id);
+  if (has_override) {
+    auto override_pool = impl_->get_or_create_override_pool(query.override_upstreams, effective_group_hash);
+    upstream_res = impl_->query_pool(*override_pool, active_policy, query.wire, question.id);
+  } else if (question.qtype == kDnsTypePtr && impl_->use_private_rdns && impl_->private_rdns_pool != nullptr &&
+             is_private_rdns_qname(question.qname())) {
+    upstream_res = impl_->query_pool(*impl_->private_rdns_pool, active_policy, query.wire, question.id);
+  } else {
+    NXDROP_TU::UpstreamPool &pool = impl_->select_pool(question.qname());
+    upstream_res = impl_->query_pool(pool, active_policy, query.wire, question.id);
+    if (!upstream_res && impl_->fallback_pool != nullptr) {
+      upstream_res = impl_->query_pool(*impl_->fallback_pool, active_policy, query.wire, question.id);
+    }
   }
 
   if (!upstream_res) {
@@ -456,6 +627,75 @@ Task<Result<DnsResponse>> ForwardingResolver::resolve(DnsQueryView query) {
   };
 }
 
+bool is_private_rdns_qname(std::string_view qname) noexcept {
+  while (!qname.empty() && qname.back() == '.') {
+    qname.remove_suffix(1);
+  }
+  if (qname.empty()) {
+    return false;
+  }
+  if (NXDROP_TU::iequals_domain_suffix(qname, "10.in-addr.arpa") ||
+      NXDROP_TU::iequals_domain_suffix(qname, "127.in-addr.arpa") ||
+      NXDROP_TU::iequals_domain_suffix(qname, "168.192.in-addr.arpa") ||
+      NXDROP_TU::iequals_domain_suffix(qname, "254.169.in-addr.arpa")) {
+    return true;
+  }
+  if (NXDROP_TU::match_in_addr_octet_range(qname, "172.in-addr.arpa", 16U, 31U) ||
+      NXDROP_TU::match_in_addr_octet_range(qname, "100.in-addr.arpa", 64U, 127U)) {
+    return true;
+  }
+  return NXDROP_TU::iequals_domain_suffix(qname, "c.f.ip6.arpa") ||
+         NXDROP_TU::iequals_domain_suffix(qname, "d.f.ip6.arpa") ||
+         NXDROP_TU::iequals_domain_suffix(qname, "8.e.f.ip6.arpa") ||
+         NXDROP_TU::iequals_domain_suffix(qname, "9.e.f.ip6.arpa") ||
+         NXDROP_TU::iequals_domain_suffix(qname, "a.e.f.ip6.arpa") ||
+         NXDROP_TU::iequals_domain_suffix(qname, "b.e.f.ip6.arpa");
+}
+
+Result<std::string> resolve_ptr_hostname(const IpAddr &ip, std::span<const UpstreamEndpoint> private_rdns,
+                                         int timeout_ms) {
+  if (!ip.valid()) {
+    return std::unexpected(
+        Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "invalid IP address for PTR lookup"});
+  }
+  if (private_rdns.empty()) {
+    return std::unexpected(
+        Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "no private_rdns upstreams configured"});
+  }
+  if (timeout_ms <= 0) {
+    return std::unexpected(
+        Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "timeout_ms must be positive"});
+  }
+
+  const std::string qname = NXDROP_TU::format_ptr_qname(ip);
+  const std::uint16_t txid = NXDROP_TU::g_ptr_txid.fetch_add(1, std::memory_order_relaxed);
+  const std::vector<std::byte> query = NXDROP_TU::build_ptr_query(txid, qname);
+  ConnectionPool pool;
+
+  Error last_err{.code = ErrorCode::NotFound, .sys_errno = 0, .message = "PTR record not found"};
+  for (const UpstreamEndpoint &ep : private_rdns) {
+    if (!ep.valid()) {
+      last_err = Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "invalid private_rdns endpoint"};
+      continue;
+    }
+    const auto resp = pool.exchange(ep, query, txid, timeout_ms);
+    if (!resp) {
+      last_err = resp.error();
+      continue;
+    }
+    std::vector<std::string> targets;
+    if (const auto st = extract_ptr_targets(*resp, targets); !st) {
+      last_err = st.error();
+      continue;
+    }
+    if (!targets.empty()) {
+      return targets.front();
+    }
+    last_err = Error{.code = ErrorCode::NotFound, .sys_errno = 0, .message = "PTR answer contained no hostname"};
+  }
+  return std::unexpected(last_err);
+}
+
 namespace {
 namespace NXDROP_TU {
 
@@ -465,9 +705,10 @@ Task<Result<DnsResponse>> forwarding_resolve_trampoline(void *raw_ctx, DnsQueryV
 }
 
 Result<CachedResolveResult> forwarding_try_cached_trampoline(void *raw_ctx, const DnsQuestion &question,
-                                                             std::span<std::byte> out_buf) {
+                                                             std::span<std::byte> out_buf,
+                                                             std::uint64_t upstream_group_hash) {
   auto *resolver = static_cast<ForwardingResolver *>(raw_ctx);
-  return resolver->try_resolve_cached(question, out_buf);
+  return resolver->try_resolve_cached(question, out_buf, upstream_group_hash);
 }
 
 void forwarding_destroy_trampoline(void *raw_ctx) { delete static_cast<ForwardingResolver *>(raw_ctx); }

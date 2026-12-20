@@ -124,6 +124,8 @@ struct DnsQuestion {
 
 [[nodiscard]] Status extract_cname_targets(std::span<const std::byte> response_wire, std::vector<std::string> &out);
 
+[[nodiscard]] Status extract_ptr_targets(std::span<const std::byte> response_wire, std::vector<std::string> &out);
+
 [[nodiscard]] Status extract_answer_ips(std::span<const std::byte> response_wire, std::vector<std::string> &out);
 
 } // namespace nxdrop

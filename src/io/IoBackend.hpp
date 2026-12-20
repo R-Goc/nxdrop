@@ -60,11 +60,18 @@ static_assert(kDefaultIoCqEntries >= kDefaultIoSqEntries && std::has_single_bit(
 static_assert(kDefaultIoBatchSize > 0);
 static_assert(kEpollDiskIoThreads > 0);
 
+enum class IoBackendPreference : std::uint8_t {
+  Auto = 0,
+  IoUring,
+  Epoll,
+};
+
 struct IoBackendConfig {
   std::uint32_t sq_entries{kDefaultIoSqEntries};
   std::uint32_t cq_entries{kDefaultIoCqEntries};
   std::uint32_t batch_size{kDefaultIoBatchSize};
   bool prefer_io_uring{true};
+  IoBackendPreference preference{IoBackendPreference::Auto};
 };
 
 struct IoBackend {

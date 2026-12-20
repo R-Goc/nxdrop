@@ -3525,3 +3525,129 @@ TEST_CASE("AdminServer rejects invalid custom rules with 400 and resolves Client
 
   admin.stop();
 }
+
+TEST_CASE("Config round-trips io_backend, private_rdns, use_private_rdns, and per-client upstreams",
+          "[config][io_backend][rdns][clients]") {
+  const std::string toml = R"(
+[server]
+listen_udp = "127.0.0.1:5353"
+io_backend = "epoll"
+
+[upstreams]
+policy = "fastest"
+timeout_ms = 1500
+servers = ["udp://1.1.1.1:53"]
+use_private_rdns = false
+private_rdns = ["udp://192.168.1.1:53", "tcp://10.0.0.1:53"]
+
+[[clients]]
+name = "family-tv"
+ips = ["192.168.1.44"]
+tags = ["kids"]
+upstreams = ["tls://family.adguard-dns.com:853", "udp://9.9.9.9:53"]
+)";
+
+  const auto cfg = nxdrop::load_config_from_string(toml);
+  REQUIRE(cfg.has_value());
+  CHECK(cfg->server.io_backend == nxdrop::IoBackendPreference::Epoll);
+  CHECK_FALSE(cfg->upstreams.use_private_rdns);
+  REQUIRE(cfg->upstreams.private_rdns.size() == 2);
+  CHECK(nxdrop::format_upstream_url(cfg->upstreams.private_rdns[0]) == "udp://192.168.1.1:53");
+  REQUIRE(cfg->clients.size() == 1);
+  CHECK(cfg->clients[0].upstreams == std::vector<std::string>{"tls://family.adguard-dns.com:853", "udp://9.9.9.9:53"});
+
+  const std::string serialized = nxdrop::serialize_config_to_toml(*cfg);
+  const auto reparsed = nxdrop::load_config_from_string(serialized);
+  REQUIRE(reparsed.has_value());
+  CHECK(reparsed->server.io_backend == nxdrop::IoBackendPreference::Epoll);
+  CHECK_FALSE(reparsed->upstreams.use_private_rdns);
+  REQUIRE(reparsed->upstreams.private_rdns.size() == 2);
+  REQUIRE(reparsed->clients.size() == 1);
+  CHECK(reparsed->clients[0].upstreams == cfg->clients[0].upstreams);
+
+  const std::string json = nxdrop::format_config_json(*cfg, "/tmp/nxdrop.toml", true);
+  CHECK(json.contains(R"("io_backend":"epoll")"));
+  CHECK(json.contains(R"("use_private_rdns":false)"));
+  CHECK(json.contains(R"("private_rdns":["udp://192.168.1.1:53","tcp://10.0.0.1:53"])"));
+  CHECK(json.contains(R"("upstreams":["tls://family.adguard-dns.com:853","udp://9.9.9.9:53"])"));
+
+  // Validation rejects invalid io_backend, private_rdns, and client upstream URLs.
+  CHECK_FALSE(nxdrop::load_config_from_string("[server]\nio_backend = \"kqueue\"\n").has_value());
+  CHECK_FALSE(nxdrop::load_config_from_string("[upstreams]\nprivate_rdns = [\"ftp://bad\"]\n").has_value());
+  CHECK_FALSE(
+      nxdrop::load_config_from_string("[[clients]]\nname = \"x\"\nupstreams = [\"not://valid\"]\n").has_value());
+}
+
+TEST_CASE("AdminServer POST/GET /api/clients validates and persists per-client upstreams",
+          "[admin][clients][upstreams][e2e]") {
+  const NXDROP_TU::TempFileGuard cfg_file("admin_clients_upstreams.toml");
+  const std::string initial_toml = R"(
+[server]
+listen_udp = "127.0.0.1:5353"
+
+[upstreams]
+servers = ["udp://1.1.1.1:53"]
+)";
+  NXDROP_TU::write_file_contents(cfg_file.path, initial_toml);
+  auto cfg_res = nxdrop::load_config_from_string(initial_toml);
+  REQUIRE(cfg_res.has_value());
+
+  nxdrop::ClientRegistry client_registry;
+  nxdrop::ConfigManager config_manager(*cfg_res, cfg_file.path.string(), nullptr, nullptr, nullptr, nullptr, {},
+                                       &client_registry);
+
+  auto admin_res = nxdrop::AdminServer::create(nxdrop::AdminServerConfig{
+      .listen_host = "127.0.0.1",
+      .listen_port = 0,
+      .auth_token = "clients-up-secret",
+      .on_get_clients =
+          [&config_manager, &client_registry] {
+            return nxdrop::ClientsOverview{
+                .clients = config_manager.snapshot().config.clients,
+                .leases = client_registry.list_leases(),
+            };
+          },
+      .on_upsert_client = [&config_manager, &client_registry](
+                              const nxdrop::StaticClientConfig &client) -> nxdrop::Result<nxdrop::ClientsOverview> {
+        auto updated = config_manager.upsert_client(client);
+        if (!updated) {
+          return std::unexpected(updated.error());
+        }
+        return nxdrop::ClientsOverview{.clients = std::move(*updated), .leases = client_registry.list_leases()};
+      },
+  });
+  REQUIRE(admin_res.has_value());
+  auto &admin = **admin_res;
+  REQUIRE(admin.start().has_value());
+
+  httplib::Client cli("127.0.0.1", admin.bound_port());
+  const httplib::Headers auth_hdr{{"Authorization", "Bearer clients-up-secret"}};
+
+  CHECK(cli.Post("/api/clients", auth_hdr, R"({"name":"bad","upstreams":[123]})", "application/json")->status == 400);
+  CHECK(cli.Post("/api/clients", auth_hdr, R"({"name":"bad","upstreams":["ftp://bad"]})", "application/json")->status ==
+        400);
+
+  const auto post_res =
+      cli.Post("/api/clients", auth_hdr,
+               R"({"name":"lab-box","ips":["192.168.5.10"],"upstreams":["udp://192.168.5.1:53","tcp://9.9.9.9:53"]})",
+               "application/json");
+  REQUIRE(post_res != nullptr);
+  CHECK(post_res->status == 200);
+  CHECK(post_res->body.contains(R"("upstreams":["udp://192.168.5.1:53","tcp://9.9.9.9:53"])"));
+
+  const auto get_res = cli.Get("/api/clients", auth_hdr);
+  REQUIRE(get_res != nullptr);
+  CHECK(get_res->status == 200);
+  CHECK(get_res->body.contains(R"("upstreams":["udp://192.168.5.1:53","tcp://9.9.9.9:53"])"));
+
+  const auto ctx = client_registry.resolve(*nxdrop::IpAddr::parse("192.168.5.10"));
+  REQUIRE(ctx.upstreams.size() == 2);
+  CHECK(ctx.upstream_group_hash != 0);
+
+  const auto disk_cfg = nxdrop::load_config_from_file(cfg_file.path.string());
+  REQUIRE(disk_cfg.has_value());
+  REQUIRE(disk_cfg->clients.size() == 1);
+  CHECK(disk_cfg->clients[0].upstreams == std::vector<std::string>{"udp://192.168.5.1:53", "tcp://9.9.9.9:53"});
+
+  admin.stop();
+}
