@@ -7,6 +7,7 @@
 #include <dns/DnsMessage.hpp>
 #include <rules/ClientMatcher.hpp>
 #include <span>
+#include <transport/UpstreamEndpoint.hpp>
 #include <vector>
 
 namespace nxdrop {
@@ -17,6 +18,8 @@ struct DnsQueryView {
   bool is_tcp{false};
   bool bypass_cache{false};
   IpAddr client_ip{};
+  std::span<const UpstreamEndpoint> override_upstreams{}; // NOLINT(readability-redundant-member-init)
+  std::uint64_t upstream_group_hash{0};
 };
 
 struct DnsResponse {
@@ -40,7 +43,8 @@ struct ResolverBackend {
   void *ctx = nullptr;
   const char *name = nullptr;
   Result<CachedResolveResult> (*try_resolve_cached)(void *ctx, const DnsQuestion &question, const IpAddr &client_ip,
-                                                    std::span<std::byte> out_buf) = nullptr;
+                                                    std::span<std::byte> out_buf,
+                                                    std::uint64_t upstream_group_hash) = nullptr;
 };
 
 } // namespace nxdrop

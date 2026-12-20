@@ -20,13 +20,17 @@ namespace NXDROP_TU {
 }
 
 [[nodiscard]] std::size_t hash_key_parts(std::string_view qname, std::uint16_t qtype, std::uint16_t qclass,
-                                         bool dnssec_ok, std::uint64_t ecs_hash) noexcept {
+                                         bool dnssec_ok, std::uint64_t ecs_hash,
+                                         std::uint64_t upstream_group_hash) noexcept {
   std::size_t h = fnv1a_hash(qname);
   const std::size_t meta = (static_cast<std::size_t>(qtype) << 17U) | (static_cast<std::size_t>(qclass) << 1U) |
                            static_cast<std::size_t>(dnssec_ok ? 1U : 0U);
   h ^= meta + 0x9e3779b97f4a7c15ULL + (h << 6U) + (h >> 2U);
   if (ecs_hash != 0) {
     h ^= static_cast<std::size_t>(ecs_hash) + 0x9e3779b97f4a7c15ULL + (h << 6U) + (h >> 2U);
+  }
+  if (upstream_group_hash != 0) {
+    h ^= static_cast<std::size_t>(upstream_group_hash) + 0x9e3779b97f4a7c15ULL + (h << 6U) + (h >> 2U);
   }
   return h;
 }
@@ -42,11 +46,11 @@ namespace NXDROP_TU {
 } // namespace
 
 std::size_t DnsCache::KeyHash::operator()(const DnsCacheKeyView &k) const noexcept {
-  return NXDROP_TU::hash_key_parts(k.qname, k.qtype, k.qclass, k.dnssec_ok, k.ecs_hash);
+  return NXDROP_TU::hash_key_parts(k.qname, k.qtype, k.qclass, k.dnssec_ok, k.ecs_hash, k.upstream_group_hash);
 }
 
 std::size_t DnsCache::KeyHash::operator()(const DnsCacheKey &k) const noexcept {
-  return NXDROP_TU::hash_key_parts(k.qname, k.qtype, k.qclass, k.dnssec_ok, k.ecs_hash);
+  return NXDROP_TU::hash_key_parts(k.qname, k.qtype, k.qclass, k.dnssec_ok, k.ecs_hash, k.upstream_group_hash);
 }
 
 DnsCache::DnsCache(const DnsCacheConfig &config)
@@ -195,6 +199,7 @@ void DnsCache::insert(const DnsCacheKeyView &key, std::span<const std::byte> res
       .qclass = key.qclass,
       .dnssec_ok = key.dnssec_ok,
       .ecs_hash = key.ecs_hash,
+      .upstream_group_hash = key.upstream_group_hash,
   };
 
   shard.lru.push_front(Entry{

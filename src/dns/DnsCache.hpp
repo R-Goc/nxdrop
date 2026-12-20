@@ -20,6 +20,7 @@ struct DnsCacheKey {
   std::uint16_t qclass{0};
   bool dnssec_ok{false};
   std::uint64_t ecs_hash{0};
+  std::uint64_t upstream_group_hash{0};
 
   bool operator==(const DnsCacheKey &) const = default;
 };
@@ -30,6 +31,7 @@ struct DnsCacheKeyView {
   std::uint16_t qclass{0};
   bool dnssec_ok{false};
   std::uint64_t ecs_hash{0};
+  std::uint64_t upstream_group_hash{0};
 };
 
 enum class CacheLookupStatus : std::uint8_t {
@@ -106,7 +108,7 @@ private:
     [[nodiscard]] bool operator()(const DnsCacheKey &a, const DnsCacheKey &b) const noexcept { return a == b; }
     [[nodiscard]] bool operator()(const DnsCacheKey &a, const DnsCacheKeyView &b) const noexcept {
       return a.qtype == b.qtype && a.qclass == b.qclass && a.dnssec_ok == b.dnssec_ok && a.ecs_hash == b.ecs_hash &&
-             a.qname == b.qname;
+             a.upstream_group_hash == b.upstream_group_hash && a.qname == b.qname;
     }
     [[nodiscard]] bool operator()(const DnsCacheKeyView &a, const DnsCacheKey &b) const noexcept {
       return (*this)(b, a);

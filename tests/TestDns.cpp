@@ -2010,3 +2010,129 @@ TEST_CASE("RFC 7871 ECS subnet masking, public IP classification, and OPT RR cod
     CHECK(out[hit2->bytes_written - 1] == std::byte{2});
   }
 }
+
+TEST_CASE("DnsServer routes per-client custom upstreams with isolated cache entries", "[dns][clients][upstreams]") {
+  const auto make_mock = [](std::array<std::uint8_t, 4> answer_ip) {
+    struct MockSrv {
+      int fd{-1};
+      SocketAddr addr{};
+      std::atomic<bool> stop{false};
+      std::atomic<int> hits{0};
+      std::thread thr;
+
+      ~MockSrv() {
+        stop.store(true, std::memory_order_relaxed);
+        if (thr.joinable()) {
+          thr.join();
+        }
+        if (fd >= 0) {
+          ::close(fd);
+        }
+      }
+    };
+    auto srv = std::make_unique<MockSrv>();
+    const auto lo_zero = SocketAddr::from_ipv4("127.0.0.1", 0);
+    REQUIRE(lo_zero.has_value());
+    const auto fd_res = create_udp_socket(*lo_zero, false);
+    REQUIRE(fd_res.has_value());
+    srv->fd = *fd_res;
+    const auto addr_res = get_bound_addr(srv->fd);
+    REQUIRE(addr_res.has_value());
+    srv->addr = *addr_res;
+    srv->thr = std::thread([ptr = srv.get(), answer_ip] {
+      std::array<std::byte, 4096> buf{};
+      while (!ptr->stop.load(std::memory_order_relaxed)) {
+        pollfd pfd{};
+        pfd.fd = ptr->fd;
+        pfd.events = POLLIN;
+        if (::poll(&pfd, 1, 20) <= 0) {
+          continue;
+        }
+        SocketAddr peer{};
+        peer.len = sizeof(peer.storage);
+        const ssize_t n = ::recvfrom(ptr->fd, buf.data(), buf.size(), 0, peer.raw(), &peer.len);
+        if (n <= 0) {
+          continue;
+        }
+        DnsQuestion q{};
+        if (!parse_dns_query(std::span<const std::byte>(buf.data(), static_cast<std::size_t>(n)), q)) {
+          continue;
+        }
+        ptr->hits.fetch_add(1, std::memory_order_relaxed);
+        const auto resp = NXDROP_TU::make_a_response(q.id, q.qname(), 120, answer_ip, false, false);
+        (void)::sendto(ptr->fd, resp.data(), resp.size(), 0, peer.raw(), peer.len);
+      }
+    });
+    return srv;
+  };
+
+  auto custom_srv = make_mock({10, 10, 10, 1});
+  auto global_srv = make_mock({203, 0, 113, 9});
+
+  ClientRegistry registry;
+  registry.add_client(ClientDefinition{
+      .name = "custom-client",
+      .ips = {*IpAddr::parse("192.168.1.10")},
+      .cidrs = {},
+      .tags = {},
+      .upstreams = {UpstreamEndpoint(custom_srv->addr)},
+  });
+
+  auto resolver_res = create_forwarding_resolver(ForwardingResolverConfig{
+      .upstreams = {global_srv->addr},
+      .upstream_timeout_ms = 1000,
+      .cache_config = DnsCacheConfig{.shard_count = 1, .max_entries_per_shard = 64},
+  });
+  REQUIRE(resolver_res.has_value());
+
+  const auto lo_zero = SocketAddr::from_ipv4("127.0.0.1", 0);
+  REQUIRE(lo_zero.has_value());
+  auto server_res = DnsServer::create(
+      DnsServerConfig{
+          .bind_addr = *lo_zero,
+          .reuse_port = false,
+          .io_config = IoBackendConfig{.sq_entries = 64, .cq_entries = 128, .preference = IoBackendPreference::Epoll},
+      },
+      *resolver_res, nullptr, &registry);
+  REQUIRE(server_res.has_value());
+  auto server = std::move(*server_res);
+
+  const auto peer_custom = SocketAddr::from_ipv4("192.168.1.10", 50000);
+  const auto peer_global = SocketAddr::from_ipv4("192.168.1.20", 50000);
+  REQUIRE(peer_custom.has_value());
+  REQUIRE(peer_global.has_value());
+
+  std::array<std::byte, 4096> buf{};
+  const auto q_same_1 = NXDROP_TU::make_query(0x8001, "split.example.com", kDnsTypeA);
+  const auto n1 = server->process_query(q_same_1, *peer_custom, buf, true);
+  REQUIRE(n1.has_value());
+  std::vector<std::string> ips1;
+  REQUIRE(extract_answer_ips(std::span<const std::byte>(buf.data(), *n1), ips1).has_value());
+  REQUIRE(ips1 == std::vector<std::string>{"10.10.10.1"});
+
+  const auto q_same_2 = NXDROP_TU::make_query(0x8002, "split.example.com", kDnsTypeA);
+  const auto n2 = server->process_query(q_same_2, *peer_global, buf, true);
+  REQUIRE(n2.has_value());
+  std::vector<std::string> ips2;
+  REQUIRE(extract_answer_ips(std::span<const std::byte>(buf.data(), *n2), ips2).has_value());
+  REQUIRE(ips2 == std::vector<std::string>{"203.0.113.9"});
+
+  CHECK(custom_srv->hits.load() == 1);
+  CHECK(global_srv->hits.load() == 1);
+
+  // Repeat queries must stay cache-isolated with zero extra upstream hits.
+  const auto n1_cached = server->process_query(q_same_1, *peer_custom, buf, true);
+  REQUIRE(n1_cached.has_value());
+  ips1.clear();
+  REQUIRE(extract_answer_ips(std::span<const std::byte>(buf.data(), *n1_cached), ips1).has_value());
+  REQUIRE(ips1 == std::vector<std::string>{"10.10.10.1"});
+
+  const auto n2_cached = server->process_query(q_same_2, *peer_global, buf, true);
+  REQUIRE(n2_cached.has_value());
+  ips2.clear();
+  REQUIRE(extract_answer_ips(std::span<const std::byte>(buf.data(), *n2_cached), ips2).has_value());
+  REQUIRE(ips2 == std::vector<std::string>{"203.0.113.9"});
+
+  CHECK(custom_srv->hits.load() == 1);
+  CHECK(global_srv->hits.load() == 1);
+}

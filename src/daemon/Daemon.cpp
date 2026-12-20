@@ -276,6 +276,8 @@ int run_daemon(const NxdropConfig &cfg, const std::string &config_path, DaemonSi
       .conditional_rules = cfg.upstreams.conditional,
       .fallbacks = cfg.upstreams.fallbacks,
       .bootstrap_servers = std::move(bootstrap_addrs),
+      .private_rdns = cfg.upstreams.private_rdns,
+      .use_private_rdns = cfg.upstreams.use_private_rdns,
       .edns_client_subnet = cfg.upstreams.edns_client_subnet,
       .ecs_ipv4_prefix = cfg.upstreams.ecs_ipv4_prefix,
       .ecs_ipv6_prefix = cfg.upstreams.ecs_ipv6_prefix,
@@ -341,6 +343,8 @@ int run_daemon(const NxdropConfig &cfg, const std::string &config_path, DaemonSi
     DnsServerConfig scfg{};
     scfg.bind_addr = *udp_addr;
     scfg.reuse_port = cfg.server.reuse_port || worker_count > 1U;
+    scfg.io_config.preference = cfg.server.io_backend;
+    scfg.io_config.prefer_io_uring = (cfg.server.io_backend != IoBackendPreference::Epoll);
     scfg.block_mode = cfg.server.block_mode;
     scfg.block_ipv4 = cfg.server.block_ipv4;
     scfg.block_ipv6 = cfg.server.block_ipv6;

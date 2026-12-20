@@ -74,6 +74,14 @@ Result<ClientDefinition> build_client_definition(const StaticClientConfig &sc) {
     }
     def.cidrs.push_back(*cidr);
   }
+  for (const std::string &url : sc.upstreams) {
+    auto ep = parse_upstream_url(url);
+    if (!ep) {
+      return std::unexpected(ep.error());
+    }
+    def.upstreams.push_back(std::move(*ep));
+  }
+  def.upstream_group_hash = hash_upstream_group(def.upstreams);
   return def;
 }
 
@@ -146,6 +154,8 @@ namespace {
          !NXDROP_TU::endpoints_equal(cur.upstreams.servers, next.upstreams.servers) ||
          !NXDROP_TU::endpoints_equal(cur.upstreams.fallbacks, next.upstreams.fallbacks) ||
          cur.upstreams.bootstrap != next.upstreams.bootstrap ||
+         cur.upstreams.use_private_rdns != next.upstreams.use_private_rdns ||
+         !NXDROP_TU::endpoints_equal(cur.upstreams.private_rdns, next.upstreams.private_rdns) ||
          !NXDROP_TU::conditional_rules_equal(cur.upstreams.conditional, next.upstreams.conditional) ||
          cur.upstreams.edns_client_subnet != next.upstreams.edns_client_subnet ||
          cur.upstreams.ecs_ipv4_prefix != next.upstreams.ecs_ipv4_prefix ||

@@ -328,10 +328,32 @@ bool matches_client_spec(std::span<const ClientMatcherEntry> entries, const Clie
   return !has_positive || matched_positive;
 }
 
+std::uint64_t hash_upstream_group(std::span<const UpstreamEndpoint> endpoints) {
+  if (endpoints.empty()) {
+    return 0;
+  }
+  std::uint64_t h = 14695981039346656037ULL;
+  for (const UpstreamEndpoint &ep : endpoints) {
+    const std::string url = format_upstream_url(ep);
+    for (const char c : url) {
+      h ^= static_cast<std::uint64_t>(static_cast<unsigned char>(c));
+      h *= 1099511628211ULL;
+    }
+    h ^= 0ULL;
+    h *= 1099511628211ULL;
+  }
+  return (h == 0) ? 1ULL : h;
+}
+
 void ClientRegistry::add_client(ClientDefinition def) {
   def.name = NXDROP_TU::lower_copy(def.name);
   for (std::string &tag : def.tags) {
     tag = NXDROP_TU::lower_copy(tag);
+  }
+  if (!def.upstreams.empty() && def.upstream_group_hash == 0) {
+    def.upstream_group_hash = hash_upstream_group(def.upstreams);
+  } else if (def.upstreams.empty()) {
+    def.upstream_group_hash = 0;
   }
   const std::unique_lock lock(mu_);
   clients_.push_back(std::move(def));
@@ -343,9 +365,27 @@ void ClientRegistry::replace_static_clients(std::vector<ClientDefinition> defs) 
     for (std::string &tag : def.tags) {
       tag = NXDROP_TU::lower_copy(tag);
     }
+    if (!def.upstreams.empty() && def.upstream_group_hash == 0) {
+      def.upstream_group_hash = hash_upstream_group(def.upstreams);
+    } else if (def.upstreams.empty()) {
+      def.upstream_group_hash = 0;
+    }
   }
   const std::unique_lock lock(mu_);
   clients_ = std::move(defs);
+}
+
+void ClientRegistry::cache_rdns_name(const IpAddr &ip, std::string_view hostname) {
+  if (!ip.valid()) {
+    return;
+  }
+  const std::string_view trimmed = NXDROP_TU::trim_ascii(hostname);
+  const std::unique_lock lock(mu_);
+  if (trimmed.empty()) {
+    rdns_cache_.erase(ip);
+    return;
+  }
+  rdns_cache_[ip] = NXDROP_TU::lower_copy(trimmed);
 }
 
 std::size_t ClientRegistry::load_dhcp_leases(std::string_view contents) {
@@ -423,12 +463,19 @@ ClientContext ClientRegistry::resolve(const IpAddr &ip) const {
           ctx.tags.push_back(tag);
         }
       }
+      if (ctx.upstreams.empty() && !def.upstreams.empty()) {
+        ctx.upstreams = def.upstreams;
+        ctx.upstream_group_hash =
+            (def.upstream_group_hash != 0) ? def.upstream_group_hash : hash_upstream_group(def.upstreams);
+      }
     }
   }
 
   if (ctx.name.empty()) {
     if (const auto it = dhcp_leases_.find(ip); it != dhcp_leases_.end()) {
       ctx.name = it->second;
+    } else if (const auto rit = rdns_cache_.find(ip); rit != rdns_cache_.end()) {
+      ctx.name = rit->second;
     }
   }
 

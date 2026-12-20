@@ -145,6 +145,8 @@ struct DnsQuestion {
 
 [[nodiscard]] Status extract_cname_targets(std::span<const std::byte> response_wire, std::vector<std::string> &out);
 
+[[nodiscard]] Status extract_ptr_targets(std::span<const std::byte> response_wire, std::vector<std::string> &out);
+
 [[nodiscard]] Status extract_answer_ips(std::span<const std::byte> response_wire, std::vector<std::string> &out);
 
 [[nodiscard]] Status attach_edns_client_subnet(std::span<const std::byte> query_wire, const EcsSubnet &ecs,
