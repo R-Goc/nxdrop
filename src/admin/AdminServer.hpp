@@ -36,6 +36,7 @@ struct ServicesState {
   std::vector<std::string> blocked_services;
   bool safe_search_enabled{false};
   std::vector<std::string> safe_search_engines;
+  std::vector<BlockedServiceScheduleConfig> service_schedules;
 };
 
 struct RulesOverview {
@@ -46,6 +47,7 @@ struct RulesOverview {
   std::vector<std::string> blocked_services;
   bool safe_search_enabled{false};
   std::vector<std::string> safe_search_engines;
+  std::vector<BlockedServiceScheduleConfig> service_schedules;
   std::uint32_t update_interval_secs{3600};
   std::int64_t last_update_check_ms{0};
   std::int64_t last_update_changed_ms{0};

@@ -334,6 +334,45 @@
           </div>
           <div class="safe-search-engines" id="safeSearchEnginesGrid"></div>
         </div>
+        <div class="service-schedules-block">
+          <div class="safe-search-head">
+            <div>
+              <h3>Service Schedules</h3>
+              <p class="meta-text">Block specific services during recurring weekly windows (local time), optionally scoped to clients or tags. Overnight ranges like 22:00–07:00 wrap into the next day.</p>
+            </div>
+            <span class="meta-text" id="serviceSchedulesMeta">0 schedules</span>
+          </div>
+          <div class="tbl-wrap">
+            <table>
+              <thead><tr><th>Service</th><th>Days</th><th>Window</th><th>Scope</th><th class="num">Action</th></tr></thead>
+              <tbody id="serviceSchedulesBody">
+                <tr><td colspan="5" class="empty-cell">No service schedules configured.</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <form class="schedule-form mt-sm" id="addScheduleForm">
+            <select id="schedService" aria-label="Service" required>
+              <option value="">Select service...</option>
+            </select>
+            <div class="schedule-days" id="schedDaysGroup" role="group" aria-label="Days of week">
+              <label class="day-chip"><input type="checkbox" value="mon" checked><span>Mon</span></label>
+              <label class="day-chip"><input type="checkbox" value="tue" checked><span>Tue</span></label>
+              <label class="day-chip"><input type="checkbox" value="wed" checked><span>Wed</span></label>
+              <label class="day-chip"><input type="checkbox" value="thu" checked><span>Thu</span></label>
+              <label class="day-chip"><input type="checkbox" value="fri" checked><span>Fri</span></label>
+              <label class="day-chip"><input type="checkbox" value="sat"><span>Sat</span></label>
+              <label class="day-chip"><input type="checkbox" value="sun"><span>Sun</span></label>
+            </div>
+            <div class="schedule-times">
+              <input id="schedStart" type="time" value="22:00" aria-label="Start time" required>
+              <span class="meta-text">to</span>
+              <input id="schedEnd" type="time" value="07:00" aria-label="End time" required>
+            </div>
+            <input id="schedClients" type="text" placeholder="Clients (optional, comma-sep)">
+            <input id="schedTags" type="text" placeholder="Tags (optional, comma-sep)">
+            <button type="submit" class="btn btn-pri btn-sm" id="addScheduleBtn">Add Schedule</button>
+          </form>
+        </div>
       </section>
 
       <section class="panel">

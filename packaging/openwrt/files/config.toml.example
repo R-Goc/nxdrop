@@ -84,6 +84,15 @@ custom_rules = [
 # google, bing, youtube, duckduckgo, pixabay, yandex):
 safe_search_enabled = false
 # safe_search_engines = ["google", "bing", "youtube", "duckduckgo", "pixabay", "yandex"]
+# Optional weekly schedules for blocked services (evaluated with zero extra bytes per rule):
+# days accepts sun..sat, weekdays, weekends, all (empty = all days).
+# When start > end, the window wraps overnight (e.g. 22:00..07:00 on mon covers mon 22:00..23:59 and tue 00:00..06:59).
+# [[rules.service_schedules]]
+# service_id = "tiktok"
+# days = ["weekdays"]
+# start = "22:00"
+# end = "07:00"
+# tags = ["kids"]
 
 [[rules.lists]]
 name = "hagezi-pro"

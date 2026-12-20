@@ -995,3 +995,53 @@ code {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+
+.service-schedules-block {
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+}
+
+.schedule-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.schedule-form select,
+.schedule-form input[type="text"],
+.schedule-form input[type="time"] {
+  min-width: 120px;
+}
+
+.schedule-days {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.day-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 8px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface-alt);
+  font-size: 12px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.day-chip input[type="checkbox"] {
+  margin: 0;
+  width: 13px;
+  height: 13px;
+}
+
+.schedule-times {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}

@@ -11,6 +11,7 @@
 #include <rules/BinaryFuseFilter.hpp>
 #include <rules/ClientMatcher.hpp>
 #include <rules/RuleParser.hpp>
+#include <rules/ServiceCatalog.hpp>
 #include <span>
 #include <string>
 #include <string_view>
@@ -39,6 +40,7 @@ struct MatchQuery {
   std::string_view qname;
   std::uint16_t qtype{0};
   const ClientContext *client{nullptr};
+  std::optional<std::int64_t> now_epoch_secs{std::nullopt};
 };
 
 struct MatchResult {
@@ -266,9 +268,13 @@ struct RegexRule {
 struct ListScope {
   std::vector<ClientMatcherEntry> clients;
   std::vector<std::string> tags;
+  std::vector<ServiceScheduleWindow> schedule_windows;
 
-  [[nodiscard]] bool is_global() const noexcept { return clients.empty() && tags.empty(); }
+  [[nodiscard]] bool is_global() const noexcept { return clients.empty() && tags.empty() && schedule_windows.empty(); }
+  [[nodiscard]] bool matches_client(const ClientContext *client) const noexcept;
+  [[nodiscard]] bool matches_schedule(int wday, int minute_of_day) const noexcept;
   [[nodiscard]] bool matches(const ClientContext *client) const noexcept;
+  [[nodiscard]] bool matches(const ClientContext *client, int wday, int minute_of_day) const noexcept;
 };
 
 struct RuleSnapshot {
@@ -292,10 +298,11 @@ struct RuleSnapshot {
   bool has_tier2_rewrites{false};
   bool has_tier3_rewrites{false};
   bool has_scoped_lists{false};
+  bool has_scheduled_lists{false};
 
   [[nodiscard]] MatchResult match(const MatchQuery &query) const noexcept;
   [[nodiscard]] MatchResult match(std::string_view qname) const noexcept {
-    return match(MatchQuery{.qname = qname, .qtype = 0, .client = nullptr});
+    return match(MatchQuery{.qname = qname, .qtype = 0, .client = nullptr, .now_epoch_secs = std::nullopt});
   }
 };
 
