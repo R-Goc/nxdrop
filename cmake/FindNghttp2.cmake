@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: BSD-3-Clause
 find_path(NGHTTP2_INCLUDE_DIR
     NAMES nghttp2/nghttp2.h
 )

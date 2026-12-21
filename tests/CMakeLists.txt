@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: BSD-3-Clause
 add_executable(nxdrop_tests
     TestConcurrency.cpp
     TestDns.cpp

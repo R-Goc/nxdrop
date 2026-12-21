@@ -346,7 +346,7 @@ jobs:
               rm -rf package/nxdrop /tmp/nxdrop-src
               mkdir -p package/nxdrop /tmp/nxdrop-src
               cp -a /src/packaging/openwrt/. package/nxdrop/
-              cp -a /src/CMakeLists.txt /src/cmake /src/src /src/web /src/scripts /tmp/nxdrop-src/
+              cp -a /src/CMakeLists.txt /src/LICENSE /src/cmake /src/src /src/web /src/scripts /tmp/nxdrop-src/
               sed -i "1i USE_SOURCE_DIR:=/tmp/nxdrop-src" package/nxdrop/Makefile
 
               make defconfig

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: BSD-3-Clause
 set(WEB_UI_GENERATED_HEADER "${CMAKE_CURRENT_BINARY_DIR}/generated/admin/WebUiAssets.hpp")
 add_custom_command(
     OUTPUT "${WEB_UI_GENERATED_HEADER}"

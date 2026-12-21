@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: BSD-3-Clause
 option(NXDROP_ENABLE_CCACHE "Use ccache compiler launcher when available" ON)
 
 if(NXDROP_ENABLE_CCACHE

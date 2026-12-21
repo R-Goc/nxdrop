@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-3-Clause
 """Repeatable DNS blocker benchmark suite for nxdrop and competing servers.
 
 Measures idle, steady, and peak (VmHWM) RSS, startup readiness time, serial

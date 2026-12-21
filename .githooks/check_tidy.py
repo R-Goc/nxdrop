@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-3-Clause
 """clang-tidy check on staged or full-repo C/C++ translation units."""
 
 from __future__ import annotations

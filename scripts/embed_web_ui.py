@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-3-Clause
 """Bundle web/index.html + styles.css + app.js into a deterministic C++23 header.
 
 Produces both uncompressed (std::string_view) and gzip-compressed (std::array<unsigned char, M>)

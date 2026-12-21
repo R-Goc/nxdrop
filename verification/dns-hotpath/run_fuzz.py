@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-3-Clause
 """Build and run nxdrop LibFuzzer targets via the CMake Fuzz preset."""
 
 from __future__ import annotations

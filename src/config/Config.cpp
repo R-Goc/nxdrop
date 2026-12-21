@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: BSD-3-Clause
+
 #include <config/Config.hpp>
 
 #include <admin/PasswordHash.hpp>

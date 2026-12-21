@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: BSD-3-Clause
+
 #include <common/Trace.hpp>
 
 #ifdef NXDROP_ENABLE_TRACY_ALLOC_HOOKS

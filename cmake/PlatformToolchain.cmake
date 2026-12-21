@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: BSD-3-Clause
 # Only default to clang++/mold on Linux host builds when no compiler/toolchain is already configured,
 # so OpenWrt cross-toolchains (CMAKE_TOOLCHAIN_FILE or explicit CMAKE_CXX_COMPILER) work unmodified.
 if(NOT DEFINED CMAKE_TOOLCHAIN_FILE

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: BSD-3-Clause
 find_path(LDNS_INCLUDE_DIR
     NAMES ldns/ldns.h
 )

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-3-Clause
 """Repository hygiene linter for nxdrop (pre-commit hook and CTest check).
 
 Enforces structural rules from ARCHITECTURE.md:
@@ -6,6 +7,7 @@ Enforces structural rules from ARCHITECTURE.md:
   2. Never use `virtual` on hot-path modules (src/io/, src/coro/, src/resolver/, src/rules/).
   3. Never call mmap() under src/rules/ (use pread to avoid SIGBUS on removable/truncated filter files).
   4. Every non-interface/alias CMake target under src/ and tests/ must configure target_precompile_headers().
+  5. Every C++ source/header and CMakeLists.txt under src/ and tests/ must have an SPDX-License-Identifier: BSD-3-Clause header in the first 2 lines.
 """
 
 from __future__ import annotations
@@ -25,6 +27,7 @@ RE_CMAKE_TARGET = re.compile(
     re.MULTILINE,
 )
 RE_CMAKE_PCH = re.compile(r"\btarget_precompile_headers\s*\(\s*([A-Za-z0-9_.-]+)\b")
+SPDX_HEADER = "SPDX-License-Identifier: BSD-3-Clause"
 
 
 def strip_cpp_comments_and_strings(text: str) -> str:
@@ -70,6 +73,13 @@ def strip_cpp_comments_and_strings(text: str) -> str:
     return "".join(out)
 
 
+def check_spdx_header(rel_path: str, raw_text: str) -> list[str]:
+    first_two = raw_text.splitlines()[:2]
+    if any(SPDX_HEADER in line for line in first_two):
+        return []
+    return [f"{rel_path}:1: missing '{SPDX_HEADER}' header in first 2 lines"]
+
+
 def check_cpp_source(rel_path: str, raw_text: str) -> list[str]:
     errors: list[str] = []
     cleaned = strip_cpp_comments_and_strings(raw_text)
@@ -113,6 +123,11 @@ def run_self_test() -> int:
         "src/CMakeLists.txt",
         "add_library(foo STATIC a.cpp)\ntarget_precompile_headers(foo PRIVATE Pch.hpp)\n",
     )
+    assert not check_spdx_header("src/main.cpp", f"// {SPDX_HEADER}\n\n#include <cstdio>\n")
+    assert not check_spdx_header("src/CMakeLists.txt", f"# {SPDX_HEADER}\nproject(x)\n")
+    assert not check_spdx_header("scripts/tool.py", f"#!/usr/bin/env python3\n# {SPDX_HEADER}\n")
+    assert check_spdx_header("src/main.cpp", "#include <cstdio>\n")
+    assert check_spdx_header("src/main.cpp", f"\n\n// {SPDX_HEADER}\n")
     return 0
 
 
@@ -131,10 +146,13 @@ def main() -> int:
             if not path.is_file():
                 continue
             rel = path.relative_to(repo_root).as_posix()
+            raw_text = path.read_text(encoding="utf-8", errors="replace")
             if path.suffix.lower() in CPP_EXTENSIONS:
-                errors.extend(check_cpp_source(rel, path.read_text(encoding="utf-8", errors="replace")))
+                errors.extend(check_spdx_header(rel, raw_text))
+                errors.extend(check_cpp_source(rel, raw_text))
             elif path.name == "CMakeLists.txt":
-                errors.extend(check_cmake_file(rel, path.read_text(encoding="utf-8", errors="replace")))
+                errors.extend(check_spdx_header(rel, raw_text))
+                errors.extend(check_cmake_file(rel, raw_text))
 
     if errors:
         for err in errors:

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: BSD-3-Clause
+
 #include <daemon/Daemon.hpp>
 
 #include <admin/AdminServer.hpp>

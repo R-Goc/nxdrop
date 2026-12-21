@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-3-Clause
 """clang-format check on staged or full-repo C/C++ files under src/, tests/, and verification/."""
 
 from __future__ import annotations

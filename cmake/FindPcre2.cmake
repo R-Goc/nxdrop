@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: BSD-3-Clause
 find_path(PCRE2_INCLUDE_DIR
     NAMES pcre2.h
 )

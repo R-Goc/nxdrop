@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: BSD-3-Clause
 find_path(ZSTD_INCLUDE_DIR
     NAMES zstd.h
 )

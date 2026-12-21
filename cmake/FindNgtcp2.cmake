@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: BSD-3-Clause
 find_path(NGTCP2_INCLUDE_DIR
     NAMES ngtcp2/ngtcp2.h ngtcp2/ngtcp2_crypto_ossl.h
 )

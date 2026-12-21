@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: BSD-3-Clause
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=nxdrop
@@ -8,7 +9,8 @@ PKG_SOURCE_PROTO:=git
 PKG_SOURCE_URL:=https://github.com/R-Goc/nxdrop.git
 PKG_SOURCE_VERSION:=HEAD
 
-PKG_LICENSE:=MIT
+PKG_LICENSE:=BSD-3-Clause
+PKG_LICENSE_FILES:=LICENSE
 PKG_MAINTAINER:=nxdrop contributors
 
 PKG_BUILD_PARALLEL:=1

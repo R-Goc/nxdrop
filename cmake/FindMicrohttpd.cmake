@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: BSD-3-Clause
 find_path(MICROHTTPD_INCLUDE_DIR
     NAMES microhttpd.h
 )

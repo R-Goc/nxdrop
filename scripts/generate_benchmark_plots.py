@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-3-Clause
 """Regenerate nxdrop benchmark plots (and optional Markdown tables) from JSONL results."""
 
 from __future__ import annotations
