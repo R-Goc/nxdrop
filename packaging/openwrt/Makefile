@@ -5,7 +5,7 @@ PKG_VERSION:=0.1.0
 PKG_RELEASE:=1
 
 PKG_SOURCE_PROTO:=git
-PKG_SOURCE_URL:=https://github.com/example/nxdrop.git
+PKG_SOURCE_URL:=https://github.com/R-Goc/nxdrop.git
 PKG_SOURCE_VERSION:=HEAD
 
 PKG_LICENSE:=MIT
@@ -22,8 +22,8 @@ define Package/nxdrop
   CATEGORY:=Network
   SUBMENU:=IP Addresses and Names
   TITLE:=High-performance C++23 DNS ad and threat blocker
-  URL:=https://github.com/example/nxdrop
-  DEPENDS:=+libstdcpp +libpcre2 +libopenssl +libnghttp2 +libnghttp3 +libngtcp2
+  URL:=https://github.com/R-Goc/nxdrop
+  DEPENDS:=+libstdcpp +libpcre2 +libopenssl +libzstd +libnghttp2 +libnghttp3 +libngtcp2
 endef
 
 define Package/nxdrop/description

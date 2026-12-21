@@ -669,7 +669,8 @@ void mask_ecs_addr(std::array<std::uint8_t, 16> &addr, std::size_t max_bytes, st
 }
 
 [[nodiscard]] Status find_opt_rr_validated(std::span<const std::byte> wire, DnsHeader &hdr,
-                                           std::optional<ParsedRrHeader> &opt_out) noexcept {
+                                           std::optional<ParsedRrHeader> &opt_out,
+                                           std::size_t &parsed_end_out) noexcept {
   if (const auto st = parse_dns_header(wire, hdr); !st) {
     return st;
   }
@@ -696,6 +697,7 @@ void mask_ecs_addr(std::array<std::uint8_t, 16> &addr, std::size_t max_bytes, st
     }
     offset = rr.next_offset;
   }
+  parsed_end_out = offset;
   return {};
 }
 
@@ -838,7 +840,8 @@ Status attach_edns_client_subnet(std::span<const std::byte> query_wire, const Ec
 
   DnsHeader hdr{};
   std::optional<NXDROP_TU::ParsedRrHeader> opt_rr;
-  if (const auto st = NXDROP_TU::find_opt_rr_validated(query_wire, hdr, opt_rr); !st) {
+  std::size_t parsed_end = 0;
+  if (const auto st = NXDROP_TU::find_opt_rr_validated(query_wire, hdr, opt_rr, parsed_end); !st) {
     return st;
   }
 
@@ -850,8 +853,18 @@ Status attach_edns_client_subnet(std::span<const std::byte> query_wire, const Ec
       return std::unexpected(
           Error{.code = ErrorCode::ResourceExhausted, .sys_errno = 0, .message = "DNS ARCOUNT overflow"});
     }
-    out.reserve(query_wire.size() + 11U + ecs_opt_size);
-    out.insert(out.end(), query_wire.begin(), query_wire.end());
+    if (parsed_end < query_wire.size()) {
+      DnsHeader trimmed_hdr{};
+      std::optional<NXDROP_TU::ParsedRrHeader> trimmed_opt;
+      std::size_t trimmed_end = 0;
+      if (const auto st = NXDROP_TU::find_opt_rr_validated(query_wire.subspan(0, parsed_end), trimmed_hdr, trimmed_opt,
+                                                           trimmed_end);
+          !st) {
+        return st;
+      }
+    }
+    out.reserve(parsed_end + 11U + ecs_opt_size);
+    out.insert(out.end(), query_wire.begin(), query_wire.begin() + static_cast<std::ptrdiff_t>(parsed_end));
     NXDROP_TU::write_u16_be(out, 10, static_cast<std::uint16_t>(hdr.arcount + 1U));
 
     const std::size_t opt_off = out.size();
@@ -866,25 +879,37 @@ Status attach_edns_client_subnet(std::span<const std::byte> query_wire, const Ec
     return {};
   }
 
-  out.reserve(query_wire.size() + ecs_opt_size);
+  out.reserve(parsed_end + ecs_opt_size);
   out.insert(out.end(), query_wire.begin(), query_wire.begin() + static_cast<std::ptrdiff_t>(opt_rr->rdata_offset));
 
   const std::size_t new_rdata_start = out.size();
   const auto existing_rdata = query_wire.subspan(opt_rr->rdata_offset, opt_rr->rdlength);
   if (const auto st = NXDROP_TU::copy_opt_options_without_ecs(existing_rdata, out); !st) {
+    out.clear();
     return st;
   }
   NXDROP_TU::append_ecs_option_bytes(ecs, out);
 
   const std::size_t new_rdlen = out.size() - new_rdata_start;
   if (new_rdlen > 65535U) {
+    out.clear();
     return std::unexpected(
         Error{.code = ErrorCode::ResourceExhausted, .sys_errno = 0, .message = "EDNS OPT RDATA exceeds 65535 bytes"});
   }
   NXDROP_TU::write_u16_be(out, opt_rr->rdata_offset - 2U, static_cast<std::uint16_t>(new_rdlen));
 
-  if (opt_rr->next_offset < query_wire.size()) {
-    out.insert(out.end(), query_wire.begin() + static_cast<std::ptrdiff_t>(opt_rr->next_offset), query_wire.end());
+  if (opt_rr->next_offset < parsed_end) {
+    out.insert(out.end(), query_wire.begin() + static_cast<std::ptrdiff_t>(opt_rr->next_offset),
+               query_wire.begin() + static_cast<std::ptrdiff_t>(parsed_end));
+  }
+  DnsHeader out_hdr{};
+  std::optional<NXDROP_TU::ParsedRrHeader> out_opt;
+  std::size_t out_end = 0;
+  if (const auto st = NXDROP_TU::find_opt_rr_validated(out, out_hdr, out_opt, out_end); !st || !out_opt.has_value()) {
+    out.clear();
+    return std::unexpected(
+        st ? Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "modified EDNS packet missing OPT RR"}
+           : st.error());
   }
   return {};
 }
@@ -892,7 +917,8 @@ Status attach_edns_client_subnet(std::span<const std::byte> query_wire, const Ec
 Result<std::optional<EcsSubnet>> extract_edns_client_subnet(std::span<const std::byte> wire) noexcept {
   DnsHeader hdr{};
   std::optional<NXDROP_TU::ParsedRrHeader> opt_rr;
-  if (const auto st = NXDROP_TU::find_opt_rr_validated(wire, hdr, opt_rr); !st) {
+  std::size_t parsed_end = 0;
+  if (const auto st = NXDROP_TU::find_opt_rr_validated(wire, hdr, opt_rr, parsed_end); !st) {
     return std::unexpected(st.error());
   }
   if (!opt_rr.has_value()) {

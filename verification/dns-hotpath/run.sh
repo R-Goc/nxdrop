@@ -100,8 +100,11 @@ build_rules() {
         "${REPO_ROOT}/verification/dns-hotpath/fuzz_rule_engine.cpp" \
         "${REPO_ROOT}/src/rules/RuleParser.cpp" \
         "${REPO_ROOT}/src/rules/RuleEngine.cpp" \
+        "${REPO_ROOT}/src/rules/ServiceCatalog.cpp" \
         "${REPO_ROOT}/src/rules/BinaryFuseFilter.cpp" \
         "${REPO_ROOT}/src/rules/ClientMatcher.cpp" \
+        "${REPO_ROOT}/src/transport/UpstreamEndpoint.cpp" \
+        "${REPO_ROOT}/src/io/SocketUtil.cpp" \
         "${REPO_ROOT}/src/dns/DnsMessage.cpp" \
         -lpcre2-8 \
         -o "${OUT_DIR}/fuzz_rule_engine"
