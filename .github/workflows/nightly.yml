@@ -106,20 +106,20 @@ jobs:
             extra_cmake: ''
             lower_aslr: false
             strict_sanitizers: false
-          - name: x64-clang-mimalloc
+          - name: x64-clang-system-alloc
             runner: ubuntu-26.04
             compiler: clang
             preset: Release
             build_dir: build/Release
-            extra_cmake: '-DNXDROP_GLOBAL_ALLOCATOR=mimalloc'
+            extra_cmake: '-DNXDROP_GLOBAL_ALLOCATOR=system'
             lower_aslr: false
             strict_sanitizers: false
-          - name: arm64-clang-mimalloc
+          - name: arm64-clang-system-alloc
             runner: ubuntu-26.04-arm
             compiler: clang
             preset: Release
             build_dir: build/Release
-            extra_cmake: '-DNXDROP_GLOBAL_ALLOCATOR=mimalloc'
+            extra_cmake: '-DNXDROP_GLOBAL_ALLOCATOR=system'
             lower_aslr: false
             strict_sanitizers: false
           - name: arm64-clang-tsan

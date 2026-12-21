@@ -14,7 +14,7 @@ A fast, low-memory C++23 DNS ad, tracker, and threat blocker built for Linux hos
 
 ### Prebuilt Linux binaries
 
-Download the release tarball for `linux-x86_64` or `linux-arm64` along with `SHA256SUMS.txt` from the [GitHub Releases](https://github.com/R-Goc/nxdrop/releases) page, verify the checksum, and extract the bundle:
+Download the release tarball for glibc (`linux-x86_64` / `linux-arm64`) or Alpine musl (`linux-musl-x86_64` / `linux-musl-arm64`) along with `SHA256SUMS.txt` from the [GitHub Releases](https://github.com/R-Goc/nxdrop/releases) page, verify the checksum, and extract the bundle:
 
 ```bash
 sha256sum -c --ignore-missing SHA256SUMS.txt
@@ -22,7 +22,25 @@ gh attestation verify nxdrop-v0.1.0-linux-x86_64.tar.gz --repo R-Goc/nxdrop
 tar -xzf nxdrop-v0.1.0-linux-x86_64.tar.gz
 ```
 
-Release binaries target Linux with OpenSSL 3.5+ and ship with ThinLTO, forward-edge CFI, PIE, stack-protector-strong, stack-clash protection, CET or PAC/BTI, `_FORTIFY_SOURCE=3`, `_GLIBCXX_ASSERTIONS`, and full RELRO.
+Release binaries target Linux with OpenSSL 3.5+ (glibc) or Alpine 3.23+ (musl) and ship with ThinLTO, forward-edge CFI, PIE, stack-protector-strong, stack-clash protection, CET or PAC/BTI, `_FORTIFY_SOURCE=3`, `_GLIBCXX_ASSERTIONS`, full RELRO, and `mimalloc` by default.
+
+### Container images (GHCR)
+
+Multi-arch (`amd64` and `arm64`) OCI images are published to GitHub Container Registry on release:
+
+- Alpine 3.23 (musl): `ghcr.io/r-goc/nxdrop:latest`, `ghcr.io/r-goc/nxdrop:alpine`, `ghcr.io/r-goc/nxdrop:<tag>`, `ghcr.io/r-goc/nxdrop:<tag>-alpine`
+- Ubuntu 26.04 (glibc): `ghcr.io/r-goc/nxdrop:ubuntu`, `ghcr.io/r-goc/nxdrop:<tag>-ubuntu`
+
+```bash
+docker run --rm -d \
+  --name nxdrop \
+  -p 53:53/udp -p 53:53/tcp -p 8080:8080/tcp \
+  -v /path/to/config.toml:/etc/nxdrop/config.toml:ro \
+  -v nxdrop-data:/var/lib/nxdrop \
+  ghcr.io/r-goc/nxdrop:latest
+```
+
+Images run as the unprivileged `nxdrop` user with `cap_net_bind_service` set on `/usr/local/bin/nxdrop`. An example config is included at `/etc/nxdrop/config.toml.example`.
 
 ### OpenWrt 25.12+ (`.apk`)
 
@@ -42,7 +60,7 @@ Edit `/etc/nxdrop/config.toml` before starting the service, then run `/etc/init.
 
 - Linux with a C++23 compiler (Clang 22+ with `lld` recommended for Release ThinLTO and CFI; GCC 14+ supported), CMake >= 4.0, Ninja, and Python 3
 - System libraries: OpenSSL >= 3.5, PCRE2, zstd, `libnghttp2`, `libnghttp3` >= 1.11, `libngtcp2` >= 1.15 (with `libngtcp2_crypto_ossl`), and optionally `liburing`
-- Header and test dependencies fetched automatically by CMake when not preinstalled: `tomlplusplus`, `cpp-httplib`, `Catch2` (tests), and `mimalloc` (optional allocator)
+- Header and test dependencies fetched automatically by CMake when not preinstalled: `tomlplusplus`, `cpp-httplib`, `Catch2` (tests), and `mimalloc` (default Release allocator)
 
 On Ubuntu 26.04:
 
@@ -66,7 +84,7 @@ ctest --test-dir build/dev --output-on-failure
 
 The binary is built at `build/dev/bin/nxdrop`.
 
-Release builds enable LTO (`NXDROP_ENABLE_LTO=ON`), Clang forward-edge CFI (`NXDROP_ENABLE_CFI=ON`), and binary plus C++ standard library hardening (`NXDROP_ENABLE_HARDENING=ON`) by default. Pass `-DNXDROP_GLOBAL_ALLOCATOR=mimalloc` to link `mimalloc` statically on non-sanitizer builds.
+Release builds enable LTO (`NXDROP_ENABLE_LTO=ON`), Clang forward-edge CFI (`NXDROP_ENABLE_CFI=ON`), binary plus C++ standard library hardening (`NXDROP_ENABLE_HARDENING=ON`), and `mimalloc` (`NXDROP_GLOBAL_ALLOCATOR=mimalloc`) by default. Pass `-DNXDROP_GLOBAL_ALLOCATOR=system` to use the system allocator instead.
 
 For local `clang-format`, `clang-tidy`, and repo hygiene pre-commit hooks, see [.githooks/README.md](.githooks/README.md).
 

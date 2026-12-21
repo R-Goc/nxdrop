@@ -170,6 +170,52 @@ jobs:
           "./$BUILD_DIR/bin/nxdrop" --check-backend
           "./$BUILD_DIR/bin/nxdrop" --config packaging/openwrt/files/config.toml.example --validate-config
 
+  build-alpine:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: x64-alpine-release
+            runner: ubuntu-26.04
+          - name: arm64-alpine-release
+            runner: ubuntu-26.04-arm
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build and test Alpine image
+        run: |
+          set -euo pipefail
+          docker buildx build \
+            -f packaging/docker/Dockerfile.alpine \
+            --target test \
+            .
+          docker buildx build \
+            -f packaging/docker/Dockerfile.alpine \
+            --build-arg VCS_REF="$GITHUB_SHA" \
+            --build-arg BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --load \
+            -t nxdrop:ci-alpine \
+            .
+
+      - name: Run Alpine container smoke checks
+        run: |
+          set -euo pipefail
+          docker run --rm nxdrop:ci-alpine --help
+          docker run --rm nxdrop:ci-alpine --version
+          docker run --rm nxdrop:ci-alpine --check-backend
+          docker run --rm nxdrop:ci-alpine --config /etc/nxdrop/config.toml.example --validate-config
+
   fuzz-smoke:
     name: Fuzz smoke
     runs-on: ubuntu-26.04

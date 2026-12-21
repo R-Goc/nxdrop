@@ -274,6 +274,254 @@ jobs:
             dist/*.sha256
           if-no-files-found: error
 
+  build-alpine:
+    name: Build Alpine (${{ matrix.arch }})
+    needs: validate
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    permissions:
+      contents: read
+      packages: write # required to push per-arch OCI digest to GHCR when publishing
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            oci_arch: amd64
+            runner: ubuntu-26.04
+          - arch: arm64
+            oci_arch: arm64
+            runner: ubuntu-26.04-arm
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Compute image metadata
+        id: meta
+        env:
+          TAG: ${{ needs.validate.outputs.tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          {
+            echo "image=ghcr.io/${REPO,,}"
+            echo "version=${TAG}"
+            echo "build_date=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build and test Alpine image
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          BUILD_DATE: ${{ steps.meta.outputs.build_date }}
+        run: |
+          set -euo pipefail
+          docker buildx build \
+            -f packaging/docker/Dockerfile.alpine \
+            --build-arg VERSION="$VERSION" \
+            --target test \
+            .
+          docker buildx build \
+            -f packaging/docker/Dockerfile.alpine \
+            --build-arg VERSION="$VERSION" \
+            --build-arg VCS_REF="$GITHUB_SHA" \
+            --build-arg BUILD_DATE="$BUILD_DATE" \
+            --load \
+            -t nxdrop:release-alpine \
+            .
+
+      - name: Smoke test, verify hardening, and archive musl bundle
+        env:
+          TAG: ${{ needs.validate.outputs.tag }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          docker run --rm nxdrop:release-alpine --help
+          test "$(docker run --rm nxdrop:release-alpine --version)" = "nxdrop ${TAG#v}"
+          docker run --rm nxdrop:release-alpine --check-backend
+          docker run --rm nxdrop:release-alpine --config /etc/nxdrop/config.toml.example --validate-config
+
+          pkg_name="nxdrop-${TAG}-linux-musl-${ARCH}"
+          stage_dir="dist/${pkg_name}"
+          mkdir -p "$stage_dir"
+          cid="$(docker create nxdrop:release-alpine)"
+          trap 'docker rm -f "$cid" >/dev/null 2>&1 || true' EXIT
+          docker cp "$cid:/usr/local/bin/nxdrop" "$stage_dir/nxdrop"
+          docker rm -f "$cid" >/dev/null
+          trap - EXIT
+
+          bin="$stage_dir/nxdrop"
+          readelf -h "$bin" | grep -qE "Type:[[:space:]]+DYN"
+          readelf -lW "$bin" | grep -q "GNU_RELRO"
+          readelf -lW "$bin" | grep -qE "GNU_STACK.*RW "
+          if readelf -lW "$bin" | grep -qE "GNU_STACK.*RWE"; then
+            echo "::error::Executable stack (RWE) detected in ${bin}" >&2
+            exit 1
+          fi
+          readelf -d "$bin" | grep -q "BIND_NOW"
+
+          cp packaging/openwrt/files/config.toml.example "$stage_dir/config.toml.example"
+          cp README.md "$stage_dir/README.md"
+          if [[ -f LICENSE ]]; then
+            cp LICENSE "$stage_dir/LICENSE"
+          fi
+          tar --sort=name --owner=0 --group=0 --numeric-owner -C dist -czf "dist/${pkg_name}.tar.gz" "$pkg_name"
+          (cd dist && sha256sum "${pkg_name}.tar.gz" > "${pkg_name}.tar.gz.sha256")
+
+      - name: Upload Alpine musl release archive artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-alpine-${{ matrix.arch }}
+          path: |
+            dist/*.tar.gz
+            dist/*.sha256
+          if-no-files-found: error
+
+      - name: Log in to GHCR
+        if: needs.validate.outputs.publish == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push Alpine image by digest
+        id: push
+        if: needs.validate.outputs.publish == 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: packaging/docker/Dockerfile.alpine
+          build-args: |
+            VERSION=${{ steps.meta.outputs.version }}
+            VCS_REF=${{ github.sha }}
+            BUILD_DATE=${{ steps.meta.outputs.build_date }}
+          outputs: type=image,name=${{ steps.meta.outputs.image }},push-by-digest=true,name-canonical=true,push=true
+
+      - name: Export Alpine image digest
+        if: needs.validate.outputs.publish == 'true'
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+          OCI_ARCH: ${{ matrix.oci_arch }}
+        run: |
+          set -euo pipefail
+          mkdir -p digests
+          printf '%s\n' "$DIGEST" > "digests/alpine-${OCI_ARCH}.digest"
+
+      - name: Upload Alpine image digest artifact
+        if: needs.validate.outputs.publish == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-digest-alpine-${{ matrix.oci_arch }}
+          path: digests/*.digest
+          if-no-files-found: error
+
+  build-ubuntu-image:
+    name: Build Ubuntu image (${{ matrix.oci_arch }})
+    needs: validate
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    permissions:
+      contents: read
+      packages: write # required to push per-arch OCI digest to GHCR when publishing
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - oci_arch: amd64
+            runner: ubuntu-26.04
+          - oci_arch: arm64
+            runner: ubuntu-26.04-arm
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Compute image metadata
+        id: meta
+        env:
+          TAG: ${{ needs.validate.outputs.tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          {
+            echo "image=ghcr.io/${REPO,,}"
+            echo "version=${TAG}"
+            echo "build_date=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build, test, and smoke check Ubuntu image
+        env:
+          TAG: ${{ needs.validate.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          BUILD_DATE: ${{ steps.meta.outputs.build_date }}
+        run: |
+          set -euo pipefail
+          docker buildx build \
+            -f packaging/docker/Dockerfile.ubuntu \
+            --build-arg VERSION="$VERSION" \
+            --target test \
+            .
+          docker buildx build \
+            -f packaging/docker/Dockerfile.ubuntu \
+            --build-arg VERSION="$VERSION" \
+            --build-arg VCS_REF="$GITHUB_SHA" \
+            --build-arg BUILD_DATE="$BUILD_DATE" \
+            --load \
+            -t nxdrop:release-ubuntu \
+            .
+          docker run --rm nxdrop:release-ubuntu --help
+          test "$(docker run --rm nxdrop:release-ubuntu --version)" = "nxdrop ${TAG#v}"
+          docker run --rm nxdrop:release-ubuntu --check-backend
+          docker run --rm nxdrop:release-ubuntu --config /etc/nxdrop/config.toml.example --validate-config
+
+      - name: Log in to GHCR
+        if: needs.validate.outputs.publish == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push Ubuntu image by digest
+        id: push
+        if: needs.validate.outputs.publish == 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: packaging/docker/Dockerfile.ubuntu
+          build-args: |
+            VERSION=${{ steps.meta.outputs.version }}
+            VCS_REF=${{ github.sha }}
+            BUILD_DATE=${{ steps.meta.outputs.build_date }}
+          outputs: type=image,name=${{ steps.meta.outputs.image }},push-by-digest=true,name-canonical=true,push=true
+
+      - name: Export Ubuntu image digest
+        if: needs.validate.outputs.publish == 'true'
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+          OCI_ARCH: ${{ matrix.oci_arch }}
+        run: |
+          set -euo pipefail
+          mkdir -p digests
+          printf '%s\n' "$DIGEST" > "digests/ubuntu-${OCI_ARCH}.digest"
+
+      - name: Upload Ubuntu image digest artifact
+        if: needs.validate.outputs.publish == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-digest-ubuntu-${{ matrix.oci_arch }}
+          path: digests/*.digest
+          if-no-files-found: error
+
   build-openwrt:
     name: Build OpenWrt 25.12 (${{ matrix.pkgarch }})
     needs: validate
@@ -373,14 +621,100 @@ jobs:
             dist/*.sha256
           if-no-files-found: error
 
+  publish-images:
+    name: Publish multi-arch OCI images
+    needs:
+      - validate
+      - build-alpine
+      - build-ubuntu-image
+      - fuzz
+    if: always() && needs.validate.outputs.publish == 'true' && needs.build-alpine.result == 'success' && needs.build-ubuntu-image.result == 'success' && (needs.fuzz.result == 'success' || needs.fuzz.result == 'skipped')
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write # required to push multi-arch manifests and attestations to GHCR
+      id-token: write # required for Sigstore OIDC signing in attest-build-provenance
+      attestations: write # required to persist build provenance attestations
+    steps:
+      - name: Download image digest artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: image-digest-*
+          merge-multiple: true
+          path: digests
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create and push multi-arch manifests
+        id: merge
+        env:
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.validate.outputs.tag }}
+          IS_PRERELEASE: ${{ needs.validate.outputs.is_prerelease }}
+        run: |
+          set -euo pipefail
+          image="ghcr.io/${REPO,,}"
+
+          alpine_amd64="$(cat digests/alpine-amd64.digest)"
+          alpine_arm64="$(cat digests/alpine-arm64.digest)"
+          ubuntu_amd64="$(cat digests/ubuntu-amd64.digest)"
+          ubuntu_arm64="$(cat digests/ubuntu-arm64.digest)"
+
+          alpine_tags=(-t "${image}:${TAG}" -t "${image}:${TAG}-alpine")
+          ubuntu_tags=(-t "${image}:${TAG}-ubuntu")
+          if [[ "$IS_PRERELEASE" != "true" ]]; then
+            alpine_tags+=(-t "${image}:alpine" -t "${image}:latest")
+            ubuntu_tags+=(-t "${image}:ubuntu")
+          fi
+          docker buildx imagetools create "${alpine_tags[@]}" \
+            "${image}@${alpine_amd64}" \
+            "${image}@${alpine_arm64}"
+
+          docker buildx imagetools create "${ubuntu_tags[@]}" \
+            "${image}@${ubuntu_amd64}" \
+            "${image}@${ubuntu_arm64}"
+
+          alpine_digest="$(docker buildx imagetools inspect "${image}:${TAG}" --format '{{json .Manifest.Digest}}' | tr -d '"')"
+          ubuntu_digest="$(docker buildx imagetools inspect "${image}:${TAG}-ubuntu" --format '{{json .Manifest.Digest}}' | tr -d '"')"
+
+          {
+            echo "image=${image}"
+            echo "alpine_digest=${alpine_digest}"
+            echo "ubuntu_digest=${ubuntu_digest}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Attest Alpine image provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ steps.merge.outputs.image }}
+          subject-digest: ${{ steps.merge.outputs.alpine_digest }}
+          push-to-registry: true
+
+      - name: Attest Ubuntu image provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ steps.merge.outputs.image }}
+          subject-digest: ${{ steps.merge.outputs.ubuntu_digest }}
+          push-to-registry: true
+
   publish:
     name: Publish GitHub Release
     needs:
       - validate
       - build
+      - build-alpine
       - build-openwrt
       - fuzz
-    if: always() && needs.validate.outputs.publish == 'true' && needs.build.result == 'success' && needs.build-openwrt.result == 'success' && (needs.fuzz.result == 'success' || needs.fuzz.result == 'skipped')
+    if: always() && needs.validate.outputs.publish == 'true' && needs.build.result == 'success' && needs.build-alpine.result == 'success' && needs.build-openwrt.result == 'success' && (needs.fuzz.result == 'success' || needs.fuzz.result == 'skipped')
     runs-on: ubuntu-26.04
     timeout-minutes: 15
     permissions:
