@@ -29,6 +29,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -4007,4 +4008,115 @@ servers = ["udp://1.1.1.1:53"]
   CHECK(disk_cfg->clients[0].upstreams == std::vector<std::string>{"udp://192.168.5.1:53", "tcp://9.9.9.9:53"});
 
   admin.stop();
+}
+
+TEST_CASE("Atomic persistence sets restrictive POSIX permissions and leaves no temp files", "[config][obs][security]") {
+  const std::filesystem::path dir =
+      std::filesystem::temp_directory_path() / ("nxdrop_perms_test_" + std::to_string(::getpid()));
+  std::filesystem::remove_all(dir);
+  REQUIRE(std::filesystem::create_directories(dir));
+  struct DirGuard {
+    std::filesystem::path path;
+    ~DirGuard() {
+      std::error_code ec;
+      std::filesystem::remove_all(path, ec);
+    }
+  };
+  const DirGuard dir_guard{.path = dir};
+
+  const std::filesystem::path config_path = dir / "config.toml";
+  NXDROP_TU::write_file_contents(config_path, "[admin]\nauth_token = \"old\"\n");
+  REQUIRE(::chmod(config_path.c_str(), 0644) == 0);
+
+  const std::string new_config = "[admin]\nauth_token = \"new-secret\"\n";
+  REQUIRE(nxdrop::save_config_to_file(config_path.string(), new_config).has_value());
+  CHECK(NXDROP_TU::read_file_contents(config_path) == new_config);
+
+  struct stat config_st{};
+  REQUIRE(::stat(config_path.c_str(), &config_st) == 0);
+  CHECK((config_st.st_mode & 0777U) == 0600U);
+
+  const std::filesystem::path stats_path = dir / "stats.bin";
+  nxdrop::StatsCollector stats(16, 1);
+  stats.record(1000, "example.com", "127.0.0.1", nxdrop::MatchAction::Allow, nxdrop::CacheLookupStatus::Miss, 10);
+  REQUIRE(stats.save_to_file(stats_path.string()).has_value());
+
+  struct stat stats_st{};
+  REQUIRE(::stat(stats_path.c_str(), &stats_st) == 0);
+  CHECK((stats_st.st_mode & 0777U) == 0640U);
+
+  const std::filesystem::path qlog_path = dir / "querylog.tsv";
+  nxdrop::QueryLog qlog(8);
+  qlog.record(nxdrop::QueryLogEntry{
+      .timestamp_ms = 1000,
+      .client_ip = "127.0.0.1",
+      .qname = "example.com",
+      .qtype = nxdrop::kDnsTypeA,
+      .action = nxdrop::MatchAction::Allow,
+      .cache_status = nxdrop::CacheLookupStatus::Miss,
+      .latency_us = 5,
+      .rule_text = "",
+  });
+  REQUIRE(qlog.flush_to_file(qlog_path.string()).has_value());
+
+  struct stat qlog_st{};
+  REQUIRE(::stat(qlog_path.c_str(), &qlog_st) == 0);
+  CHECK((qlog_st.st_mode & 0007U) == 0U);
+
+  for (const auto &entry : std::filesystem::directory_iterator(dir)) {
+    CHECK_FALSE(entry.path().filename().string().contains(".tmp."));
+  }
+}
+
+TEST_CASE("write_file_atomic enforces mode under restrictive umask and retries EEXIST collisions",
+          "[config][obs][security]") {
+  const std::filesystem::path dir =
+      std::filesystem::temp_directory_path() / ("nxdrop_atomic_edge_test_" + std::to_string(::getpid()));
+  std::filesystem::remove_all(dir);
+  REQUIRE(std::filesystem::create_directories(dir));
+  struct DirGuard {
+    std::filesystem::path path;
+    ~DirGuard() {
+      std::error_code ec;
+      std::filesystem::remove_all(path, ec);
+    }
+  };
+  const DirGuard dir_guard{.path = dir};
+
+  // Restrictive umask (0277) must not degrade requested 0600 permissions to 0400.
+  {
+    struct UmaskGuard {
+      mode_t prev;
+      explicit UmaskGuard(mode_t mask) noexcept : prev(::umask(mask)) {}
+      ~UmaskGuard() { (void)::umask(prev); }
+    };
+    const UmaskGuard umask_guard(0277);
+
+    const std::filesystem::path umask_target = dir / "umask_config.toml";
+    REQUIRE(nxdrop::write_file_atomic(umask_target.string(), "secret = true\n", 0600U).has_value());
+    CHECK(NXDROP_TU::read_file_contents(umask_target) == "secret = true\n");
+
+    struct stat st{};
+    REQUIRE(::stat(umask_target.c_str(), &st) == 0);
+    CHECK((st.st_mode & 0777U) == 0600U);
+  }
+
+  // Pre-existing colliding temp files must be skipped via fresh sequence without overwriting or unlinking them.
+  const std::filesystem::path collision_target = dir / "collide.toml";
+  const std::uint64_t next_seq = nxdrop::detail::peek_atomic_write_seq();
+  const std::string pid_str = std::to_string(::getpid());
+  const std::filesystem::path stale_0 = collision_target.string() + ".tmp." + pid_str + "." + std::to_string(next_seq);
+  const std::filesystem::path stale_1 =
+      collision_target.string() + ".tmp." + pid_str + "." + std::to_string(next_seq + 1U);
+  NXDROP_TU::write_file_contents(stale_0, "stale-0");
+  NXDROP_TU::write_file_contents(stale_1, "stale-1");
+
+  REQUIRE(nxdrop::write_file_atomic(collision_target.string(), "fresh-payload\n", 0600U).has_value());
+  CHECK(NXDROP_TU::read_file_contents(collision_target) == "fresh-payload\n");
+  CHECK(NXDROP_TU::read_file_contents(stale_0) == "stale-0");
+  CHECK(NXDROP_TU::read_file_contents(stale_1) == "stale-1");
+
+  struct stat collision_st{};
+  REQUIRE(::stat(collision_target.c_str(), &collision_st) == 0);
+  CHECK((collision_st.st_mode & 0777U) == 0600U);
 }
