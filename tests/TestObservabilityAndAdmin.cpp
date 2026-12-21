@@ -104,6 +104,28 @@ void write_file_contents(const std::filesystem::path &path, std::string_view dat
   return wire;
 }
 
+[[nodiscard]] std::string escape_prometheus_label(std::string_view input) {
+  std::string out;
+  out.reserve(input.size());
+  for (const char ch : input) {
+    switch (ch) {
+    case '\\':
+      out += "\\\\";
+      break;
+    case '"':
+      out += "\\\"";
+      break;
+    case '\n':
+      out += "\\n";
+      break;
+    default:
+      out.push_back(ch);
+      break;
+    }
+  }
+  return out;
+}
+
 } // namespace NXDROP_TU
 } // namespace
 
@@ -133,7 +155,8 @@ TEST_CASE("Metrics sharded counters merge and format Prometheus and JSON", "[obs
   CHECK_FALSE(nxdrop::kVersion.empty());
 
   const std::string prom = metrics.format_prometheus();
-  CHECK(prom.contains("nxdrop_build_info{version=\"" + std::string(nxdrop::kVersion) + "\"} 1\n"));
+  CHECK(
+      prom.contains("nxdrop_build_info{version=\"" + NXDROP_TU::escape_prometheus_label(nxdrop::kVersion) + "\"} 1\n"));
   CHECK(prom.contains("nxdrop_queries_total 15\n"));
   CHECK(prom.contains("nxdrop_blocked_total 3\n"));
   CHECK(prom.contains("nxdrop_rewritten_total 1\n"));
@@ -435,7 +458,8 @@ TEST_CASE("AdminServer end-to-end HTTP API, annotation, live policy switch, rule
   const auto metrics_res = cli.Get("/metrics", auth_hdr);
   REQUIRE(metrics_res != nullptr);
   CHECK(metrics_res->status == 200);
-  CHECK(metrics_res->body.contains("nxdrop_build_info{version=\"" + std::string(nxdrop::kVersion) + "\"} 1\n"));
+  CHECK(metrics_res->body.contains("nxdrop_build_info{version=\"" +
+                                   NXDROP_TU::escape_prometheus_label(nxdrop::kVersion) + "\"} 1\n"));
   CHECK(metrics_res->body.contains("nxdrop_queries_total 1\n"));
   CHECK(metrics_res->body.contains("nxdrop_blocked_total 1\n"));
 
@@ -443,7 +467,7 @@ TEST_CASE("AdminServer end-to-end HTTP API, annotation, live policy switch, rule
   const auto stats_res = cli.Get("/api/stats", auth_hdr);
   REQUIRE(stats_res != nullptr);
   CHECK(stats_res->status == 200);
-  CHECK(stats_res->body.contains("\"version\":\"" + std::string(nxdrop::kVersion) + "\""));
+  CHECK(stats_res->body.contains("\"version\":\"" + nxdrop::escape_json_string(nxdrop::kVersion) + "\""));
   CHECK(stats_res->body.contains("\"queries_total\":1"));
   CHECK(stats_res->body.contains("\"blocked_total\":1"));
   CHECK(stats_res->body.contains("\"policy\":\"fastest\""));

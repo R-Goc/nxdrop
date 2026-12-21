@@ -5,5 +5,5 @@
 #include <string_view>
 
 namespace nxdrop {
-inline constexpr std::string_view kVersion = "@NXDROP_VERSION_STRING@";
+inline constexpr std::string_view kVersion = "@NXDROP_VERSION_STRING_ESCAPED@";
 } // namespace nxdrop

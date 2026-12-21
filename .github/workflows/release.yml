@@ -322,7 +322,7 @@ jobs:
               cp -a /src/packaging/openwrt/. package/nxdrop/
               cp -a /src/CMakeLists.txt /src/LICENSE /src/cmake /src/src /src/web /src/scripts /tmp/nxdrop-src/
               sed -i "1i USE_SOURCE_DIR:=/tmp/nxdrop-src" package/nxdrop/Makefile
-              printf '\nCMAKE_OPTIONS += -DNXDROP_VERSION_STRING=%s\n' "${TAG#v}" >> package/nxdrop/Makefile
+              printf "\nCMAKE_OPTIONS += -DNXDROP_VERSION_STRING=%s\n" "${TAG#v}" >> package/nxdrop/Makefile
 
               make defconfig
               make package/nxdrop/compile V=s -j"$(nproc)"
