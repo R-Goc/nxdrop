@@ -59,6 +59,17 @@
         "CMAKE_BUILD_TYPE": "RelWithDebInfo",
         "NXDROP_ENABLE_TRACY": "ON"
       }
+    },
+    {
+      "name": "Fuzz",
+      "displayName": "Fuzz",
+      "description": "Clang LibFuzzer + ASan + UBSan build",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "NXDROP_BUILD_TESTS": "OFF",
+        "NXDROP_BUILD_FUZZERS": "ON"
+      }
     }
   ],
   "buildPresets": [
@@ -86,6 +97,11 @@
       "name": "Tracy",
       "displayName": "Tracy",
       "configurePreset": "Tracy"
+    },
+    {
+      "name": "Fuzz",
+      "displayName": "Fuzz",
+      "configurePreset": "Fuzz"
     }
   ]
 }

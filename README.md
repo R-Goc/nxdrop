@@ -18,7 +18,7 @@ A fast, low-memory C++23 DNS ad, tracker, and threat blocker built for Linux hos
 
 ## Build & Test
 
-Configure and build using CMake presets (`RelWithDebInfo`, `Debug`, `Release`, `Sanitizers`, `Tracy`):
+Configure and build using CMake presets (`RelWithDebInfo`, `Debug`, `Release`, `Sanitizers`, `Fuzz`, `Tracy`):
 
 ```bash
 cmake --preset RelWithDebInfo
