@@ -22,8 +22,46 @@ option(NXDROP_BUILD_FUZZERS "Build Clang LibFuzzer targets (with ASan + UBSan)" 
 option(NXDROP_ENABLE_LTO "Enable Link-Time Optimization (ThinLTO on Clang, LTO on GCC) for Release builds" ON)
 option(NXDROP_ENABLE_HARDENING "Enable binary hardening flags for Release builds" ON)
 option(NXDROP_ENABLE_CFI "Enable Clang forward-edge CFI (vcall, icall, mfcall) for Release ThinLTO builds" ON)
-set(NXDROP_GLOBAL_ALLOCATOR "system" CACHE STRING "Global allocator: system or mimalloc")
+if(CMAKE_BUILD_TYPE STREQUAL "Release"
+   AND NOT NXDROP_ENABLE_SANITIZERS
+   AND NOT NXDROP_ENABLE_TSAN
+   AND NOT NXDROP_BUILD_FUZZERS
+   AND NOT NXDROP_ENABLE_TRACY)
+    set(_nxdrop_default_allocator "mimalloc")
+else()
+    set(_nxdrop_default_allocator "system")
+endif()
+set(NXDROP_GLOBAL_ALLOCATOR "${_nxdrop_default_allocator}" CACHE STRING "Global allocator: system or mimalloc")
 set_property(CACHE NXDROP_GLOBAL_ALLOCATOR PROPERTY STRINGS system mimalloc)
+unset(_nxdrop_default_allocator)
+
+if(UNIX AND NOT APPLE)
+    include(CheckCXXSourceCompiles)
+    set(_nxdrop_had_try_compile_type FALSE)
+    if(DEFINED CMAKE_TRY_COMPILE_TARGET_TYPE)
+        set(_nxdrop_had_try_compile_type TRUE)
+        set(_nxdrop_saved_try_compile_type "${CMAKE_TRY_COMPILE_TARGET_TYPE}")
+    endif()
+    set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
+    check_cxx_source_compiles("
+        #if __has_include(<features.h>)
+        #include <features.h>
+        #endif
+        #if !defined(__GLIBC__)
+        #error not glibc
+        #endif
+        int main() { return 0; }
+    " NXDROP_HAS_GLIBC)
+    if(_nxdrop_had_try_compile_type)
+        set(CMAKE_TRY_COMPILE_TARGET_TYPE "${_nxdrop_saved_try_compile_type}")
+    else()
+        unset(CMAKE_TRY_COMPILE_TARGET_TYPE)
+    endif()
+    if(NOT NXDROP_HAS_GLIBC)
+        message(STATUS "nxdrop: non-glibc Linux detected (musl); setting default thread stack size to 2 MiB")
+        add_link_options(-Wl,-z,stack-size=2097152)
+    endif()
+endif()
 
 if(NXDROP_BUILD_FUZZERS)
     if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
@@ -122,7 +160,7 @@ if(NXDROP_GLOBAL_ALLOCATOR STREQUAL "mimalloc" AND NOT NXDROP_ENABLE_SANITIZERS 
         FetchContent_Declare(
             mimalloc
             GIT_REPOSITORY https://github.com/microsoft/mimalloc.git
-            GIT_TAG v2.2.3
+            GIT_TAG v2.2.7
             GIT_SHALLOW TRUE
             SYSTEM
         )
