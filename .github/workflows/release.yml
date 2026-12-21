@@ -21,6 +21,11 @@ on:
         required: false
         type: boolean
         default: true
+      fuzz_time:
+        description: LibFuzzer duration per target in seconds (0 to skip on dry runs, default 300)
+        required: false
+        type: string
+        default: '300'
 
 permissions: {}
 
@@ -41,6 +46,7 @@ jobs:
       is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
       publish: ${{ steps.meta.outputs.publish }}
       checkout_ref: ${{ steps.meta.outputs.checkout_ref }}
+      fuzz_time: ${{ steps.meta.outputs.fuzz_time }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -56,6 +62,7 @@ jobs:
           COMMIT_SHA: ${{ github.sha }}
           INPUT_TAG: ${{ inputs.tag }}
           INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          INPUT_FUZZ_TIME: ${{ inputs.fuzz_time }}
         run: |
           set -euo pipefail
 
@@ -63,7 +70,13 @@ jobs:
             tag="$REF_NAME"
             publish="true"
             checkout_ref="$REF_NAME"
+            fuzz_time="300"
           else
+            fuzz_time="${INPUT_FUZZ_TIME:-300}"
+            if [[ ! "$fuzz_time" =~ ^[0-9]+$ ]] || (( fuzz_time > 3600 )); then
+              echo "::error::fuzz_time must be an integer between 0 and 3600 (got: ${fuzz_time})" >&2
+              exit 1
+            fi
             if [[ "$INPUT_DRY_RUN" == "true" ]]; then
               publish="false"
               if [[ -z "$INPUT_TAG" ]]; then
@@ -94,6 +107,10 @@ jobs:
               tag="$INPUT_TAG"
               publish="true"
               checkout_ref="$INPUT_TAG"
+            fi
+            if [[ "$publish" == "true" ]] && (( fuzz_time < 1 )); then
+              echo "::error::fuzz_time must be >= 1 when publishing a release (got: ${fuzz_time})" >&2
+              exit 1
             fi
           fi
 
@@ -137,7 +154,62 @@ jobs:
             echo "is_prerelease=$is_prerelease"
             echo "publish=$publish"
             echo "checkout_ref=$checkout_ref"
+            echo "fuzz_time=$fuzz_time"
           } >> "$GITHUB_OUTPUT"
+
+  fuzz:
+    name: Fuzz gate (${{ matrix.target }})
+    needs: validate
+    if: needs.validate.outputs.fuzz_time != '0'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - dns
+          - rules
+          - fetcher
+          - transport
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.validate.outputs.checkout_ref }}
+          persist-credentials: false
+
+      - name: Setup environment
+        uses: $/.github/actions/setup-env
+        with:
+          compiler: clang
+          install-fuzzer: 'true'
+          ccache-key: release-x64-clang-fuzz
+
+      - name: Restore nightly fuzz corpus
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: build/Fuzz/corpus_${{ matrix.target }}
+          key: fuzz-corpus-v1-${{ matrix.target }}-release
+          restore-keys: fuzz-corpus-v1-${{ matrix.target }}-
+
+      - name: Configure and run fuzzer
+        env:
+          FUZZ_TARGET: ${{ matrix.target }}
+          FUZZ_TIME: ${{ needs.validate.outputs.fuzz_time }}
+        run: |
+          set -euo pipefail
+          cmake --preset Fuzz -DCMAKE_C_COMPILER="$CC" -DCMAKE_CXX_COMPILER="$CXX"
+          python3 verification/dns-hotpath/run_fuzz.py "$FUZZ_TARGET" --time "$FUZZ_TIME" --jobs 2
+
+      - name: Upload fuzz crash artifacts
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-release-artifacts-${{ matrix.target }}
+          path: build/Fuzz/artifacts
+          if-no-files-found: ignore
 
   build:
     name: Build (${{ matrix.arch }})
@@ -177,6 +249,28 @@ jobs:
           ./build/Release/bin/nxdrop --check-backend
           ./build/Release/bin/nxdrop --config packaging/openwrt/files/config.toml.example --validate-config
 
+      - name: Verify binary hardening
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          bin="build/Release/bin/nxdrop"
+          readelf -h "$bin" | grep -qE "Type:[[:space:]]+DYN"
+          readelf -lW "$bin" | grep -q "GNU_RELRO"
+          readelf -lW "$bin" | grep -qE "GNU_STACK.*RW "
+          if readelf -lW "$bin" | grep -qE "GNU_STACK.*RWE"; then
+            echo "::error::Executable stack (RWE) detected in ${bin}" >&2
+            exit 1
+          fi
+          readelf -d "$bin" | grep -q "BIND_NOW"
+          if [[ "$ARCH" == "x86_64" ]]; then
+            readelf -n "$bin" | grep -q "IBT"
+            readelf -n "$bin" | grep -q "SHSTK"
+          elif [[ "$ARCH" == "arm64" ]]; then
+            readelf -n "$bin" | grep -q "BTI"
+            readelf -n "$bin" | grep -q "PAC"
+          fi
+
       - name: Stage and archive release bundle
         env:
           TAG: ${{ needs.validate.outputs.tag }}
@@ -205,12 +299,113 @@ jobs:
             dist/*.sha256
           if-no-files-found: error
 
+  build-openwrt:
+    name: Build OpenWrt 25.12 (${{ matrix.pkgarch }})
+    needs: validate
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - pkgarch: x86_64
+            sdk_image: 'ghcr.io/openwrt/sdk:x86-64-openwrt-25.12@sha256:f66beb8dd2f46c174e338286bf783643ece2d40eddd7ddd4c51eb1310a1c393e'
+          - pkgarch: aarch64_generic
+            sdk_image: 'ghcr.io/openwrt/sdk:armsr-armv8-openwrt-25.12@sha256:28910c4fa7f16dd25b8d36feda9632ff02a720b8ffdf4f168e4fa4806db3ebfa'
+          - pkgarch: aarch64_cortex-a53
+            sdk_image: 'ghcr.io/openwrt/sdk:mediatek-filogic-openwrt-25.12@sha256:72d8ee522d561bc0239111418fed692827de916b79eca2ecf9cbed045a431d85'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.validate.outputs.checkout_ref }}
+          persist-credentials: false
+
+      - name: Build OpenWrt APK package
+        env:
+          TAG: ${{ needs.validate.outputs.tag }}
+          PKGARCH: ${{ matrix.pkgarch }}
+          SDK_IMAGE: ${{ matrix.sdk_image }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          docker run --rm \
+            -e TAG="$TAG" \
+            -e PKGARCH="$PKGARCH" \
+            -v "$PWD:/src:ro" \
+            -v "$PWD/dist:/out" \
+            "$SDK_IMAGE" \
+            bash -euo pipefail -c '
+              ./setup.sh
+              ./scripts/feeds update base packages
+              ./scripts/feeds install -p base libopenssl libpcre2
+              ./scripts/feeds install -p packages libzstd libnghttp2 libnghttp3 libngtcp2
+
+              rm -rf package/nxdrop /tmp/nxdrop-src
+              mkdir -p package/nxdrop /tmp/nxdrop-src
+              cp -a /src/packaging/openwrt/. package/nxdrop/
+              cp -a /src/CMakeLists.txt /src/cmake /src/src /src/web /src/scripts /tmp/nxdrop-src/
+              sed -i "1i USE_SOURCE_DIR:=/tmp/nxdrop-src" package/nxdrop/Makefile
+
+              make defconfig
+              make package/nxdrop/compile V=s -j"$(nproc)"
+
+              mapfile -t apks < <(find bin/packages -type f -name "nxdrop-*.apk")
+              if [[ "${#apks[@]}" -ne 1 ]]; then
+                echo "::error::Expected exactly 1 nxdrop APK, found ${#apks[@]}: ${apks[*]:-none}" >&2
+                exit 1
+              fi
+
+              mapfile -t bins < <(find -L build_dir -path "*/nxdrop-*/ipkg-*/nxdrop/usr/sbin/nxdrop" -type f)
+              if [[ "${#bins[@]}" -eq 0 ]]; then
+                mapfile -t bins < <(find -L build_dir -path "*/nxdrop-*/ipkg-install/usr/bin/nxdrop" -type f)
+              fi
+              if [[ "${#bins[@]}" -ne 1 ]]; then
+                echo "::error::Expected exactly 1 compiled nxdrop binary, found ${#bins[@]}: ${bins[*]:-none}" >&2
+                exit 1
+              fi
+              bin="${bins[0]}"
+              readelf_cmd="$(command -v readelf || true)"
+              if [[ -z "$readelf_cmd" ]]; then
+                readelf_cmd="$(find staging_dir -path "*/bin/*-readelf" -type f | head -n1 || true)"
+              fi
+              if [[ -z "$readelf_cmd" ]]; then
+                echo "::error::readelf not found in OpenWrt SDK container" >&2
+                exit 1
+              fi
+              "$readelf_cmd" -h "$bin" | grep -qE "Type:[[:space:]]+DYN"
+              "$readelf_cmd" -lW "$bin" | grep -q "GNU_RELRO"
+              "$readelf_cmd" -lW "$bin" | grep -qE "GNU_STACK.*RW "
+              if "$readelf_cmd" -lW "$bin" | grep -qE "GNU_STACK.*RWE"; then
+                echo "::error::Executable stack (RWE) detected in ${bin}" >&2
+                exit 1
+              fi
+              "$readelf_cmd" -d "$bin" | grep -q "BIND_NOW"
+
+              out_apk="nxdrop-${TAG}-openwrt-25.12-${PKGARCH}.apk"
+              cp "${apks[0]}" "/out/${out_apk}"
+            '
+          (cd dist && sha256sum "nxdrop-${TAG}-openwrt-25.12-${PKGARCH}.apk" > "nxdrop-${TAG}-openwrt-25.12-${PKGARCH}.apk.sha256")
+
+      - name: Upload OpenWrt APK artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-openwrt-${{ matrix.pkgarch }}
+          path: |
+            dist/*.apk
+            dist/*.sha256
+          if-no-files-found: error
+
   publish:
     name: Publish GitHub Release
     needs:
       - validate
       - build
-    if: needs.validate.outputs.publish == 'true'
+      - build-openwrt
+      - fuzz
+    if: always() && needs.validate.outputs.publish == 'true' && needs.build.result == 'success' && needs.build-openwrt.result == 'success' && (needs.fuzz.result == 'success' || needs.fuzz.result == 'skipped')
     runs-on: ubuntu-26.04
     timeout-minutes: 15
     permissions:
@@ -234,7 +429,9 @@ jobs:
       - name: Attest build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: dist/nxdrop-*.tar.gz
+          subject-path: |
+            dist/nxdrop-*.tar.gz
+            dist/nxdrop-*.apk
 
       - name: Create GitHub Release
         env:
@@ -248,6 +445,7 @@ jobs:
           args=(
             release create "$TAG"
             dist/nxdrop-*.tar.gz
+            dist/nxdrop-*.apk
             dist/SHA256SUMS.txt
             --verify-tag
             --generate-notes

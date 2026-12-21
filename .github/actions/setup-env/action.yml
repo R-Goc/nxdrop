@@ -75,7 +75,7 @@ runs:
 
         case "$COMPILER" in
           clang)
-            pkgs+=(clang-22 llvm-22 libclang-rt-22-dev)
+            pkgs+=(clang-22 llvm-22 lld-22 libclang-rt-22-dev)
             ;;
           gcc)
             pkgs+=(g++)
