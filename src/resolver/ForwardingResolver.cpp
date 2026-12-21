@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cctype>
 #include <charconv>
 #include <chrono>
@@ -33,57 +34,95 @@ constexpr double kEwmaAlpha = 0.3;
 constexpr double kFailurePenaltyUs = 500000.0;
 
 struct UpstreamStats {
+  std::atomic<std::uint64_t> ewma_us_bits{std::bit_cast<std::uint64_t>(0.0)};
+  std::atomic<std::uint64_t> samples{0};
+  std::atomic<std::uint32_t> consecutive_failures{0};
+
+  UpstreamStats() = default;
+  UpstreamStats(const UpstreamStats &) = delete;
+  UpstreamStats &operator=(const UpstreamStats &) = delete;
+  UpstreamStats(UpstreamStats &&) = delete;
+  UpstreamStats &operator=(UpstreamStats &&) = delete;
+};
+
+struct UpstreamSortKey {
+  bool failed{false};
+  bool unsampled{true};
   double ewma_us{0.0};
-  std::uint64_t samples{0};
-  std::uint32_t consecutive_failures{0};
 };
 
 struct UpstreamPool {
   std::vector<UpstreamEndpoint> endpoints;
-  mutable std::mutex stats_mu;
-  std::vector<UpstreamStats> stats;
+  std::unique_ptr<UpstreamStats[]> stats; // NOLINT(modernize-avoid-c-arrays)
   std::atomic<std::size_t> rr_cursor{0};
 
-  explicit UpstreamPool(std::vector<UpstreamEndpoint> eps) : endpoints(std::move(eps)), stats(endpoints.size()) {}
+  explicit UpstreamPool(std::vector<UpstreamEndpoint> eps)
+      // NOLINTNEXTLINE(modernize-avoid-c-arrays)
+      : endpoints(std::move(eps)), stats(std::make_unique<UpstreamStats[]>(endpoints.size())) {}
 
-  [[nodiscard]] std::vector<std::size_t> fastest_order() const {
-    std::vector<std::size_t> order(endpoints.size());
-    std::ranges::iota(order, std::size_t{0});
-    const std::scoped_lock lock(stats_mu);
-    std::ranges::stable_sort(order, [&](std::size_t a, std::size_t b) {
-      const UpstreamStats &sa = stats[a];
-      const UpstreamStats &sb = stats[b];
-      const bool fa = sa.consecutive_failures > 0;
-      const bool fb = sb.consecutive_failures > 0;
-      if (fa != fb) {
-        return !fa;
-      }
-      if ((sa.samples == 0) != (sb.samples == 0)) {
-        return sa.samples == 0;
-      }
-      return sa.ewma_us < sb.ewma_us;
-    });
-    return order;
-  }
-
-  void record_success(std::size_t idx, double latency_us) {
-    const std::scoped_lock lock(stats_mu);
-    UpstreamStats &s = stats[idx];
-    s.consecutive_failures = 0;
-    if (s.samples == 0) {
-      s.ewma_us = latency_us;
+  void fill_fastest_order(std::span<std::size_t> order) const noexcept {
+    const std::size_t n = order.size();
+    std::array<UpstreamSortKey, 16> stack_keys{};
+    std::vector<UpstreamSortKey> heap_keys;
+    std::span<UpstreamSortKey> keys;
+    if (n <= stack_keys.size()) {
+      keys = std::span<UpstreamSortKey>(stack_keys.data(), n);
     } else {
-      s.ewma_us = (kEwmaAlpha * latency_us) + ((1.0 - kEwmaAlpha) * s.ewma_us);
+      heap_keys.resize(n);
+      keys = heap_keys;
     }
-    ++s.samples;
+    for (std::size_t i = 0; i < n; ++i) {
+      order[i] = i;
+      const UpstreamStats &s = stats[i];
+      keys[i] = UpstreamSortKey{
+          .failed = s.consecutive_failures.load(std::memory_order_relaxed) > 0,
+          .unsampled = s.samples.load(std::memory_order_relaxed) == 0,
+          .ewma_us = std::bit_cast<double>(s.ewma_us_bits.load(std::memory_order_relaxed)),
+      };
+    }
+    std::ranges::stable_sort(order, [&](std::size_t a, std::size_t b) noexcept {
+      const UpstreamSortKey &ka = keys[a];
+      const UpstreamSortKey &kb = keys[b];
+      if (ka.failed != kb.failed) {
+        return !ka.failed;
+      }
+      if (ka.unsampled != kb.unsampled) {
+        return ka.unsampled;
+      }
+      return ka.ewma_us < kb.ewma_us;
+    });
   }
 
-  void record_failure(std::size_t idx) {
-    const std::scoped_lock lock(stats_mu);
+  void record_success(std::size_t idx, double latency_us) const noexcept {
     UpstreamStats &s = stats[idx];
-    ++s.consecutive_failures;
-    s.ewma_us += kFailurePenaltyUs;
-    ++s.samples;
+    s.consecutive_failures.store(0, std::memory_order_relaxed);
+    const std::uint64_t prev_samples = s.samples.fetch_add(1, std::memory_order_relaxed);
+    if (prev_samples == 0) {
+      s.ewma_us_bits.store(std::bit_cast<std::uint64_t>(latency_us), std::memory_order_relaxed);
+      return;
+    }
+    std::uint64_t cur_bits = s.ewma_us_bits.load(std::memory_order_relaxed);
+    while (true) {
+      const double next = (kEwmaAlpha * latency_us) + ((1.0 - kEwmaAlpha) * std::bit_cast<double>(cur_bits));
+      if (s.ewma_us_bits.compare_exchange_weak(cur_bits, std::bit_cast<std::uint64_t>(next), std::memory_order_relaxed,
+                                               std::memory_order_relaxed)) {
+        break;
+      }
+    }
+  }
+
+  void record_failure(std::size_t idx) const noexcept {
+    UpstreamStats &s = stats[idx];
+    s.consecutive_failures.fetch_add(1, std::memory_order_relaxed);
+    std::uint64_t cur_bits = s.ewma_us_bits.load(std::memory_order_relaxed);
+    while (true) {
+      const double next = std::bit_cast<double>(cur_bits) + kFailurePenaltyUs;
+      if (s.ewma_us_bits.compare_exchange_weak(cur_bits, std::bit_cast<std::uint64_t>(next), std::memory_order_relaxed,
+                                               std::memory_order_relaxed)) {
+        break;
+      }
+    }
+    s.samples.fetch_add(1, std::memory_order_relaxed);
   }
 };
 
@@ -249,17 +288,17 @@ struct ParallelRaceState {
 std::atomic<std::uint16_t> g_ptr_txid{1};
 
 void append_pool_health(const UpstreamPool &pool, bool is_fallback, std::vector<UpstreamHealthSnapshot> &out) {
-  const std::scoped_lock lock(pool.stats_mu);
   for (std::size_t i = 0; i < pool.endpoints.size(); ++i) {
     const UpstreamEndpoint &ep = pool.endpoints[i];
     const UpstreamStats &st = pool.stats[i];
+    const std::uint32_t failures = st.consecutive_failures.load(std::memory_order_relaxed);
     out.push_back(UpstreamHealthSnapshot{
         .url = format_upstream_url(ep),
         .proto = std::string(transport_proto_name(ep.proto)),
-        .ewma_us = st.ewma_us,
-        .samples = st.samples,
-        .consecutive_failures = st.consecutive_failures,
-        .healthy = (st.consecutive_failures == 0),
+        .ewma_us = std::bit_cast<double>(st.ewma_us_bits.load(std::memory_order_relaxed)),
+        .samples = st.samples.load(std::memory_order_relaxed),
+        .consecutive_failures = failures,
+        .healthy = (failures == 0),
         .fallback = is_fallback,
     });
   }
@@ -374,7 +413,7 @@ struct ForwardingResolver::Impl {
   }
 
   [[nodiscard]] Result<std::vector<std::byte>> query_ordered(NXDROP_TU::UpstreamPool &pool,
-                                                             const std::vector<std::size_t> &order,
+                                                             std::span<const std::size_t> order,
                                                              std::span<const std::byte> query_wire,
                                                              std::uint16_t expected_id) {
     Error last_err{.code = ErrorCode::IoError, .sys_errno = 0, .message = "no upstreams configured"};
@@ -396,7 +435,8 @@ struct ForwardingResolver::Impl {
   query_parallel(NXDROP_TU::UpstreamPool &pool, std::span<const std::byte> query_wire, std::uint16_t expected_id) {
     const std::size_t n = pool.endpoints.size();
     if (n == 1) {
-      return query_ordered(pool, {0}, query_wire, expected_id);
+      constexpr std::array<std::size_t, 1> kSingle{0};
+      return query_ordered(pool, kSingle, query_wire, expected_id);
     }
 
     auto state = std::make_shared<NXDROP_TU::ParallelRaceState>();
@@ -448,19 +488,34 @@ struct ForwardingResolver::Impl {
   [[nodiscard]] Result<std::vector<std::byte>> query_pool(NXDROP_TU::UpstreamPool &pool, UpstreamPolicy active_policy,
                                                           std::span<const std::byte> query_wire,
                                                           std::uint16_t expected_id) {
+    const std::size_t n = pool.endpoints.size();
+    if (n == 0) {
+      return std::unexpected(Error{.code = ErrorCode::IoError, .sys_errno = 0, .message = "no upstreams configured"});
+    }
+    if (n == 1) {
+      constexpr std::array<std::size_t, 1> kSingle{0};
+      return query_ordered(pool, kSingle, query_wire, expected_id);
+    }
     if (active_policy == UpstreamPolicy::Parallel) {
       return query_parallel(pool, query_wire, expected_id);
     }
+    std::array<std::size_t, 16> stack_order{};
+    std::vector<std::size_t> heap_order;
+    std::span<std::size_t> order;
+    if (n <= stack_order.size()) {
+      order = std::span<std::size_t>(stack_order.data(), n);
+    } else {
+      heap_order.resize(n);
+      order = heap_order;
+    }
     if (active_policy == UpstreamPolicy::RoundRobin) {
-      const std::size_t n = pool.endpoints.size();
       const std::size_t start = pool.rr_cursor.fetch_add(1, std::memory_order_relaxed) % n;
-      std::vector<std::size_t> order(n);
       for (std::size_t i = 0; i < n; ++i) {
         order[i] = (start + i) % n;
       }
       return query_ordered(pool, order, query_wire, expected_id);
     }
-    const auto order = pool.fastest_order();
+    pool.fill_fastest_order(order);
     return query_ordered(pool, order, query_wire, expected_id);
   }
 };
@@ -587,10 +642,15 @@ Result<CachedResolveResult> ForwardingResolver::try_resolve_cached(const DnsQues
 }
 
 Task<Result<DnsResponse>> ForwardingResolver::resolve(DnsQueryView query) {
-  DnsQuestion question{};
-  if (const auto st = parse_dns_query(query.wire, question); !st) {
-    co_return std::unexpected(st.error());
+  DnsQuestion parsed_buf{};
+  const DnsQuestion *question_ptr = query.parsed_question;
+  if (question_ptr == nullptr) {
+    if (const auto st = parse_dns_query(query.wire, parsed_buf); !st) {
+      co_return std::unexpected(st.error());
+    }
+    question_ptr = &parsed_buf;
   }
+  const DnsQuestion &question = *question_ptr;
 
   const auto ecs = impl_->compute_ecs(query.client_ip);
   const bool has_override = !query.override_upstreams.empty();
@@ -609,7 +669,7 @@ Task<Result<DnsResponse>> ForwardingResolver::resolve(DnsQueryView query) {
       .upstream_group_hash = effective_group_hash,
   };
 
-  if (!query.bypass_cache) {
+  if (!query.bypass_cache && !query.skip_cache_lookup) {
     std::array<std::byte, NXDROP_TU::kMaxCachedDnsPacketSize> cached_buf{};
     const auto now = DnsCache::Clock::now();
     const auto lookup_res = impl_->cache.lookup(cache_key, now, cached_buf, question.id);

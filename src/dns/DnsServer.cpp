@@ -629,20 +629,31 @@ void DnsServer::async_worker_loop() {
                                                  .is_tcp = false,
                                                  .client_ip = job.client_ctx.ip,
                                                  .override_upstreams = job.client_ctx.upstreams,
-                                                 .upstream_group_hash = job.client_ctx.upstream_group_hash})
+                                                 .upstream_group_hash = job.client_ctx.upstream_group_hash,
+                                                 .parsed_question = &job.question,
+                                                 .skip_cache_lookup = true})
             .sync_wait();
     const auto final_res = finalize_resolved_response(job.query_wire, job.question, job.client_ctx, job.snapshot,
                                                       job.started_at, resp_res, reply_buf);
     if (final_res && *final_res > 0) {
-      {
-        const std::scoped_lock lock(reply_mu_);
-        completed_replies_.push_back(CompletedUdpReply{
-            .reply_wire =
-                std::vector<std::byte>(reply_buf.begin(), reply_buf.begin() + static_cast<std::ptrdiff_t>(*final_res)),
-            .peer = job.peer,
-        });
+      ssize_t sent = -1;
+      do {
+        sent = ::sendto(sock_fd_, reply_buf.data(), *final_res, MSG_DONTWAIT, job.peer.raw(), job.peer.len);
+      } while (sent < 0 && errno == EINTR);
+      if (sent >= 0) {
+        continue;
       }
-      notify_wakeup();
+      if (errno == EAGAIN || errno == EWOULDBLOCK) {
+        {
+          const std::scoped_lock lock(reply_mu_);
+          completed_replies_.push_back(CompletedUdpReply{
+              .reply_wire = std::vector<std::byte>(reply_buf.begin(),
+                                                   reply_buf.begin() + static_cast<std::ptrdiff_t>(*final_res)),
+              .peer = job.peer,
+          });
+        }
+        notify_wakeup();
+      }
     }
   }
 }

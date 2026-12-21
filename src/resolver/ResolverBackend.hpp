@@ -20,6 +20,8 @@ struct DnsQueryView {
   IpAddr client_ip{};
   std::span<const UpstreamEndpoint> override_upstreams{}; // NOLINT(readability-redundant-member-init)
   std::uint64_t upstream_group_hash{0};
+  const DnsQuestion *parsed_question{nullptr};
+  bool skip_cache_lookup{false};
 };
 
 struct DnsResponse {
