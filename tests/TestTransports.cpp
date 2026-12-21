@@ -1203,3 +1203,33 @@ TEST_CASE("ForwardingResolver routes private PTR queries to private_rdns and res
   registry.cache_rdns_name(*ip, *ptr_name);
   CHECK(registry.resolve(*ip).name == "printer.lan");
 }
+
+TEST_CASE("ConnectionPool reuses connected UDP sockets and clears idle sockets", "[transport][pool][udp]") {
+  const NXDROP_TU::MockUdpUpstream upstream({203, 0, 113, 21});
+  ConnectionPool pool(ConnectionPoolConfig{.max_idle_per_endpoint = 4, .idle_timeout_ms = 30000});
+  const UpstreamEndpoint ep(upstream.addr);
+
+  for (int i = 0; i < 3; ++i) {
+    const auto txid = static_cast<std::uint16_t>(0xF100 + i);
+    const auto q = NXDROP_TU::make_query(txid, "udppool" + std::to_string(i) + ".example.com");
+    const auto r = pool.exchange(ep, q, txid, 1000);
+    REQUIRE(r.has_value());
+    DnsHeader hdr{};
+    REQUIRE(parse_dns_header(*r, hdr).has_value());
+    CHECK(hdr.id == txid);
+    CHECK(std::to_integer<std::uint8_t>(r->back()) == 21);
+  }
+
+  const ConnectionPoolStats st = pool.stats();
+  CHECK(st.connections_created == 1);
+  CHECK(st.connections_reused == 2);
+  CHECK(st.reconnect_retries == 0);
+  CHECK(upstream.hits.load() == 3);
+
+  pool.clear();
+  const auto q4 = NXDROP_TU::make_query(0xF104, "after-clear.example.com");
+  const auto r4 = pool.exchange(ep, q4, 0xF104, 1000);
+  REQUIRE(r4.has_value());
+  CHECK(pool.stats().connections_created == 2);
+  CHECK(pool.stats().connections_reused == 2);
+}

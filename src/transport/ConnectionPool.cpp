@@ -20,6 +20,7 @@
 #include <ngtcp2/ngtcp2_crypto_ossl.h>
 #include <openssl/rand.h>
 #include <openssl/ssl.h>
+#include <optional>
 #include <poll.h>
 #include <string>
 #include <string_view>
@@ -305,6 +306,188 @@ using Nghttp2SessionPtr = std::unique_ptr<nghttp2_session, Nghttp2SessionDeleter
   frame[1] = static_cast<std::byte>(query_wire.size() & 0xFFU);
   std::memcpy(frame.data() + 2, query_wire.data(), query_wire.size());
   return frame;
+}
+
+// --- Pooled UDP (connected datagram sockets) ---
+
+constexpr std::size_t kMaxUdpDnsPacketSize = 4096;
+
+struct UdpEndpointKey {
+  std::uint16_t family{0};
+  std::uint16_t port{0};
+  std::array<std::uint8_t, 16> addr{};
+
+  bool operator==(const UdpEndpointKey &other) const noexcept {
+    return family == other.family && port == other.port && addr == other.addr;
+  }
+};
+
+struct UdpEndpointKeyHash {
+  std::size_t operator()(const UdpEndpointKey &k) const noexcept {
+    std::uint64_t a = 0;
+    std::uint64_t b = 0;
+    std::memcpy(&a, k.addr.data(), 8);
+    std::memcpy(&b, k.addr.data() + 8, 8);
+    std::uint64_t h = a ^ (b * 0x9E3779B97F4A7C15ULL);
+    h ^= (static_cast<std::uint64_t>(k.family) << 16U) | static_cast<std::uint64_t>(k.port);
+    h ^= h >> 30U;
+    h *= 0xBF58476D1CE4E5B9ULL;
+    h ^= h >> 27U;
+    h *= 0x94D049BB133111EBULL;
+    h ^= h >> 31U;
+    return static_cast<std::size_t>(h);
+  }
+};
+
+[[nodiscard]] UdpEndpointKey make_udp_endpoint_key(const SocketAddr &sa) noexcept {
+  UdpEndpointKey key{};
+  key.family = static_cast<std::uint16_t>(sa.storage.ss_family);
+  if (sa.storage.ss_family == AF_INET) {
+    const auto *sin = reinterpret_cast<const sockaddr_in *>(&sa.storage);
+    key.port = sin->sin_port;
+    std::memcpy(key.addr.data(), &sin->sin_addr, 4);
+  } else if (sa.storage.ss_family == AF_INET6) {
+    const auto *sin6 = reinterpret_cast<const sockaddr_in6 *>(&sa.storage);
+    key.port = sin6->sin6_port;
+    std::memcpy(key.addr.data(), &sin6->sin6_addr, 16);
+  }
+  return key;
+}
+
+struct PooledUdpConn {
+  int fd{-1};
+  Clock::time_point last_used;
+
+  PooledUdpConn() = default;
+  explicit PooledUdpConn(int f) noexcept : fd(f), last_used(Clock::now()) {}
+  ~PooledUdpConn() {
+    if (fd >= 0) {
+      ::close(fd);
+    }
+  }
+  PooledUdpConn(const PooledUdpConn &) = delete;
+  PooledUdpConn &operator=(const PooledUdpConn &) = delete;
+  PooledUdpConn(PooledUdpConn &&other) noexcept : fd(std::exchange(other.fd, -1)), last_used(other.last_used) {}
+  PooledUdpConn &operator=(PooledUdpConn &&other) noexcept {
+    if (this != &other) {
+      if (fd >= 0) {
+        ::close(fd);
+      }
+      fd = std::exchange(other.fd, -1);
+      last_used = other.last_used;
+    }
+    return *this;
+  }
+};
+
+using UdpPoolMap = std::unordered_map<UdpEndpointKey, std::vector<PooledUdpConn>, UdpEndpointKeyHash>;
+
+[[nodiscard]] Result<PooledUdpConn> open_udp_conn(const SocketAddr &addr) {
+  const int fd = ::socket(addr.family(), SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+  if (fd < 0) {
+    return std::unexpected(
+        Error{.code = ErrorCode::IoError, .sys_errno = errno, .message = "UDP socket creation failed"});
+  }
+  if (::connect(fd, addr.raw(), addr.len) < 0) {
+    const int err = errno;
+    ::close(fd);
+    return std::unexpected(Error{.code = ErrorCode::IoError, .sys_errno = err, .message = "UDP connect failed"});
+  }
+  return PooledUdpConn(fd);
+}
+
+[[nodiscard]] Result<std::vector<std::byte>> udp_exchange_on_conn(int fd, std::span<const std::byte> query_wire,
+                                                                  std::uint16_t expected_id,
+                                                                  Clock::time_point deadline) {
+  std::array<std::byte, kMaxUdpDnsPacketSize> recv_buf{};
+  while (true) {
+    const ssize_t drained = ::recv(fd, recv_buf.data(), recv_buf.size(), MSG_DONTWAIT);
+    if (drained >= 0) {
+      continue;
+    }
+    if (errno == EINTR) {
+      continue;
+    }
+    if (errno == EAGAIN || errno == EWOULDBLOCK) {
+      break;
+    }
+    return std::unexpected(Error{.code = ErrorCode::IoError, .sys_errno = errno, .message = "UDP drain recv failed"});
+  }
+
+  ssize_t sent = -1;
+  do {
+    sent = ::send(fd, query_wire.data(), query_wire.size(), MSG_NOSIGNAL);
+  } while (sent < 0 && errno == EINTR);
+  if (sent < 0 || static_cast<std::size_t>(sent) != query_wire.size()) {
+    return std::unexpected(Error{.code = ErrorCode::IoError, .sys_errno = errno, .message = "UDP send failed"});
+  }
+
+  while (true) {
+    if (const auto st = poll_fd(fd, POLLIN, deadline); !st) {
+      return std::unexpected(st.error());
+    }
+    ssize_t n = -1;
+    do {
+      n = ::recv(fd, recv_buf.data(), recv_buf.size(), 0);
+    } while (n < 0 && errno == EINTR);
+    if (n < 0) {
+      if (errno == EAGAIN || errno == EWOULDBLOCK) {
+        continue;
+      }
+      return std::unexpected(Error{.code = ErrorCode::IoError, .sys_errno = errno, .message = "UDP recv failed"});
+    }
+    const auto resp_span = std::span<const std::byte>(recv_buf.data(), static_cast<std::size_t>(n));
+    DnsHeader hdr{};
+    if (!parse_dns_header(resp_span, hdr) || hdr.id != expected_id) {
+      continue;
+    }
+    return std::vector<std::byte>(resp_span.begin(), resp_span.end());
+  }
+}
+
+[[nodiscard]] std::optional<PooledUdpConn> pop_idle_udp(std::mutex &udp_mu, UdpPoolMap &udp_pool,
+                                                        const UdpEndpointKey &key,
+                                                        std::chrono::milliseconds idle_timeout) {
+  const std::scoped_lock lock(udp_mu);
+  const auto it = udp_pool.find(key);
+  if (it == udp_pool.end()) {
+    return std::nullopt;
+  }
+  auto &vec = it->second;
+  const auto now = Clock::now();
+  while (!vec.empty()) {
+    PooledUdpConn conn = std::move(vec.back());
+    vec.pop_back();
+    if (now - conn.last_used <= idle_timeout) {
+      return conn;
+    }
+  }
+  return std::nullopt;
+}
+
+void push_idle_udp(std::mutex &udp_mu, UdpPoolMap &udp_pool, const UdpEndpointKey &key, PooledUdpConn conn,
+                   std::size_t max_idle) {
+  if (conn.fd < 0 || max_idle == 0) {
+    return;
+  }
+  conn.last_used = Clock::now();
+  const std::scoped_lock lock(udp_mu);
+  auto &vec = udp_pool[key];
+  if (vec.size() < max_idle) {
+    vec.push_back(std::move(conn));
+  }
+}
+
+void prune_udp_map(UdpPoolMap &udp_pool, Clock::time_point now, std::chrono::milliseconds idle_timeout) {
+  for (auto it = udp_pool.begin(); it != udp_pool.end();) {
+    auto &vec = it->second;
+    std::erase_if(vec, [&](const PooledUdpConn &c) noexcept { return now - c.last_used > idle_timeout; });
+    if (vec.empty()) {
+      it = udp_pool.erase(it);
+    } else {
+      ++it;
+    }
+  }
 }
 
 // --- Pooled TCP ---
@@ -1576,6 +1759,8 @@ void prune_map(std::unordered_map<std::string, std::deque<ConnPtr>> &map, Clock:
 
 struct ConnectionPool::Impl {
   ConnectionPoolConfig config{};
+  std::mutex udp_mu;
+  NXDROP_TU::UdpPoolMap udp_pool;
   std::mutex mu;
   std::unordered_map<std::string, std::deque<std::unique_ptr<NXDROP_TU::PooledTcpConn>>> tcp_pool;
   std::unordered_map<std::string, std::deque<std::unique_ptr<NXDROP_TU::PooledDotConn>>> dot_pool;
@@ -1589,6 +1774,48 @@ struct ConnectionPool::Impl {
 
   [[nodiscard]] std::chrono::milliseconds idle_timeout() const noexcept {
     return std::chrono::milliseconds(std::max(0, config.idle_timeout_ms));
+  }
+
+  [[nodiscard]] Result<std::vector<std::byte>> exchange_udp(const UpstreamEndpoint &endpoint,
+                                                            std::span<const std::byte> query_wire,
+                                                            std::uint16_t expected_id, int timeout_ms) {
+    SocketAddr addr{};
+    if (endpoint.addr.valid()) {
+      addr = endpoint.addr;
+    } else {
+      auto addr_res = resolve_endpoint_addr(endpoint, config.bootstrap_servers, timeout_ms);
+      if (!addr_res) {
+        return std::unexpected(addr_res.error());
+      }
+      addr = *addr_res;
+    }
+
+    const NXDROP_TU::UdpEndpointKey key = NXDROP_TU::make_udp_endpoint_key(addr);
+    const std::size_t max_udp_idle = std::max<std::size_t>(config.max_idle_per_endpoint, 64U);
+    const auto deadline = NXDROP_TU::Clock::now() + std::chrono::milliseconds(timeout_ms);
+
+    if (auto reused = NXDROP_TU::pop_idle_udp(udp_mu, udp_pool, key, idle_timeout())) {
+      auto res = NXDROP_TU::udp_exchange_on_conn(reused->fd, query_wire, expected_id, deadline);
+      if (res) {
+        connections_reused.fetch_add(1, std::memory_order_relaxed);
+        NXDROP_TU::push_idle_udp(udp_mu, udp_pool, key, std::move(*reused), max_udp_idle);
+        return res;
+      }
+      reconnect_retries.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    auto opened = NXDROP_TU::open_udp_conn(addr);
+    if (!opened) {
+      return std::unexpected(opened.error());
+    }
+    connections_created.fetch_add(1, std::memory_order_relaxed);
+    const auto fresh_deadline = NXDROP_TU::Clock::now() + std::chrono::milliseconds(timeout_ms);
+    auto res = NXDROP_TU::udp_exchange_on_conn(opened->fd, query_wire, expected_id, fresh_deadline);
+    if (!res) {
+      return std::unexpected(res.error());
+    }
+    NXDROP_TU::push_idle_udp(udp_mu, udp_pool, key, std::move(*opened), max_udp_idle);
+    return res;
   }
 
   template <typename ConnPtr, typename OpenFn, typename ExchangeFn, typename CanReuseFn>
@@ -1652,7 +1879,7 @@ Result<std::vector<std::byte>> ConnectionPool::exchange(const UpstreamEndpoint &
                                                         std::span<const std::byte> query_wire,
                                                         std::uint16_t expected_id, int timeout_ms) {
   if (endpoint.proto == TransportProto::Udp) {
-    return exchange_dns(endpoint, query_wire, expected_id, timeout_ms, impl_->config.bootstrap_servers);
+    return impl_->exchange_udp(endpoint, query_wire, expected_id, timeout_ms);
   }
   if (query_wire.size() > NXDROP_TU::kMaxDnsMessageSize) {
     return std::unexpected(
@@ -1712,6 +1939,10 @@ Result<std::vector<std::byte>> ConnectionPool::exchange(const UpstreamEndpoint &
 void ConnectionPool::prune_idle() {
   const auto now = NXDROP_TU::Clock::now();
   const auto timeout = impl_->idle_timeout();
+  {
+    const std::scoped_lock lock(impl_->udp_mu);
+    NXDROP_TU::prune_udp_map(impl_->udp_pool, now, timeout);
+  }
   const std::scoped_lock lock(impl_->mu);
   NXDROP_TU::prune_map(impl_->tcp_pool, now, timeout);
   NXDROP_TU::prune_map(impl_->dot_pool, now, timeout);
@@ -1721,6 +1952,10 @@ void ConnectionPool::prune_idle() {
 }
 
 void ConnectionPool::clear() {
+  {
+    const std::scoped_lock lock(impl_->udp_mu);
+    impl_->udp_pool.clear();
+  }
   const std::scoped_lock lock(impl_->mu);
   impl_->tcp_pool.clear();
   impl_->dot_pool.clear();
