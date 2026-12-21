@@ -1,0 +1,44 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+# SPDX-License-Identifier: BSD-3-Clause
+
+language: en-US
+early_access: false
+inheritance: false
+
+reviews:
+  profile: chill
+  request_changes_workflow: false
+  high_level_summary: true
+  poem: false
+  review_status: true
+  collapse_walkthrough: true
+  sequence_diagrams: false
+  auto_review:
+    enabled: true
+    drafts: false
+  path_filters:
+    - '!benchmarks/data/**'
+    - '!benchmarks/plots/**'
+    - '!verification/dns-hotpath/dicts/**'
+  path_instructions:
+    - path: 'src/**/*.{hpp,cpp}'
+      instructions: |
+        Enforce nxdrop architecture invariants from ARCHITECTURE.md:
+        - Target plain C++23 with no __cpp_lib_* feature-test macros.
+        - Never introduce virtual dispatch in hot-path modules (src/io/, src/coro/, src/resolver/, src/rules/).
+        - Never call mmap() under src/rules/ (use read/pread to avoid SIGBUS on truncated filter files).
+        - Keep bounds checks strict on untrusted network inputs (DNS wire codec, DoH/DoQ/DoH3, filter list parser, Admin API) and preserve AD=0 on locally synthesized DNS replies.
+        - Ensure new C++ files include the BSD-3-Clause SPDX header in the first two lines.
+    - path: '.github/workflows/*.yml'
+      instructions: |
+        Verify GitHub Actions security hygiene:
+        - Pin every third-party action to a full 40-character commit SHA with a version comment.
+        - Keep top-level permissions empty and declare minimal job-level permissions.
+        - Pass untrusted or dynamic values through env variables rather than interpolating expressions directly inside run scripts.
+        - Keep persist-credentials: false on actions/checkout and explicit timeout-minutes on every job.
+
+chat:
+  auto_reply: true
+
+knowledge_base:
+  opt_out: false
