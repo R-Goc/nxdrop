@@ -314,10 +314,9 @@ jobs:
             echo "build_date=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Build and test Alpine image
+      - name: Run Alpine test stage
         env:
           VERSION: ${{ steps.meta.outputs.version }}
-          BUILD_DATE: ${{ steps.meta.outputs.build_date }}
         run: |
           set -euo pipefail
           docker buildx build \
@@ -325,14 +324,50 @@ jobs:
             --build-arg VERSION="$VERSION" \
             --target test \
             .
-          docker buildx build \
-            -f packaging/docker/Dockerfile.alpine \
-            --build-arg VERSION="$VERSION" \
-            --build-arg VCS_REF="$GITHUB_SHA" \
-            --build-arg BUILD_DATE="$BUILD_DATE" \
-            --load \
-            -t nxdrop:release-alpine \
-            .
+
+      - name: Log in to GHCR
+        if: needs.validate.outputs.publish == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push Alpine image by digest
+        id: push
+        if: needs.validate.outputs.publish == 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: packaging/docker/Dockerfile.alpine
+          build-args: |
+            VERSION=${{ steps.meta.outputs.version }}
+            VCS_REF=${{ github.sha }}
+            BUILD_DATE=${{ steps.meta.outputs.build_date }}
+          outputs: type=image,name=${{ steps.meta.outputs.image }},push-by-digest=true,name-canonical=true,push=true
+
+      - name: Load Alpine image for smoke testing
+        env:
+          PUBLISH: ${{ needs.validate.outputs.publish }}
+          IMAGE: ${{ steps.meta.outputs.image }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          BUILD_DATE: ${{ steps.meta.outputs.build_date }}
+        run: |
+          set -euo pipefail
+          if [[ "$PUBLISH" == "true" ]]; then
+            docker pull "${IMAGE}@${DIGEST}"
+            docker tag "${IMAGE}@${DIGEST}" nxdrop:release-alpine
+          else
+            docker buildx build \
+              -f packaging/docker/Dockerfile.alpine \
+              --build-arg VERSION="$VERSION" \
+              --build-arg VCS_REF="$GITHUB_SHA" \
+              --build-arg BUILD_DATE="$BUILD_DATE" \
+              --load \
+              -t nxdrop:release-alpine \
+              .
+          fi
 
       - name: Smoke test, verify hardening, and archive musl bundle
         env:
@@ -380,27 +415,6 @@ jobs:
             dist/*.tar.gz
             dist/*.sha256
           if-no-files-found: error
-
-      - name: Log in to GHCR
-        if: needs.validate.outputs.publish == 'true'
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Push Alpine image by digest
-        id: push
-        if: needs.validate.outputs.publish == 'true'
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          file: packaging/docker/Dockerfile.alpine
-          build-args: |
-            VERSION=${{ steps.meta.outputs.version }}
-            VCS_REF=${{ github.sha }}
-            BUILD_DATE=${{ steps.meta.outputs.build_date }}
-          outputs: type=image,name=${{ steps.meta.outputs.image }},push-by-digest=true,name-canonical=true,push=true
 
       - name: Export Alpine image digest
         if: needs.validate.outputs.publish == 'true'
@@ -458,11 +472,9 @@ jobs:
             echo "build_date=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Build, test, and smoke check Ubuntu image
+      - name: Run Ubuntu test stage
         env:
-          TAG: ${{ needs.validate.outputs.tag }}
           VERSION: ${{ steps.meta.outputs.version }}
-          BUILD_DATE: ${{ steps.meta.outputs.build_date }}
         run: |
           set -euo pipefail
           docker buildx build \
@@ -470,18 +482,6 @@ jobs:
             --build-arg VERSION="$VERSION" \
             --target test \
             .
-          docker buildx build \
-            -f packaging/docker/Dockerfile.ubuntu \
-            --build-arg VERSION="$VERSION" \
-            --build-arg VCS_REF="$GITHUB_SHA" \
-            --build-arg BUILD_DATE="$BUILD_DATE" \
-            --load \
-            -t nxdrop:release-ubuntu \
-            .
-          docker run --rm nxdrop:release-ubuntu --help
-          test "$(docker run --rm nxdrop:release-ubuntu --version)" = "nxdrop ${TAG#v}"
-          docker run --rm nxdrop:release-ubuntu --check-backend
-          docker run --rm nxdrop:release-ubuntu --config /etc/nxdrop/config.toml.example --validate-config
 
       - name: Log in to GHCR
         if: needs.validate.outputs.publish == 'true'
@@ -491,7 +491,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Push Ubuntu image by digest
+      - name: Build and push Ubuntu image by digest
         id: push
         if: needs.validate.outputs.publish == 'true'
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -503,6 +503,34 @@ jobs:
             VCS_REF=${{ github.sha }}
             BUILD_DATE=${{ steps.meta.outputs.build_date }}
           outputs: type=image,name=${{ steps.meta.outputs.image }},push-by-digest=true,name-canonical=true,push=true
+
+      - name: Load and smoke check Ubuntu image
+        env:
+          PUBLISH: ${{ needs.validate.outputs.publish }}
+          IMAGE: ${{ steps.meta.outputs.image }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+          TAG: ${{ needs.validate.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          BUILD_DATE: ${{ steps.meta.outputs.build_date }}
+        run: |
+          set -euo pipefail
+          if [[ "$PUBLISH" == "true" ]]; then
+            docker pull "${IMAGE}@${DIGEST}"
+            docker tag "${IMAGE}@${DIGEST}" nxdrop:release-ubuntu
+          else
+            docker buildx build \
+              -f packaging/docker/Dockerfile.ubuntu \
+              --build-arg VERSION="$VERSION" \
+              --build-arg VCS_REF="$GITHUB_SHA" \
+              --build-arg BUILD_DATE="$BUILD_DATE" \
+              --load \
+              -t nxdrop:release-ubuntu \
+              .
+          fi
+          docker run --rm nxdrop:release-ubuntu --help
+          test "$(docker run --rm nxdrop:release-ubuntu --version)" = "nxdrop ${TAG#v}"
+          docker run --rm nxdrop:release-ubuntu --check-backend
+          docker run --rm nxdrop:release-ubuntu --config /etc/nxdrop/config.toml.example --validate-config
 
       - name: Export Ubuntu image digest
         if: needs.validate.outputs.publish == 'true'
@@ -654,9 +682,10 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Create and push multi-arch manifests
+      - name: Create versioned multi-arch manifests
         id: merge
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
           TAG: ${{ needs.validate.outputs.tag }}
           IS_PRERELEASE: ${{ needs.validate.outputs.is_prerelease }}
@@ -669,27 +698,39 @@ jobs:
           ubuntu_amd64="$(cat digests/ubuntu-amd64.digest)"
           ubuntu_arm64="$(cat digests/ubuntu-arm64.digest)"
 
-          alpine_tags=(-t "${image}:${TAG}" -t "${image}:${TAG}-alpine")
-          ubuntu_tags=(-t "${image}:${TAG}-ubuntu")
-          if [[ "$IS_PRERELEASE" != "true" ]]; then
-            alpine_tags+=(-t "${image}:alpine" -t "${image}:latest")
-            ubuntu_tags+=(-t "${image}:ubuntu")
-          fi
-          docker buildx imagetools create "${alpine_tags[@]}" \
+          docker buildx imagetools create \
+            -t "${image}:${TAG}-alpine" \
             "${image}@${alpine_amd64}" \
             "${image}@${alpine_arm64}"
 
-          docker buildx imagetools create "${ubuntu_tags[@]}" \
+          docker buildx imagetools create \
+            -t "${image}:${TAG}-ubuntu" \
             "${image}@${ubuntu_amd64}" \
             "${image}@${ubuntu_arm64}"
 
-          alpine_digest="$(docker buildx imagetools inspect "${image}:${TAG}" --format '{{json .Manifest.Digest}}' | tr -d '"')"
+          alpine_digest="$(docker buildx imagetools inspect "${image}:${TAG}-alpine" --format '{{json .Manifest.Digest}}' | tr -d '"')"
           ubuntu_digest="$(docker buildx imagetools inspect "${image}:${TAG}-ubuntu" --format '{{json .Manifest.Digest}}' | tr -d '"')"
+
+          promote_floating="false"
+          if [[ "$IS_PRERELEASE" != "true" ]]; then
+            highest_stable="$(
+              {
+                gh api "repos/${REPO}/tags" --paginate --jq '.[].name'
+                printf '%s\n' "$TAG"
+              } | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -u | sort -V | tail -n1
+            )"
+            if [[ "$highest_stable" == "$TAG" ]]; then
+              promote_floating="true"
+            else
+              echo "Skipping floating tag promotion: ${TAG} is older than newest stable tag ${highest_stable}"
+            fi
+          fi
 
           {
             echo "image=${image}"
             echo "alpine_digest=${alpine_digest}"
             echo "ubuntu_digest=${ubuntu_digest}"
+            echo "promote_floating=${promote_floating}"
           } >> "$GITHUB_OUTPUT"
 
       - name: Attest Alpine image provenance
@@ -705,6 +746,39 @@ jobs:
           subject-name: ${{ steps.merge.outputs.image }}
           subject-digest: ${{ steps.merge.outputs.ubuntu_digest }}
           push-to-registry: true
+
+      - name: Promote attested release and floating tags
+        env:
+          IMAGE: ${{ steps.merge.outputs.image }}
+          TAG: ${{ needs.validate.outputs.tag }}
+          ALPINE_DIGEST: ${{ steps.merge.outputs.alpine_digest }}
+          UBUNTU_DIGEST: ${{ steps.merge.outputs.ubuntu_digest }}
+          PROMOTE_FLOATING: ${{ steps.merge.outputs.promote_floating }}
+        run: |
+          set -euo pipefail
+          alpine_amd64="$(cat digests/alpine-amd64.digest)"
+          alpine_arm64="$(cat digests/alpine-arm64.digest)"
+          ubuntu_amd64="$(cat digests/ubuntu-amd64.digest)"
+          ubuntu_arm64="$(cat digests/ubuntu-arm64.digest)"
+
+          alpine_promote_tags=(-t "${IMAGE}:${TAG}")
+          if [[ "$PROMOTE_FLOATING" == "true" ]]; then
+            alpine_promote_tags+=(-t "${IMAGE}:alpine" -t "${IMAGE}:latest")
+          fi
+          docker buildx imagetools create "${alpine_promote_tags[@]}" \
+            "${IMAGE}@${alpine_amd64}" \
+            "${IMAGE}@${alpine_arm64}"
+          promoted_alpine_digest="$(docker buildx imagetools inspect "${IMAGE}:${TAG}" --format '{{json .Manifest.Digest}}' | tr -d '"')"
+          test "$promoted_alpine_digest" = "$ALPINE_DIGEST"
+
+          if [[ "$PROMOTE_FLOATING" == "true" ]]; then
+            docker buildx imagetools create \
+              -t "${IMAGE}:ubuntu" \
+              "${IMAGE}@${ubuntu_amd64}" \
+              "${IMAGE}@${ubuntu_arm64}"
+            promoted_ubuntu_digest="$(docker buildx imagetools inspect "${IMAGE}:ubuntu" --format '{{json .Manifest.Digest}}' | tr -d '"')"
+            test "$promoted_ubuntu_digest" = "$UBUNTU_DIGEST"
+          fi
 
   publish:
     name: Publish GitHub Release
