@@ -166,6 +166,7 @@ jobs:
         run: |
           set -euo pipefail
           ctest --test-dir "$BUILD_DIR" --output-on-failure
+          "./$BUILD_DIR/bin/nxdrop" --version
           "./$BUILD_DIR/bin/nxdrop" --check-backend
           "./$BUILD_DIR/bin/nxdrop" --config packaging/openwrt/files/config.toml.example --validate-config
 

@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
+#include <common/Version.hpp>
 #include <config/ConfigManager.hpp>
 #include <cstdio>
 #include <dns/DnsServer.hpp>
@@ -393,8 +394,8 @@ int run_daemon(const NxdropConfig &cfg, const std::string &config_path, DaemonSi
   list_scheduler.start();
   query_log_flusher.start();
 
-  std::println("nxdrop running (workers={}, udp={}, io_backend={}, rules={})", worker_count, cfg.server.listen_udp,
-               workers.front()->io_backend_name(), rule_store.load()->rule_count);
+  std::println("nxdrop {} running (workers={}, udp={}, io_backend={}, rules={})", kVersion, worker_count,
+               cfg.server.listen_udp, workers.front()->io_backend_name(), rule_store.load()->rule_count);
 
   NXDROP_TU::run_signal_and_dhcp_loop(signals, client_registry, cfg.rules.dhcp_leases_path, rule_manager, rule_store,
                                       stats_collector, cfg.admin.stats_path);

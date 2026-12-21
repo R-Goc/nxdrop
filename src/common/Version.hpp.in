@@ -1,0 +1,9 @@
+// SPDX-License-Identifier: BSD-3-Clause
+
+#pragma once
+
+#include <string_view>
+
+namespace nxdrop {
+inline constexpr std::string_view kVersion = "@NXDROP_VERSION_STRING_ESCAPED@";
+} // namespace nxdrop

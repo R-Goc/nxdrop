@@ -212,12 +212,15 @@ jobs:
           ccache-key: release-${{ matrix.arch }}-clang
 
       - name: Configure, build, and test Release
+        env:
+          TAG: ${{ needs.validate.outputs.tag }}
         run: |
           set -euo pipefail
-          cmake --preset Release -DCMAKE_C_COMPILER="$CC" -DCMAKE_CXX_COMPILER="$CXX"
+          cmake --preset Release -DCMAKE_C_COMPILER="$CC" -DCMAKE_CXX_COMPILER="$CXX" -DNXDROP_VERSION_STRING="${TAG#v}"
           cmake --build --preset Release
           ctest --test-dir build/Release --output-on-failure
           ./build/Release/bin/nxdrop --help
+          test "$(./build/Release/bin/nxdrop --version)" = "nxdrop ${TAG#v}"
           ./build/Release/bin/nxdrop --check-backend
           ./build/Release/bin/nxdrop --config packaging/openwrt/files/config.toml.example --validate-config
 
@@ -319,6 +322,7 @@ jobs:
               cp -a /src/packaging/openwrt/. package/nxdrop/
               cp -a /src/CMakeLists.txt /src/LICENSE /src/cmake /src/src /src/web /src/scripts /tmp/nxdrop-src/
               sed -i "1i USE_SOURCE_DIR:=/tmp/nxdrop-src" package/nxdrop/Makefile
+              printf "\nCMAKE_OPTIONS += -DNXDROP_VERSION_STRING=%s\n" "${TAG#v}" >> package/nxdrop/Makefile
 
               make defconfig
               make package/nxdrop/compile V=s -j"$(nproc)"
