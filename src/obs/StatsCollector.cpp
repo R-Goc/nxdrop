@@ -4,17 +4,12 @@
 
 #include <algorithm>
 #include <array>
-#include <atomic>
-#include <cerrno>
 #include <chrono>
 #include <common/FileUtil.hpp>
 #include <cstring>
-#include <fcntl.h>
 #include <format>
 #include <limits>
 #include <obs/QueryLog.hpp>
-#include <sys/stat.h>
-#include <unistd.h>
 #include <utility>
 
 namespace nxdrop {
@@ -24,23 +19,6 @@ namespace NXDROP_TU {
 constexpr std::array<char, 8> kStatsMagic{'N', 'X', 'S', 'T', 'A', 'T', '0', '1'};
 constexpr std::uint32_t kStatsVersion = 1;
 constexpr std::size_t kMaxStatsFileBytes = std::size_t{32} * 1024U * 1024U;
-std::atomic<std::uint64_t> g_save_seq{0};
-
-struct FdGuard {
-  int fd{-1};
-
-  explicit FdGuard(int f) noexcept : fd(f) {}
-  ~FdGuard() {
-    if (fd >= 0) {
-      (void)::close(fd);
-    }
-  }
-
-  FdGuard(const FdGuard &) = delete;
-  FdGuard &operator=(const FdGuard &) = delete;
-  FdGuard(FdGuard &&) = delete;
-  FdGuard &operator=(FdGuard &&) = delete;
-};
 
 [[nodiscard]] std::int64_t current_epoch_ms() noexcept {
   return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch())
@@ -69,22 +47,6 @@ template <typename T> [[nodiscard]] bool read_pod(std::string_view buf, std::siz
   std::memcpy(&out, buf.data() + offset, sizeof(T));
   offset += sizeof(T);
   return true;
-}
-
-[[nodiscard]] Status write_all(int fd, std::string_view data) noexcept {
-  std::size_t written = 0;
-  while (written < data.size()) {
-    const ssize_t n = ::write(fd, data.data() + written, data.size() - written);
-    if (n < 0) {
-      if (errno == EINTR) {
-        continue;
-      }
-      return std::unexpected(
-          Error{.code = ErrorCode::IoError, .sys_errno = errno, .message = "failed to write stats file"});
-    }
-    written += static_cast<std::size_t>(n);
-  }
-  return {};
 }
 
 template <typename MapT> [[nodiscard]] std::vector<RankedCount> extract_top_n(const MapT &map, std::size_t top_n) {
@@ -482,35 +444,7 @@ Status StatsCollector::save_to_file(const std::string &path) const {
   }
 
   const std::string payload = serialize_to_bytes();
-
-  const std::uint64_t seq = NXDROP_TU::g_save_seq.fetch_add(1, std::memory_order_relaxed);
-  const std::string tmp_path = path + ".tmp." + std::to_string(::getpid()) + "." + std::to_string(seq);
-
-  {
-    const NXDROP_TU::FdGuard guard(::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644));
-    if (guard.fd < 0) {
-      return std::unexpected(
-          Error{.code = ErrorCode::IoError, .sys_errno = errno, .message = "failed to open temporary stats file"});
-    }
-    if (const auto st = NXDROP_TU::write_all(guard.fd, payload); !st) {
-      (void)::unlink(tmp_path.c_str());
-      return std::unexpected(st.error());
-    }
-    if (::fsync(guard.fd) != 0) {
-      const int err = errno;
-      (void)::unlink(tmp_path.c_str());
-      return std::unexpected(
-          Error{.code = ErrorCode::IoError, .sys_errno = err, .message = "failed to fsync temporary stats file"});
-    }
-  }
-
-  if (::rename(tmp_path.c_str(), path.c_str()) != 0) {
-    const int err = errno;
-    (void)::unlink(tmp_path.c_str());
-    return std::unexpected(
-        Error{.code = ErrorCode::IoError, .sys_errno = err, .message = "failed to atomically replace stats file"});
-  }
-  return {};
+  return write_file_atomic(path, payload, 0640U);
 }
 
 Status StatsCollector::load_from_bytes(std::string_view buf) {

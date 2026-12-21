@@ -4,22 +4,17 @@
 
 #include <admin/PasswordHash.hpp>
 #include <array>
-#include <atomic>
 #include <cctype>
-#include <cerrno>
 #include <charconv>
 #include <common/FileUtil.hpp>
 #include <cstdio>
-#include <filesystem>
 #include <format>
-#include <fstream>
 #include <limits>
 #include <obs/QueryLog.hpp>
 #include <rules/ClientMatcher.hpp>
 #include <rules/ServiceCatalog.hpp>
 #include <span>
 #include <toml++/toml.hpp>
-#include <unistd.h>
 
 namespace nxdrop {
 namespace {
@@ -1002,8 +997,6 @@ void append_toml_rules_section(const RulesConfig &rules, std::string &out) {
   return out;
 }
 
-std::atomic<std::uint64_t> g_save_seq{0};
-
 } // namespace NXDROP_TU
 } // namespace
 
@@ -1346,38 +1339,7 @@ Status save_config_to_file(const std::string &path, std::string_view toml_text) 
     return std::unexpected(
         Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "config path must not be empty"});
   }
-  const std::filesystem::path target_path(path);
-  const std::uint64_t seq = NXDROP_TU::g_save_seq.fetch_add(1, std::memory_order_relaxed);
-  const std::filesystem::path tmp_path =
-      target_path.string() + ".tmp." + std::to_string(::getpid()) + "." + std::to_string(seq);
-
-  {
-    std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
-    if (!ofs.is_open()) {
-      return std::unexpected(
-          Error{.code = ErrorCode::IoError, .sys_errno = errno, .message = "failed to open temporary config file"});
-    }
-    ofs.write(toml_text.data(), static_cast<std::streamsize>(toml_text.size()));
-    ofs.flush();
-    if (!ofs.good()) {
-      const int err = errno;
-      ofs.close();
-      std::error_code rm_ec;
-      std::filesystem::remove(tmp_path, rm_ec);
-      return std::unexpected(
-          Error{.code = ErrorCode::IoError, .sys_errno = err, .message = "failed to write temporary config file"});
-    }
-  }
-
-  std::error_code ec;
-  std::filesystem::rename(tmp_path, target_path, ec);
-  if (ec) {
-    std::error_code rm_ec;
-    std::filesystem::remove(tmp_path, rm_ec);
-    return std::unexpected(Error{
-        .code = ErrorCode::IoError, .sys_errno = ec.value(), .message = "failed to atomically replace config file"});
-  }
-  return {};
+  return write_file_atomic(path, toml_text, 0600U);
 }
 
 } // namespace nxdrop
