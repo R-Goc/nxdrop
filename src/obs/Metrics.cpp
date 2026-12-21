@@ -3,10 +3,38 @@
 #include <obs/Metrics.hpp>
 
 #include <algorithm>
+#include <common/Version.hpp>
 #include <format>
 #include <thread>
 
 namespace nxdrop {
+namespace {
+namespace NXDROP_TU {
+
+[[nodiscard]] std::string escape_prometheus_label(std::string_view input) {
+  std::string out;
+  out.reserve(input.size());
+  for (const char ch : input) {
+    switch (ch) {
+    case '\\':
+      out += "\\\\";
+      break;
+    case '"':
+      out += "\\\"";
+      break;
+    case '\n':
+      out += "\\n";
+      break;
+    default:
+      out.push_back(ch);
+      break;
+    }
+  }
+  return out;
+}
+
+} // namespace NXDROP_TU
+} // namespace
 
 Metrics::Metrics(std::size_t shard_count) {
   if (shard_count == 0) {
@@ -33,7 +61,10 @@ MetricsSnapshot Metrics::snapshot() const noexcept {
 
 std::string Metrics::format_prometheus() const {
   const MetricsSnapshot s = snapshot();
-  return std::format("# HELP nxdrop_queries_total Total DNS queries handled.\n"
+  return std::format("# HELP nxdrop_build_info Build version information for nxdrop.\n"
+                     "# TYPE nxdrop_build_info gauge\n"
+                     "nxdrop_build_info{{version=\"{}\"}} 1\n"
+                     "# HELP nxdrop_queries_total Total DNS queries handled.\n"
                      "# TYPE nxdrop_queries_total counter\n"
                      "nxdrop_queries_total {}\n"
                      "# HELP nxdrop_blocked_total Total DNS queries blocked by filter rules.\n"
@@ -54,8 +85,8 @@ std::string Metrics::format_prometheus() const {
                      "# HELP nxdrop_latency_us_sum Cumulative DNS query handling latency in microseconds.\n"
                      "# TYPE nxdrop_latency_us_sum counter\n"
                      "nxdrop_latency_us_sum {}\n",
-                     s.queries_total, s.blocked_total, s.rewritten_total, s.cache_hits_total, s.stale_hits_total,
-                     s.upstream_errors_total, s.latency_us_sum);
+                     NXDROP_TU::escape_prometheus_label(kVersion), s.queries_total, s.blocked_total, s.rewritten_total,
+                     s.cache_hits_total, s.stale_hits_total, s.upstream_errors_total, s.latency_us_sum);
 }
 
 std::string Metrics::format_json() const {

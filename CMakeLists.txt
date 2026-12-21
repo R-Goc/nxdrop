@@ -7,6 +7,11 @@ include(cmake/PlatformToolchain.cmake)
 
 project(nxdrop VERSION 0.1.0 LANGUAGES CXX)
 
+set(NXDROP_VERSION_STRING "${PROJECT_VERSION}" CACHE STRING "Version string baked into the nxdrop binary")
+if(NXDROP_VERSION_STRING STREQUAL "")
+    set(NXDROP_VERSION_STRING "${PROJECT_VERSION}")
+endif()
+
 include(cmake/Ccache.cmake)
 
 option(NXDROP_ENABLE_SANITIZERS "Enable runtime sanitizers (ASan + UBSan)" OFF)

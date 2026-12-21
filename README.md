@@ -98,13 +98,14 @@ For local `clang-format`, `clang-tidy`, and repo hygiene pre-commit hooks, see [
 ## CLI Reference
 
 ```text
-nxdrop [--config <path>] [--validate-config] [--check-backend] [--hash-password [password]] [--help]
+nxdrop [--config <path>] [--validate-config] [--check-backend] [--hash-password [password]] [--version] [--help]
 ```
 
 - `-c`, `--config <path>`: Run the daemon with the given TOML configuration file.
 - `--validate-config`: Parse and validate `--config <path>`, then exit.
 - `--check-backend`: Probe and print the selected I/O backend (`io_uring` or `epoll`).
 - `--hash-password [password]`: Generate an Argon2id PHC hash (reads from stdin if no argument is given).
+- `-V`, `--version`: Print the `nxdrop` version and exit.
 
 ### Signals
 

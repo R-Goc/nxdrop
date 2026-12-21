@@ -7,6 +7,7 @@
 #include <cerrno>
 #include <chrono>
 #include <common/FileUtil.hpp>
+#include <common/Version.hpp>
 #include <config/Config.hpp>
 #include <config/ConfigManager.hpp>
 #include <cstddef>
@@ -129,7 +130,10 @@ TEST_CASE("Metrics sharded counters merge and format Prometheus and JSON", "[obs
   CHECK(snap.upstream_errors_total == 1);
   CHECK(snap.latency_us_sum == 500);
 
+  CHECK_FALSE(nxdrop::kVersion.empty());
+
   const std::string prom = metrics.format_prometheus();
+  CHECK(prom.contains("nxdrop_build_info{version=\"" + std::string(nxdrop::kVersion) + "\"} 1\n"));
   CHECK(prom.contains("nxdrop_queries_total 15\n"));
   CHECK(prom.contains("nxdrop_blocked_total 3\n"));
   CHECK(prom.contains("nxdrop_rewritten_total 1\n"));
@@ -431,6 +435,7 @@ TEST_CASE("AdminServer end-to-end HTTP API, annotation, live policy switch, rule
   const auto metrics_res = cli.Get("/metrics", auth_hdr);
   REQUIRE(metrics_res != nullptr);
   CHECK(metrics_res->status == 200);
+  CHECK(metrics_res->body.contains("nxdrop_build_info{version=\"" + std::string(nxdrop::kVersion) + "\"} 1\n"));
   CHECK(metrics_res->body.contains("nxdrop_queries_total 1\n"));
   CHECK(metrics_res->body.contains("nxdrop_blocked_total 1\n"));
 
@@ -438,6 +443,7 @@ TEST_CASE("AdminServer end-to-end HTTP API, annotation, live policy switch, rule
   const auto stats_res = cli.Get("/api/stats", auth_hdr);
   REQUIRE(stats_res != nullptr);
   CHECK(stats_res->status == 200);
+  CHECK(stats_res->body.contains("\"version\":\"" + std::string(nxdrop::kVersion) + "\""));
   CHECK(stats_res->body.contains("\"queries_total\":1"));
   CHECK(stats_res->body.contains("\"blocked_total\":1"));
   CHECK(stats_res->body.contains("\"policy\":\"fastest\""));

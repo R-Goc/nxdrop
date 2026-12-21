@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 #include <admin/PasswordHash.hpp>
+#include <common/Version.hpp>
 #include <config/Config.hpp>
 #include <csignal>
 #include <cstdio>
@@ -40,13 +41,14 @@ void install_signal_handlers() noexcept {
 
 void print_usage() {
   std::println("Usage: nxdrop [--config <path>] [--validate-config] [--check-backend] [--hash-password [password]] "
-               "[--help]");
+               "[--version] [--help]");
 }
 
 struct CliOptions {
   bool check_backend{false};
   bool validate_config{false};
   bool hash_password{false};
+  bool show_version{false};
   bool show_help{false};
   std::string config_path;
   std::optional<std::string> hash_password_arg;
@@ -75,6 +77,9 @@ struct CliOptions {
         return std::unexpected(2);
       }
       opts.config_path = args[++i];
+    } else if (arg == "--version" || arg == "-V") {
+      opts.show_version = true;
+      return opts;
     } else if (arg == "--help" || arg == "-h") {
       opts.show_help = true;
       return opts;
@@ -138,6 +143,10 @@ int run(std::span<char *const> args) {
   }
   if (opts->show_help) {
     print_usage();
+    return 0;
+  }
+  if (opts->show_version) {
+    std::println("nxdrop {}", nxdrop::kVersion);
     return 0;
   }
   if (opts->hash_password) {

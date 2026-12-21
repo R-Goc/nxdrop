@@ -10,6 +10,7 @@
 #include <cctype>
 #include <charconv>
 #include <chrono>
+#include <common/Version.hpp>
 #include <config/Config.hpp>
 #include <deque>
 #include <dns/DnsMessage.hpp>
@@ -1515,9 +1516,9 @@ struct AdminServer::Impl {
         (config.resolver != nullptr) ? config.resolver->connection_pool_stats() : ConnectionPoolStats{};
 
     const std::string body = std::format(
-        R"({{"queries_total":{},"blocked_total":{},"rewritten_total":{},"cache_hits_total":{},"stale_hits_total":{},"upstream_errors_total":{},"latency_us_sum":{},"policy":"{}","rule_count":{},"generation":{},"upstreams":{},"pool":{{"connections_created":{},"connections_reused":{},"reconnect_retries":{}}}}})",
-        s.queries_total, s.blocked_total, s.rewritten_total, s.cache_hits_total, s.stale_hits_total,
-        s.upstream_errors_total, s.latency_us_sum, pol, rule_count, generation,
+        R"({{"version":"{}","queries_total":{},"blocked_total":{},"rewritten_total":{},"cache_hits_total":{},"stale_hits_total":{},"upstream_errors_total":{},"latency_us_sum":{},"policy":"{}","rule_count":{},"generation":{},"upstreams":{},"pool":{{"connections_created":{},"connections_reused":{},"reconnect_retries":{}}}}})",
+        escape_json_string(kVersion), s.queries_total, s.blocked_total, s.rewritten_total, s.cache_hits_total,
+        s.stale_hits_total, s.upstream_errors_total, s.latency_us_sum, pol, rule_count, generation,
         NXDROP_TU::format_upstreams_health_json(upstreams), pool.connections_created, pool.connections_reused,
         pool.reconnect_retries);
     res.status = 200;

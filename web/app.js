@@ -705,7 +705,8 @@
         $('policySelect').value = stats.policy || 'fastest';
       }
 
-      setConnState('ok', 'Connected', 'Gen #' + (stats.generation || 0) + ' · Policy: ' + (stats.policy || 'fastest'));
+      const versionPrefix = stats.version ? ('v' + stats.version + ' · ') : '';
+      setConnState('ok', 'Connected', versionPrefix + 'Gen #' + (stats.generation || 0) + ' · Policy: ' + (stats.policy || 'fastest'));
 
       const pool = stats.pool || {};
       $('poolCreated').textContent = fmtNum(pool.connections_created);
