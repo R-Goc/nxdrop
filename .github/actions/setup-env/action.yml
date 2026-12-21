@@ -1,0 +1,130 @@
+name: Setup build environment
+description: Install nxdrop build dependencies, compilers, optional tools, and configure ccache on Ubuntu 26.04 runners.
+
+inputs:
+  compiler:
+    description: Compiler toolchain to install and export (clang, gcc, or none)
+    required: false
+    default: clang
+  install-build-deps:
+    description: Install CMake, Ninja, mold, pkg-config, Python 3, and native library dev packages
+    required: false
+    default: 'true'
+  install-format:
+    description: Install clang-format-22
+    required: false
+    default: 'false'
+  install-tidy:
+    description: Install clang-tidy-22
+    required: false
+    default: 'false'
+  install-fuzzer:
+    description: Install libfuzzer-22-dev
+    required: false
+    default: 'false'
+  enable-ccache:
+    description: Install ccache and restore/save cache via hendrikmuhs/ccache-action
+    required: false
+    default: 'true'
+  ccache-key:
+    description: Cache key prefix passed to hendrikmuhs/ccache-action
+    required: false
+    default: ''
+  ccache-max-size:
+    description: Maximum ccache size
+    required: false
+    default: 400M
+
+runs:
+  using: composite
+  steps:
+    - name: Install packages and configure toolchain environment
+      shell: bash
+      env:
+        COMPILER: ${{ inputs.compiler }}
+        INSTALL_BUILD_DEPS: ${{ inputs.install-build-deps }}
+        INSTALL_FORMAT: ${{ inputs.install-format }}
+        INSTALL_TIDY: ${{ inputs.install-tidy }}
+        INSTALL_FUZZER: ${{ inputs.install-fuzzer }}
+        ENABLE_CCACHE: ${{ inputs.enable-ccache }}
+        DEBIAN_FRONTEND: noninteractive
+      run: |
+        set -euo pipefail
+
+        pkgs=()
+        if [[ "$INSTALL_BUILD_DEPS" == "true" ]]; then
+          pkgs+=(
+            cmake
+            ninja-build
+            pkg-config
+            python3
+            mold
+            libssl-dev
+            libpcre2-dev
+            libzstd-dev
+            libnghttp2-dev
+            libnghttp3-dev
+            libngtcp2-dev
+            libngtcp2-crypto-ossl-dev
+            liburing-dev
+          )
+          if [[ "$ENABLE_CCACHE" == "true" ]]; then
+            pkgs+=(ccache)
+          fi
+        fi
+
+        case "$COMPILER" in
+          clang)
+            pkgs+=(clang-22 llvm-22 libclang-rt-22-dev)
+            ;;
+          gcc)
+            pkgs+=(g++)
+            ;;
+          none)
+            ;;
+          *)
+            echo "::error::Unsupported compiler input: $COMPILER" >&2
+            exit 1
+            ;;
+        esac
+
+        if [[ "$INSTALL_FORMAT" == "true" ]]; then
+          pkgs+=(clang-format-22)
+        fi
+        if [[ "$INSTALL_TIDY" == "true" ]]; then
+          pkgs+=(clang-tidy-22)
+        fi
+        if [[ "$INSTALL_FUZZER" == "true" ]]; then
+          pkgs+=(libfuzzer-22-dev)
+        fi
+
+        if [[ "${#pkgs[@]}" -gt 0 ]]; then
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends "${pkgs[@]}"
+        fi
+
+        case "$COMPILER" in
+          clang)
+            {
+              echo "CC=clang-22"
+              echo "CXX=clang++-22"
+              echo "ASAN_SYMBOLIZER_PATH=/usr/bin/llvm-symbolizer-22"
+              echo "UBSAN_SYMBOLIZER_PATH=/usr/bin/llvm-symbolizer-22"
+              echo "TSAN_SYMBOLIZER_PATH=/usr/bin/llvm-symbolizer-22"
+            } >> "$GITHUB_ENV"
+            ;;
+          gcc)
+            {
+              echo "CC=gcc"
+              echo "CXX=g++"
+            } >> "$GITHUB_ENV"
+            ;;
+        esac
+
+    - name: Configure ccache
+      if: inputs.enable-ccache == 'true'
+      uses: hendrikmuhs/ccache-action@d13549f86cd58e3d99fb3f66158fef93990948af # v1.2.28
+      with:
+        key: ${{ inputs.ccache-key }}
+        max-size: ${{ inputs.ccache-max-size }}
+        verbose: '1'

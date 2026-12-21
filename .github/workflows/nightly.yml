@@ -1,0 +1,189 @@
+name: Nightly
+
+on:
+  schedule:
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+    inputs:
+      fuzz_time:
+        description: LibFuzzer duration per target in seconds (1-3600)
+        required: false
+        type: string
+        default: '300'
+
+permissions: {}
+
+concurrency:
+  group: nightly-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  fuzz:
+    name: Fuzz (${{ matrix.target }})
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - dns
+          - rules
+          - fetcher
+          - transport
+    steps:
+      - name: Validate fuzz duration
+        env:
+          INPUT_FUZZ_TIME: ${{ inputs.fuzz_time }}
+        run: |
+          set -euo pipefail
+          fuzz_time="${INPUT_FUZZ_TIME:-300}"
+          if [[ ! "$fuzz_time" =~ ^[0-9]+$ ]] || (( fuzz_time < 1 || fuzz_time > 3600 )); then
+            echo "::error::fuzz_time must be an integer between 1 and 3600 (got: $fuzz_time)" >&2
+            exit 1
+          fi
+          echo "FUZZ_TIME=$fuzz_time" >> "$GITHUB_ENV"
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup environment
+        uses: $/.github/actions/setup-env
+        with:
+          compiler: clang
+          install-fuzzer: 'true'
+          ccache-key: nightly-x64-clang-fuzz
+
+      - name: Cache fuzz corpus
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: build/Fuzz/corpus_${{ matrix.target }}
+          key: fuzz-corpus-v1-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: fuzz-corpus-v1-${{ matrix.target }}-
+
+      - name: Configure and run fuzzer
+        env:
+          FUZZ_TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          cmake --preset Fuzz -DCMAKE_C_COMPILER="$CC" -DCMAKE_CXX_COMPILER="$CXX"
+          python3 verification/dns-hotpath/run_fuzz.py "$FUZZ_TARGET" --time "$FUZZ_TIME" --jobs 2
+
+      - name: Upload fuzz crash artifacts
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-nightly-artifacts-${{ matrix.target }}
+          path: build/Fuzz/artifacts
+          if-no-files-found: ignore
+
+  extended-matrix:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: x64-clang-debug
+            runner: ubuntu-26.04
+            compiler: clang
+            preset: Debug
+            build_dir: build/Debug
+            extra_cmake: ''
+            lower_aslr: false
+            strict_sanitizers: false
+          - name: arm64-clang-debug
+            runner: ubuntu-26.04-arm
+            compiler: clang
+            preset: Debug
+            build_dir: build/Debug
+            extra_cmake: ''
+            lower_aslr: false
+            strict_sanitizers: false
+          - name: x64-clang-mimalloc
+            runner: ubuntu-26.04
+            compiler: clang
+            preset: Release
+            build_dir: build/Release
+            extra_cmake: '-DNXDROP_GLOBAL_ALLOCATOR=mimalloc'
+            lower_aslr: false
+            strict_sanitizers: false
+          - name: arm64-clang-mimalloc
+            runner: ubuntu-26.04-arm
+            compiler: clang
+            preset: Release
+            build_dir: build/Release
+            extra_cmake: '-DNXDROP_GLOBAL_ALLOCATOR=mimalloc'
+            lower_aslr: false
+            strict_sanitizers: false
+          - name: arm64-clang-tsan
+            runner: ubuntu-26.04-arm
+            compiler: clang
+            preset: TSan
+            build_dir: build/TSan
+            extra_cmake: ''
+            lower_aslr: true
+            strict_sanitizers: false
+          - name: x64-clang-strict-asan
+            runner: ubuntu-26.04
+            compiler: clang
+            preset: Sanitizers
+            build_dir: build/Sanitizers
+            extra_cmake: ''
+            lower_aslr: false
+            strict_sanitizers: true
+          - name: x64-clang-tracy
+            runner: ubuntu-26.04
+            compiler: clang
+            preset: Tracy
+            build_dir: build/Tracy
+            extra_cmake: ''
+            lower_aslr: false
+            strict_sanitizers: false
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup environment
+        uses: $/.github/actions/setup-env
+        with:
+          compiler: ${{ matrix.compiler }}
+          ccache-key: nightly-${{ matrix.name }}
+
+      - name: Lower mmap ASLR entropy for TSan
+        if: matrix.lower_aslr
+        run: sudo sysctl -w vm.mmap_rnd_bits=28
+
+      - name: Configure and build
+        env:
+          PRESET: ${{ matrix.preset }}
+          EXTRA_CMAKE: ${{ matrix.extra_cmake }}
+        run: |
+          set -euo pipefail
+          cmake_args=(-DCMAKE_C_COMPILER="$CC" -DCMAKE_CXX_COMPILER="$CXX")
+          if [[ -n "$EXTRA_CMAKE" ]]; then
+            read -r -a extra_args <<< "$EXTRA_CMAKE"
+            cmake_args+=("${extra_args[@]}")
+          fi
+          cmake --preset "$PRESET" "${cmake_args[@]}"
+          cmake --build --preset "$PRESET"
+
+      - name: Run tests
+        env:
+          BUILD_DIR: ${{ matrix.build_dir }}
+          STRICT_SANITIZERS: ${{ matrix.strict_sanitizers }}
+        run: |
+          set -euo pipefail
+          if [[ "$STRICT_SANITIZERS" == "true" ]]; then
+            export ASAN_OPTIONS="detect_leaks=1:detect_stack_use_after_return=1:strict_string_checks=1:check_initialization_order=1:strict_init_order=1:halt_on_error=1"
+            export UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1"
+          fi
+          ctest --test-dir "$BUILD_DIR" --output-on-failure

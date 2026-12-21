@@ -1,0 +1,231 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  merge_group:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  lint:
+    name: Format & Hygiene
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup clang-format
+        uses: $/.github/actions/setup-env
+        with:
+          compiler: none
+          install-build-deps: 'false'
+          install-format: 'true'
+          enable-ccache: 'false'
+
+      - name: Check formatting and repository hygiene
+        run: |
+          set -euo pipefail
+          python3 .githooks/check_format.py --all --clang-format clang-format-22
+          python3 .githooks/check_hygiene.py --self-test
+          python3 .githooks/check_hygiene.py
+
+  clang-tidy:
+    name: clang-tidy
+    runs-on: ubuntu-26.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup environment
+        uses: $/.github/actions/setup-env
+        with:
+          compiler: clang
+          install-tidy: 'true'
+          ccache-key: ci-x64-clang-tidy
+
+      - name: Configure and build RelWithDebInfo
+        run: |
+          set -euo pipefail
+          cmake --preset RelWithDebInfo -DCMAKE_C_COMPILER="$CC" -DCMAKE_CXX_COMPILER="$CXX"
+          cmake --build --preset RelWithDebInfo
+
+      - name: Run clang-tidy on all repo translation units
+        run: |
+          set -euo pipefail
+          python3 .githooks/check_tidy.py --all --build-dir build/dev --clang-tidy clang-tidy-22
+
+  build-and-test:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: x64-clang-relwithdebinfo
+            runner: ubuntu-26.04
+            compiler: clang
+            preset: RelWithDebInfo
+            build_dir: build/dev
+            lower_aslr: false
+          - name: arm64-clang-relwithdebinfo
+            runner: ubuntu-26.04-arm
+            compiler: clang
+            preset: RelWithDebInfo
+            build_dir: build/dev
+            lower_aslr: false
+          - name: x64-clang-release
+            runner: ubuntu-26.04
+            compiler: clang
+            preset: Release
+            build_dir: build/Release
+            lower_aslr: false
+          - name: arm64-clang-release
+            runner: ubuntu-26.04-arm
+            compiler: clang
+            preset: Release
+            build_dir: build/Release
+            lower_aslr: false
+          - name: x64-gcc-release
+            runner: ubuntu-26.04
+            compiler: gcc
+            preset: Release
+            build_dir: build/Release
+            lower_aslr: false
+          - name: arm64-gcc-release
+            runner: ubuntu-26.04-arm
+            compiler: gcc
+            preset: Release
+            build_dir: build/Release
+            lower_aslr: false
+          - name: x64-clang-sanitizers
+            runner: ubuntu-26.04
+            compiler: clang
+            preset: Sanitizers
+            build_dir: build/Sanitizers
+            lower_aslr: false
+          - name: arm64-clang-sanitizers
+            runner: ubuntu-26.04-arm
+            compiler: clang
+            preset: Sanitizers
+            build_dir: build/Sanitizers
+            lower_aslr: false
+          - name: x64-clang-tsan
+            runner: ubuntu-26.04
+            compiler: clang
+            preset: TSan
+            build_dir: build/TSan
+            lower_aslr: true
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup environment
+        uses: $/.github/actions/setup-env
+        with:
+          compiler: ${{ matrix.compiler }}
+          ccache-key: ci-${{ matrix.name }}
+
+      - name: Lower mmap ASLR entropy for TSan
+        if: matrix.lower_aslr
+        run: sudo sysctl -w vm.mmap_rnd_bits=28
+
+      - name: Configure and build
+        env:
+          PRESET: ${{ matrix.preset }}
+        run: |
+          set -euo pipefail
+          cmake --preset "$PRESET" -DCMAKE_C_COMPILER="$CC" -DCMAKE_CXX_COMPILER="$CXX"
+          cmake --build --preset "$PRESET"
+
+      - name: Run tests and CLI smoke checks
+        env:
+          BUILD_DIR: ${{ matrix.build_dir }}
+        run: |
+          set -euo pipefail
+          ctest --test-dir "$BUILD_DIR" --output-on-failure
+          "./$BUILD_DIR/bin/nxdrop" --check-backend
+          "./$BUILD_DIR/bin/nxdrop" --config packaging/openwrt/files/config.toml.example --validate-config
+
+  fuzz-smoke:
+    name: Fuzz smoke
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup environment
+        uses: $/.github/actions/setup-env
+        with:
+          compiler: clang
+          install-fuzzer: 'true'
+          ccache-key: ci-x64-clang-fuzz
+
+      - name: Restore dns fuzz corpus
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: build/Fuzz/corpus_dns
+          key: fuzz-corpus-v1-dns-smoke
+          restore-keys: fuzz-corpus-v1-dns-
+
+      - name: Restore rules fuzz corpus
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: build/Fuzz/corpus_rules
+          key: fuzz-corpus-v1-rules-smoke
+          restore-keys: fuzz-corpus-v1-rules-
+
+      - name: Restore fetcher fuzz corpus
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: build/Fuzz/corpus_fetcher
+          key: fuzz-corpus-v1-fetcher-smoke
+          restore-keys: fuzz-corpus-v1-fetcher-
+
+      - name: Restore transport fuzz corpus
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: build/Fuzz/corpus_transport
+          key: fuzz-corpus-v1-transport-smoke
+          restore-keys: fuzz-corpus-v1-transport-
+
+      - name: Configure and run fuzz smoke checks
+        run: |
+          set -euo pipefail
+          cmake --preset Fuzz -DCMAKE_C_COMPILER="$CC" -DCMAKE_CXX_COMPILER="$CXX"
+          python3 verification/dns-hotpath/run_fuzz.py all --time 15
+
+      - name: Upload fuzz crash artifacts
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-smoke-artifacts
+          path: build/Fuzz/artifacts
+          if-no-files-found: ignore

@@ -1,0 +1,262 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag to build and publish (optional for dry runs)
+        required: false
+        type: string
+        default: ''
+      draft:
+        description: Create the GitHub release as a draft
+        required: false
+        type: boolean
+        default: false
+      dry_run:
+        description: Build and verify release archives without publishing
+        required: false
+        type: boolean
+        default: true
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    name: Validate version and tag
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      publish: ${{ steps.meta.outputs.publish }}
+      checkout_ref: ${{ steps.meta.outputs.checkout_ref }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Validate tag and version consistency
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          COMMIT_SHA: ${{ github.sha }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+
+          if [[ "$EVENT_NAME" == "push" ]]; then
+            tag="$REF_NAME"
+            publish="true"
+            checkout_ref="$REF_NAME"
+          else
+            if [[ "$INPUT_DRY_RUN" == "true" ]]; then
+              publish="false"
+              if [[ -z "$INPUT_TAG" ]]; then
+                head_cmake_version="$(sed -nE 's/^project\(nxdrop[[:space:]]+VERSION[[:space:]]+([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' CMakeLists.txt | head -n1)"
+                if [[ -z "$head_cmake_version" ]]; then
+                  echo "::error::Failed to parse project(nxdrop VERSION X.Y.Z ...) from CMakeLists.txt" >&2
+                  exit 1
+                fi
+                tag="v${head_cmake_version}-dryrun"
+                checkout_ref="$COMMIT_SHA"
+              else
+                tag="$INPUT_TAG"
+                if git rev-parse --verify "refs/tags/${tag}" >/dev/null 2>&1; then
+                  checkout_ref="$tag"
+                else
+                  checkout_ref="$COMMIT_SHA"
+                fi
+              fi
+            else
+              if [[ -z "$INPUT_TAG" ]]; then
+                echo "::error::tag input is required when dry_run is false" >&2
+                exit 1
+              fi
+              if ! git rev-parse --verify "refs/tags/${INPUT_TAG}" >/dev/null 2>&1; then
+                echo "::error::Tag does not exist: ${INPUT_TAG}" >&2
+                exit 1
+              fi
+              tag="$INPUT_TAG"
+              publish="true"
+              checkout_ref="$INPUT_TAG"
+            fi
+          fi
+
+          cmake_version="$(git show "${checkout_ref}:CMakeLists.txt" | sed -nE 's/^project\(nxdrop[[:space:]]+VERSION[[:space:]]+([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' | head -n1)"
+          openwrt_version="$(git show "${checkout_ref}:packaging/openwrt/Makefile" | sed -nE 's/^PKG_VERSION:=([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' | head -n1)"
+
+          if [[ -z "$cmake_version" ]]; then
+            echo "::error::Failed to parse project(nxdrop VERSION X.Y.Z ...) from ${checkout_ref}:CMakeLists.txt" >&2
+            exit 1
+          fi
+          if [[ -z "$openwrt_version" ]]; then
+            echo "::error::Failed to parse PKG_VERSION:=X.Y.Z from ${checkout_ref}:packaging/openwrt/Makefile" >&2
+            exit 1
+          fi
+
+          if [[ ! "$tag" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Tag does not match semver pattern ^vX.Y.Z(-prerelease)?$: ${tag}" >&2
+            exit 1
+          fi
+
+          version="${BASH_REMATCH[1]}"
+          prerelease_suffix="${BASH_REMATCH[2]:-}"
+          if [[ -n "$prerelease_suffix" ]]; then
+            is_prerelease="true"
+          else
+            is_prerelease="false"
+          fi
+
+          if [[ "$version" != "$cmake_version" ]]; then
+            echo "::error::Tag version (${version}) does not match CMakeLists.txt version (${cmake_version})" >&2
+            exit 1
+          fi
+          if [[ "$version" != "$openwrt_version" ]]; then
+            echo "::error::Tag version (${version}) does not match packaging/openwrt/Makefile PKG_VERSION (${openwrt_version})" >&2
+            exit 1
+          fi
+
+          {
+            echo "tag=$tag"
+            echo "version=$version"
+            echo "is_prerelease=$is_prerelease"
+            echo "publish=$publish"
+            echo "checkout_ref=$checkout_ref"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build (${{ matrix.arch }})
+    needs: validate
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-26.04
+          - arch: arm64
+            runner: ubuntu-26.04-arm
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.validate.outputs.checkout_ref }}
+          persist-credentials: false
+
+      - name: Setup environment
+        uses: $/.github/actions/setup-env
+        with:
+          compiler: clang
+          ccache-key: release-${{ matrix.arch }}-clang
+
+      - name: Configure, build, and test Release
+        run: |
+          set -euo pipefail
+          cmake --preset Release -DCMAKE_C_COMPILER="$CC" -DCMAKE_CXX_COMPILER="$CXX"
+          cmake --build --preset Release
+          ctest --test-dir build/Release --output-on-failure
+          ./build/Release/bin/nxdrop --help
+          ./build/Release/bin/nxdrop --check-backend
+          ./build/Release/bin/nxdrop --config packaging/openwrt/files/config.toml.example --validate-config
+
+      - name: Stage and archive release bundle
+        env:
+          TAG: ${{ needs.validate.outputs.tag }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          pkg_name="nxdrop-${TAG}-linux-${ARCH}"
+          stage_dir="dist/${pkg_name}"
+          mkdir -p "$stage_dir"
+          cp build/Release/bin/nxdrop "$stage_dir/nxdrop"
+          llvm-strip-22 "$stage_dir/nxdrop"
+          cp packaging/openwrt/files/config.toml.example "$stage_dir/config.toml.example"
+          cp README.md "$stage_dir/README.md"
+          if [[ -f LICENSE ]]; then
+            cp LICENSE "$stage_dir/LICENSE"
+          fi
+          tar --sort=name --owner=0 --group=0 --numeric-owner -C dist -czf "dist/${pkg_name}.tar.gz" "$pkg_name"
+          (cd dist && sha256sum "${pkg_name}.tar.gz" > "${pkg_name}.tar.gz.sha256")
+
+      - name: Upload release archive artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-${{ matrix.arch }}
+          path: |
+            dist/*.tar.gz
+            dist/*.sha256
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs:
+      - validate
+      - build
+    if: needs.validate.outputs.publish == 'true'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    permissions:
+      contents: write # required to create the GitHub Release and upload assets
+      id-token: write # required for Sigstore OIDC signing in attest-build-provenance
+      attestations: write # required to persist build provenance attestations
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: dist
+
+      - name: Generate and verify SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          cat dist/*.sha256 | LC_ALL=C sort -k2 > dist/SHA256SUMS.txt
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/nxdrop-*.tar.gz
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.validate.outputs.tag }}
+          IS_PRERELEASE: ${{ needs.validate.outputs.is_prerelease }}
+          INPUT_DRAFT: ${{ inputs.draft }}
+        run: |
+          set -euo pipefail
+          args=(
+            release create "$TAG"
+            dist/nxdrop-*.tar.gz
+            dist/SHA256SUMS.txt
+            --verify-tag
+            --generate-notes
+            --title "$TAG"
+          )
+          if [[ "$IS_PRERELEASE" == "true" ]]; then
+            args+=(--prerelease)
+          fi
+          if [[ "$INPUT_DRAFT" == "true" ]]; then
+            args+=(--draft)
+          fi
+          gh "${args[@]}"
