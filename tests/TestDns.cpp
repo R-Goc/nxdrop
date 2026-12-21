@@ -203,6 +203,47 @@ TEST_CASE("DnsMessage rejects malformed and looping compression pointers", "[dns
     DnsQuestion q{};
     REQUIRE_FALSE(parse_dns_query(bad, q).has_value());
   }
+
+  SECTION("compression pointer into DNS header (ARCOUNT byte)") {
+    std::vector<std::byte> bad;
+    NXDROP_TU::append_u16(bad, 0xAB01);
+    NXDROP_TU::append_u16(bad, kDnsFlagRd);
+    NXDROP_TU::append_u16(bad, 1);
+    NXDROP_TU::append_u16(bad, 0);
+    NXDROP_TU::append_u16(bad, 0);
+    NXDROP_TU::append_u16(bad, 0);
+    bad.push_back(std::byte{3});
+    bad.push_back(std::byte{'f'});
+    bad.push_back(std::byte{'o'});
+    bad.push_back(std::byte{'o'});
+    NXDROP_TU::append_u16(bad, 0xC00BU); // points into 12-byte header (offset 11, ARCOUNT low byte)
+    NXDROP_TU::append_u16(bad, kDnsTypeA);
+    NXDROP_TU::append_u16(bad, kDnsClassIn);
+
+    DnsQuestion q{};
+    REQUIRE_FALSE(parse_dns_query(bad, q).has_value());
+
+    std::vector<std::byte> ecs_out;
+    const EcsSubnet ecs_v4 = make_ecs_subnet(std::array<std::uint8_t, 16>{198, 51, 100, 42}, false, 24);
+    REQUIRE_FALSE(attach_edns_client_subnet(bad, ecs_v4, ecs_out).has_value());
+  }
+
+  SECTION("forward compression pointer") {
+    std::vector<std::byte> bad;
+    NXDROP_TU::append_u16(bad, 0x0004);
+    NXDROP_TU::append_u16(bad, kDnsFlagRd);
+    NXDROP_TU::append_u16(bad, 1);
+    NXDROP_TU::append_u16(bad, 0);
+    NXDROP_TU::append_u16(bad, 0);
+    NXDROP_TU::append_u16(bad, 0);
+    NXDROP_TU::append_u16(bad, 0xC012U); // points forward past question to offset 18
+    NXDROP_TU::append_u16(bad, kDnsTypeA);
+    NXDROP_TU::append_u16(bad, kDnsClassIn);
+    bad.push_back(std::byte{0});
+
+    DnsQuestion q{};
+    REQUIRE_FALSE(parse_dns_query(bad, q).has_value());
+  }
 }
 
 TEST_CASE("DnsMessage synthesizes NullIp, NxDomain, and Refused responses with AD=0", "[dns][codec]") {

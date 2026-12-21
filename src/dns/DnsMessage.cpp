@@ -108,7 +108,7 @@ constexpr void write_u32_be(std::span<std::byte> buf, std::size_t pos, std::uint
       }
       const auto hi = static_cast<std::size_t>(static_cast<std::uint32_t>(len) & 0x3FU);
       const std::size_t target = (hi << 8U) | static_cast<std::size_t>(u8_at(wire, pos + 1));
-      if (target >= wire.size() || target == pos) {
+      if (target < kDnsHeaderSize || target >= pos || target >= wire.size()) {
         return std::unexpected(
             Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "invalid DNS compression pointer"});
       }
