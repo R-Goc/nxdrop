@@ -112,36 +112,87 @@ template <typename MapT> void evict_low_count(MapT &map, std::size_t max_keys) {
   if (map.empty() || max_keys == 0) {
     return;
   }
+  const std::size_t target_evict = std::min<std::size_t>(map.size(), std::max<std::size_t>(1, (max_keys + 3U) / 4U));
+
   std::uint64_t min_count = std::numeric_limits<std::uint64_t>::max();
+  std::size_t at_min = 0;
   for (const auto &[key, count] : map) {
     (void)key;
-    min_count = std::min(min_count, count);
-    if (min_count <= 1) {
-      break;
+    if (count < min_count) {
+      min_count = count;
+      at_min = 1;
+    } else if (count == min_count) {
+      ++at_min;
     }
   }
 
   std::size_t erased = 0;
-  std::uint64_t distinct_higher = 0;
-  for (const auto &[key, count] : map) {
-    (void)key;
-    if (count > min_count) {
-      ++distinct_higher;
-      break;
+  if (at_min >= target_evict) {
+    const std::size_t max_evict = (at_min < map.size()) ? at_min : std::max(target_evict, map.size() / 2);
+    for (auto it = map.begin(); it != map.end() && erased < max_evict;) {
+      if (it->second <= min_count) {
+        it = map.erase(it);
+        ++erased;
+      } else {
+        ++it;
+      }
     }
-  }
-  const std::size_t max_evict = (distinct_higher > 0) ? map.size() : std::max<std::size_t>(1, (max_keys + 3U) / 4U);
+  } else {
+    std::vector<std::uint64_t> counts;
+    counts.reserve(map.size());
+    for (const auto &[key, count] : map) {
+      (void)key;
+      counts.push_back(count);
+    }
+    const auto nth = counts.begin() + static_cast<std::ptrdiff_t>(target_evict - 1);
+    std::nth_element(counts.begin(), nth, counts.end());
+    const std::uint64_t cutoff = *nth;
 
-  for (auto it = map.begin(); it != map.end() && erased < max_evict;) {
-    if (it->second <= min_count) {
-      it = map.erase(it);
-      ++erased;
-    } else {
-      ++it;
+    for (auto it = map.begin(); it != map.end();) {
+      if (it->second < cutoff) {
+        it = map.erase(it);
+        ++erased;
+      } else {
+        ++it;
+      }
+    }
+    for (auto it = map.begin(); it != map.end() && erased < target_evict;) {
+      if (it->second == cutoff) {
+        it = map.erase(it);
+        ++erased;
+      } else {
+        ++it;
+      }
     }
   }
+
   if (map.size() >= max_keys && !map.empty()) {
     map.erase(map.begin());
+  }
+}
+
+template <typename MapT> void merge_map_into(MapT &dst, const MapT &src) {
+  for (const auto &[key, count] : src) {
+    if (count == 0) {
+      continue;
+    }
+    if (const auto it = dst.find(key); it != dst.end()) {
+      it->second += count;
+    } else {
+      dst.emplace(key, count);
+    }
+  }
+}
+
+template <typename MapT> void trim_to_top_k(MapT &map, std::size_t max_keys) {
+  if (map.size() <= max_keys) {
+    return;
+  }
+  const std::vector<RankedCount> top = extract_top_n(map, max_keys);
+  map.clear();
+  map.reserve(top.size());
+  for (const auto &item : top) {
+    map.emplace(item.key, item.count);
   }
 }
 
@@ -206,11 +257,15 @@ void append_ranked_clients_json(std::string &out, const std::vector<RankedCount>
 } // namespace NXDROP_TU
 } // namespace
 
-StatsCollector::StatsCollector(std::size_t max_keys) : max_keys_(std::max<std::size_t>(1, max_keys)) {
+StatsCollector::StatsCollector(std::size_t max_keys, std::size_t shard_count)
+    : max_keys_(std::max<std::size_t>(1, max_keys)), shard_count_(std::max<std::size_t>(1, shard_count)),
+      shards_(std::make_unique<Shard[]>(shard_count_)) { // NOLINT(modernize-avoid-c-arrays)
   const std::size_t reserve_cap = std::min<std::size_t>(max_keys_, 256);
-  top_queried_.reserve(reserve_cap);
-  top_blocked_.reserve(reserve_cap);
-  top_clients_.reserve(reserve_cap);
+  for (std::size_t i = 0; i < shard_count_; ++i) {
+    shards_[i].top_queried.reserve(reserve_cap);
+    shards_[i].top_blocked.reserve(reserve_cap);
+    shards_[i].top_clients.reserve(reserve_cap);
+  }
 }
 
 void StatsCollector::increment_bounded(TopMap &map, std::string_view key) const {
@@ -230,12 +285,19 @@ void StatsCollector::increment_bounded(TopMap &map, std::string_view key) const 
 
 void StatsCollector::record(std::int64_t timestamp_ms, std::string_view qname, std::string_view client_ip,
                             MatchAction action, CacheLookupStatus cache_status, std::uint64_t latency_us) {
+  record(0, timestamp_ms, qname, client_ip, action, cache_status, latency_us);
+}
+
+void StatsCollector::record(std::size_t worker_idx, std::int64_t timestamp_ms, std::string_view qname,
+                            std::string_view client_ip, MatchAction action, CacheLookupStatus cache_status,
+                            std::uint64_t latency_us) {
   timestamp_ms = std::max<std::int64_t>(timestamp_ms, 0);
   const std::int64_t epoch_hour = timestamp_ms / kHourMs;
   const std::size_t slot = static_cast<std::size_t>(epoch_hour) % kMaxHours;
 
-  const std::scoped_lock lock(mu_);
-  HourlyBucket &b = buckets_[slot];
+  Shard &shard = shards_[worker_idx % shard_count_];
+  const std::scoped_lock lock(shard.mu);
+  HourlyBucket &b = shard.buckets[slot];
   if (b.bucket_epoch_hour != epoch_hour) {
     if (epoch_hour > b.bucket_epoch_hour || (b.queries == 0 && b.bucket_epoch_hour == 0)) {
       b = HourlyBucket{.bucket_epoch_hour = epoch_hour};
@@ -249,7 +311,7 @@ void StatsCollector::record(std::int64_t timestamp_ms, std::string_view qname, s
   b.latency_us_sum += latency_us;
   if (action == MatchAction::Block) {
     ++b.blocked;
-    increment_bounded(top_blocked_, qname);
+    increment_bounded(shard.top_blocked, qname);
   } else if (action == MatchAction::Rewrite) {
     ++b.rewritten;
   }
@@ -257,8 +319,8 @@ void StatsCollector::record(std::int64_t timestamp_ms, std::string_view qname, s
     ++b.cache_hits;
   }
 
-  increment_bounded(top_queried_, qname);
-  increment_bounded(top_clients_, client_ip);
+  increment_bounded(shard.top_queried, qname);
+  increment_bounded(shard.top_clients, client_ip);
 }
 
 StatsTimeSeriesSnapshot StatsCollector::snapshot(std::size_t hours, std::size_t top_n, std::int64_t now_ms) const {
@@ -272,24 +334,48 @@ StatsTimeSeriesSnapshot StatsCollector::snapshot(std::size_t hours, std::size_t 
   StatsTimeSeriesSnapshot out;
   out.buckets.reserve(hours);
 
-  const std::scoped_lock lock(mu_);
-  for (std::size_t i = 0; i < hours; ++i) {
-    const std::int64_t h = start_hour + static_cast<std::int64_t>(i);
-    if (h < 0) {
-      out.buckets.push_back(HourlyBucket{.bucket_epoch_hour = h});
-      continue;
-    }
-    const HourlyBucket &slot = buckets_[static_cast<std::size_t>(h) % kMaxHours];
-    if (slot.bucket_epoch_hour == h) {
-      out.buckets.push_back(slot);
-    } else {
-      out.buckets.push_back(HourlyBucket{.bucket_epoch_hour = h});
-    }
+  std::vector<std::unique_lock<std::mutex>> locks;
+  locks.reserve(shard_count_);
+  for (std::size_t i = 0; i < shard_count_; ++i) {
+    locks.emplace_back(shards_[i].mu);
   }
 
-  out.top_queried = NXDROP_TU::extract_top_n(top_queried_, top_n);
-  out.top_blocked = NXDROP_TU::extract_top_n(top_blocked_, top_n);
-  out.top_clients = NXDROP_TU::extract_top_n(top_clients_, top_n);
+  for (std::size_t i = 0; i < hours; ++i) {
+    const std::int64_t h = start_hour + static_cast<std::int64_t>(i);
+    HourlyBucket merged{.bucket_epoch_hour = h};
+    if (h >= 0) {
+      const std::size_t slot_idx = static_cast<std::size_t>(h) % kMaxHours;
+      for (std::size_t s = 0; s < shard_count_; ++s) {
+        const HourlyBucket &slot = shards_[s].buckets[slot_idx];
+        if (slot.bucket_epoch_hour == h) {
+          merged.queries += slot.queries;
+          merged.blocked += slot.blocked;
+          merged.rewritten += slot.rewritten;
+          merged.cache_hits += slot.cache_hits;
+          merged.latency_us_sum += slot.latency_us_sum;
+        }
+      }
+    }
+    out.buckets.push_back(merged);
+  }
+
+  if (shard_count_ == 1) {
+    out.top_queried = NXDROP_TU::extract_top_n(shards_[0].top_queried, top_n);
+    out.top_blocked = NXDROP_TU::extract_top_n(shards_[0].top_blocked, top_n);
+    out.top_clients = NXDROP_TU::extract_top_n(shards_[0].top_clients, top_n);
+  } else {
+    TopMap merged_queried;
+    TopMap merged_blocked;
+    TopMap merged_clients;
+    for (std::size_t s = 0; s < shard_count_; ++s) {
+      NXDROP_TU::merge_map_into(merged_queried, shards_[s].top_queried);
+      NXDROP_TU::merge_map_into(merged_blocked, shards_[s].top_blocked);
+      NXDROP_TU::merge_map_into(merged_clients, shards_[s].top_clients);
+    }
+    out.top_queried = NXDROP_TU::extract_top_n(merged_queried, top_n);
+    out.top_blocked = NXDROP_TU::extract_top_n(merged_blocked, top_n);
+    out.top_clients = NXDROP_TU::extract_top_n(merged_clients, top_n);
+  }
   return out;
 }
 
@@ -327,14 +413,59 @@ Status StatsCollector::save_to_file(const std::string &path) const {
 
   std::string payload;
   {
-    const std::scoped_lock lock(mu_);
+    std::vector<std::unique_lock<std::mutex>> locks;
+    locks.reserve(shard_count_);
+    for (std::size_t i = 0; i < shard_count_; ++i) {
+      locks.emplace_back(shards_[i].mu);
+    }
+
+    std::array<HourlyBucket, kMaxHours> merged_buckets{};
+    for (std::size_t slot_idx = 0; slot_idx < kMaxHours; ++slot_idx) {
+      std::int64_t max_hour = 0;
+      for (std::size_t s = 0; s < shard_count_; ++s) {
+        max_hour = std::max(max_hour, shards_[s].buckets[slot_idx].bucket_epoch_hour);
+      }
+      HourlyBucket merged{.bucket_epoch_hour = max_hour};
+      for (std::size_t s = 0; s < shard_count_; ++s) {
+        const HourlyBucket &b = shards_[s].buckets[slot_idx];
+        if (b.bucket_epoch_hour == max_hour) {
+          merged.queries += b.queries;
+          merged.blocked += b.blocked;
+          merged.rewritten += b.rewritten;
+          merged.cache_hits += b.cache_hits;
+          merged.latency_us_sum += b.latency_us_sum;
+        }
+      }
+      merged_buckets[slot_idx] = merged;
+    }
+
+    TopMap merged_queried_storage;
+    TopMap merged_blocked_storage;
+    TopMap merged_clients_storage;
+    const TopMap *out_queried = &shards_[0].top_queried;
+    const TopMap *out_blocked = &shards_[0].top_blocked;
+    const TopMap *out_clients = &shards_[0].top_clients;
+    if (shard_count_ > 1) {
+      for (std::size_t s = 0; s < shard_count_; ++s) {
+        NXDROP_TU::merge_map_into(merged_queried_storage, shards_[s].top_queried);
+        NXDROP_TU::merge_map_into(merged_blocked_storage, shards_[s].top_blocked);
+        NXDROP_TU::merge_map_into(merged_clients_storage, shards_[s].top_clients);
+      }
+      NXDROP_TU::trim_to_top_k(merged_queried_storage, max_keys_);
+      NXDROP_TU::trim_to_top_k(merged_blocked_storage, max_keys_);
+      NXDROP_TU::trim_to_top_k(merged_clients_storage, max_keys_);
+      out_queried = &merged_queried_storage;
+      out_blocked = &merged_blocked_storage;
+      out_clients = &merged_clients_storage;
+    }
+
     payload.reserve(64 + (kMaxHours * sizeof(HourlyBucket)) +
-                    (top_queried_.size() + top_blocked_.size() + top_clients_.size()) * 32);
+                    (out_queried->size() + out_blocked->size() + out_clients->size()) * 32);
     payload.append(NXDROP_TU::kStatsMagic.data(), NXDROP_TU::kStatsMagic.size());
     NXDROP_TU::append_pod(payload, NXDROP_TU::kStatsVersion);
     const auto bucket_count = static_cast<std::uint32_t>(kMaxHours);
     NXDROP_TU::append_pod(payload, bucket_count);
-    for (const HourlyBucket &b : buckets_) {
+    for (const HourlyBucket &b : merged_buckets) {
       NXDROP_TU::append_pod(payload, b.bucket_epoch_hour);
       NXDROP_TU::append_pod(payload, b.queries);
       NXDROP_TU::append_pod(payload, b.blocked);
@@ -342,9 +473,9 @@ Status StatsCollector::save_to_file(const std::string &path) const {
       NXDROP_TU::append_pod(payload, b.cache_hits);
       NXDROP_TU::append_pod(payload, b.latency_us_sum);
     }
-    NXDROP_TU::append_map(payload, top_queried_);
-    NXDROP_TU::append_map(payload, top_blocked_);
-    NXDROP_TU::append_map(payload, top_clients_);
+    NXDROP_TU::append_map(payload, *out_queried);
+    NXDROP_TU::append_map(payload, *out_blocked);
+    NXDROP_TU::append_map(payload, *out_clients);
   }
 
   const std::uint64_t seq = NXDROP_TU::g_save_seq.fetch_add(1, std::memory_order_relaxed);
@@ -424,11 +555,21 @@ Status StatsCollector::load_from_file(const std::string &path) {
         Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "corrupt or truncated stats file maps"});
   }
 
-  const std::scoped_lock lock(mu_);
-  buckets_ = loaded_buckets;
-  top_queried_ = std::move(loaded_queried);
-  top_blocked_ = std::move(loaded_blocked);
-  top_clients_ = std::move(loaded_clients);
+  std::vector<std::unique_lock<std::mutex>> locks;
+  locks.reserve(shard_count_);
+  for (std::size_t i = 0; i < shard_count_; ++i) {
+    locks.emplace_back(shards_[i].mu);
+  }
+  shards_[0].buckets = loaded_buckets;
+  shards_[0].top_queried = std::move(loaded_queried);
+  shards_[0].top_blocked = std::move(loaded_blocked);
+  shards_[0].top_clients = std::move(loaded_clients);
+  for (std::size_t i = 1; i < shard_count_; ++i) {
+    shards_[i].buckets.fill(HourlyBucket{});
+    shards_[i].top_queried.clear();
+    shards_[i].top_blocked.clear();
+    shards_[i].top_clients.clear();
+  }
   return {};
 }
 

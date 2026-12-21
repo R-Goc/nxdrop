@@ -3040,6 +3040,148 @@ TEST_CASE("StatsCollector tracks hourly buckets, Top-N rankings, bounded cardina
   CHECK(bsnap.buckets.back().blocked == 500);
 }
 
+TEST_CASE("StatsCollector shards concurrent writes, merges snapshots, and persists round-trip", "[obs][stats]") {
+  const auto now_ms =
+      std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch())
+          .count();
+  const std::int64_t hour_ms = nxdrop::StatsCollector::kHourMs;
+  const std::int64_t cur_hour_ms = (now_ms / hour_ms) * hour_ms;
+
+  constexpr std::size_t kWorkers = 4;
+  constexpr std::size_t kMaxKeys = 8;
+  nxdrop::StatsCollector stats(kMaxKeys, kWorkers);
+  REQUIRE(stats.shard_count() == kWorkers);
+
+  std::vector<std::thread> threads;
+  threads.reserve(kWorkers);
+  for (std::size_t w = 0; w < kWorkers; ++w) {
+    threads.emplace_back([&, w] {
+      const std::string worker_domain = "w" + std::to_string(w) + ".example";
+      for (int i = 0; i < 10; ++i) {
+        stats.record(w, cur_hour_ms + i, "shared.example", "10.0.0.1", nxdrop::MatchAction::Allow,
+                     nxdrop::CacheLookupStatus::Hit, 100);
+      }
+      for (int i = 0; i < 5; ++i) {
+        stats.record(w, cur_hour_ms - hour_ms + i, "ads.shared.example", "10.0.0.2", nxdrop::MatchAction::Block,
+                     nxdrop::CacheLookupStatus::Miss, 200);
+      }
+      // Put distinct keys in each shard so merged size exceeds max_keys and exercises save trimming.
+      for (int i = 0; i < 4; ++i) {
+        stats.record(w, cur_hour_ms + 100 + i, worker_domain + "." + std::to_string(i), "10.0.1." + std::to_string(w),
+                     nxdrop::MatchAction::Rewrite, nxdrop::CacheLookupStatus::Miss, 50);
+      }
+    });
+  }
+  for (auto &t : threads) {
+    t.join();
+  }
+
+  const auto snap = stats.snapshot(24, 16, cur_hour_ms + 5000);
+  REQUIRE(snap.buckets.size() == 24);
+  const auto &prev_b = snap.buckets[22];
+  const auto &cur_b = snap.buckets[23];
+  CHECK(prev_b.queries == kWorkers * 5);
+  CHECK(prev_b.blocked == kWorkers * 5);
+  CHECK(prev_b.rewritten == 0);
+  CHECK(prev_b.cache_hits == 0);
+  CHECK(prev_b.latency_us_sum == kWorkers * 5 * 200);
+
+  CHECK(cur_b.queries == kWorkers * 14);
+  CHECK(cur_b.blocked == 0);
+  CHECK(cur_b.rewritten == kWorkers * 4);
+  CHECK(cur_b.cache_hits == kWorkers * 10);
+  CHECK(cur_b.latency_us_sum == kWorkers * (10 * 100 + 4 * 50));
+
+  REQUIRE_FALSE(snap.top_queried.empty());
+  CHECK(snap.top_queried[0].key == "shared.example");
+  CHECK(snap.top_queried[0].count == kWorkers * 10);
+  REQUIRE_FALSE(snap.top_blocked.empty());
+  CHECK(snap.top_blocked[0].key == "ads.shared.example");
+  CHECK(snap.top_blocked[0].count == kWorkers * 5);
+  REQUIRE_FALSE(snap.top_clients.empty());
+  CHECK(snap.top_clients[0].key == "10.0.0.1");
+  CHECK(snap.top_clients[0].count == kWorkers * 10);
+
+  const NXDROP_TU::TempFileGuard tmp("stats_collector_sharded.bin");
+  REQUIRE(stats.save_to_file(tmp.path.string()).has_value());
+
+  nxdrop::StatsCollector reloaded(kMaxKeys, kWorkers);
+  // Pre-populate a secondary shard to verify load_from_file clears shards 1..N-1.
+  reloaded.record(1, cur_hour_ms + 1, "stale-shard.example", "10.9.9.9", nxdrop::MatchAction::Block,
+                  nxdrop::CacheLookupStatus::Miss, 999);
+  REQUIRE(reloaded.load_from_file(tmp.path.string()).has_value());
+
+  const auto rsnap = reloaded.snapshot(24, 16, cur_hour_ms + 5000);
+  CHECK(rsnap.buckets == snap.buckets);
+  CHECK(rsnap.top_queried.size() <= kMaxKeys);
+  CHECK(rsnap.top_blocked == snap.top_blocked);
+  CHECK(rsnap.top_clients.size() <= kMaxKeys);
+  REQUIRE_FALSE(rsnap.top_queried.empty());
+  CHECK(rsnap.top_queried[0] == snap.top_queried[0]);
+  CHECK(rsnap.top_clients[0] == snap.top_clients[0]);
+  for (const auto &item : rsnap.top_queried) {
+    CHECK(item.key != "stale-shard.example");
+  }
+}
+
+TEST_CASE("StatsCollector evicts in batches on mixed hot and cold workloads", "[obs][stats]") {
+  const auto now_ms =
+      std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch())
+          .count();
+  const std::int64_t hour_ms = nxdrop::StatsCollector::kHourMs;
+  const std::int64_t cur_hour_ms = (now_ms / hour_ms) * hour_ms;
+
+  constexpr std::size_t kMaxKeys = 256;
+  constexpr std::size_t kHotKeys = 50;
+  constexpr std::uint64_t kHotCount = 100;
+  constexpr std::size_t kColdKeys = 20000;
+
+  nxdrop::StatsCollector stats(kMaxKeys);
+  for (std::size_t h = 0; h < kHotKeys; ++h) {
+    const std::string hot_domain = "hot-" + std::to_string(h) + ".example";
+    for (std::uint64_t c = 0; c < kHotCount; ++c) {
+      stats.record(cur_hour_ms + static_cast<std::int64_t>(c), hot_domain, "192.0.2.1", nxdrop::MatchAction::Allow,
+                   nxdrop::CacheLookupStatus::Miss, 10);
+    }
+  }
+
+  const auto start = std::chrono::steady_clock::now();
+  for (std::size_t i = 0; i < kColdKeys; ++i) {
+    stats.record(cur_hour_ms + static_cast<std::int64_t>(i), "cold-" + std::to_string(i) + ".example",
+                 "198.51.100." + std::to_string(i % 256), nxdrop::MatchAction::Allow, nxdrop::CacheLookupStatus::Miss,
+                 10);
+  }
+  const auto elapsed_ms =
+      std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
+
+  const auto snap = stats.snapshot(24, kMaxKeys, cur_hour_ms + 5000);
+  CHECK(snap.top_queried.size() <= kMaxKeys);
+  CHECK(snap.buckets.back().queries == (kHotKeys * kHotCount) + kColdKeys);
+  REQUIRE(snap.top_queried.size() >= kHotKeys);
+  for (std::size_t i = 0; i < kHotKeys; ++i) {
+    CHECK(snap.top_queried[i].key.starts_with("hot-"));
+    CHECK(snap.top_queried[i].count == kHotCount);
+  }
+  CHECK(elapsed_ms < 5000);
+
+  // Also exercise nth_element branch (at_min < target_evict): 28 warm keys (count=5) + 4 cold keys (count=1).
+  nxdrop::StatsCollector warm_stats(32);
+  for (std::size_t w = 0; w < 28; ++w) {
+    const std::string warm_domain = "warm-" + std::to_string(w) + ".example";
+    for (int c = 0; c < 5; ++c) {
+      warm_stats.record(cur_hour_ms + c, warm_domain, "192.0.2.2", nxdrop::MatchAction::Allow,
+                        nxdrop::CacheLookupStatus::Miss, 10);
+    }
+  }
+  for (std::size_t i = 0; i < 100; ++i) {
+    warm_stats.record(cur_hour_ms + static_cast<std::int64_t>(i), "burst-" + std::to_string(i) + ".example",
+                      "192.0.2.3", nxdrop::MatchAction::Allow, nxdrop::CacheLookupStatus::Miss, 10);
+  }
+  const auto wsnap = warm_stats.snapshot(24, 64, cur_hour_ms + 5000);
+  CHECK(wsnap.top_queried.size() <= 32);
+  CHECK(wsnap.buckets.back().queries == (28 * 5) + 100);
+}
+
 TEST_CASE("AdminServer serves authenticated GET /api/stats/timeseries", "[admin][stats]") {
   nxdrop::StatsCollector stats;
   const auto now_ms =

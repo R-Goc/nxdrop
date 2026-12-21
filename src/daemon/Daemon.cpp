@@ -314,7 +314,7 @@ int run_daemon(const NxdropConfig &cfg, const std::string &config_path, DaemonSi
 
   Metrics metrics(worker_count);
   QueryLog query_log(QueryLog::kDefaultCapacity, worker_count);
-  StatsCollector stats_collector;
+  StatsCollector stats_collector(StatsCollector::kDefaultMaxKeys, worker_count);
   if (!cfg.admin.stats_path.empty()) {
     if (const auto st = stats_collector.load_from_file(cfg.admin.stats_path); !st && st.error().sys_errno != ENOENT) {
       std::println(stderr, "nxdrop: warning: failed to load stats from '{}': {}", cfg.admin.stats_path,

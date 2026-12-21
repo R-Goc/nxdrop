@@ -27,6 +27,28 @@ struct QueryObsRecord {
   std::uint64_t file_offset{0};
 };
 
+[[nodiscard]] inline std::string_view format_ipv4(const std::array<std::uint8_t, 16> &bytes,
+                                                  std::array<char, 48> &buf) noexcept {
+  std::size_t pos = 0;
+  for (std::size_t i = 0; i < 4; ++i) {
+    if (i > 0) {
+      buf[pos++] = '.';
+    }
+    const std::uint8_t v = bytes[i];
+    if (v >= 100) {
+      buf[pos++] = static_cast<char>('0' + (v / 100));
+      buf[pos++] = static_cast<char>('0' + ((v / 10) % 10));
+      buf[pos++] = static_cast<char>('0' + (v % 10));
+    } else if (v >= 10) {
+      buf[pos++] = static_cast<char>('0' + (v / 10));
+      buf[pos++] = static_cast<char>('0' + (v % 10));
+    } else {
+      buf[pos++] = static_cast<char>('0' + v);
+    }
+  }
+  return {buf.data(), pos};
+}
+
 void record_query_obs(const DnsServerConfig &cfg, std::chrono::steady_clock::time_point started_at,
                       const DnsQuestion &question, const ClientContext &client_ctx, const QueryObsRecord &rec) {
   const auto elapsed_us = static_cast<std::uint64_t>(
@@ -56,15 +78,17 @@ void record_query_obs(const DnsServerConfig &cfg, std::chrono::steady_clock::tim
     std::array<char, 48> ip_buf{};
     std::string_view client_ip;
     if (client_ctx.ip.valid()) {
-      const int af = (client_ctx.ip.family == IpFamily::V4) ? AF_INET : AF_INET6;
-      if (::inet_ntop(af, client_ctx.ip.bytes.data(), ip_buf.data(), static_cast<socklen_t>(ip_buf.size())) !=
-          nullptr) {
+      if (client_ctx.ip.family == IpFamily::V4) {
+        client_ip = NXDROP_TU::format_ipv4(client_ctx.ip.bytes, ip_buf);
+      } else if (::inet_ntop(AF_INET6, client_ctx.ip.bytes.data(), ip_buf.data(),
+                             static_cast<socklen_t>(ip_buf.size())) != nullptr) {
         client_ip = std::string_view(ip_buf.data());
       }
     }
     if (cfg.stats_collector != nullptr) {
       const std::string_view client_label = !client_ctx.name.empty() ? std::string_view(client_ctx.name) : client_ip;
-      cfg.stats_collector->record(now_ms, question.qname(), client_label, rec.action, rec.cache_status, elapsed_us);
+      cfg.stats_collector->record(cfg.worker_id, now_ms, question.qname(), client_label, rec.action, rec.cache_status,
+                                  elapsed_us);
     }
     if (cfg.query_log != nullptr) {
       cfg.query_log->record(cfg.worker_id, QueryLogRecordView{

@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <dns/DnsCache.hpp>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <rules/RuleEngine.hpp>
 #include <string>
@@ -49,7 +50,7 @@ public:
   static constexpr std::size_t kMaxKeyLen = 255;
   static constexpr std::int64_t kHourMs = std::int64_t{3600} * 1000;
 
-  explicit StatsCollector(std::size_t max_keys = kDefaultMaxKeys);
+  explicit StatsCollector(std::size_t max_keys = kDefaultMaxKeys, std::size_t shard_count = 1);
 
   StatsCollector(const StatsCollector &) = delete;
   StatsCollector &operator=(const StatsCollector &) = delete;
@@ -57,6 +58,8 @@ public:
   StatsCollector &operator=(StatsCollector &&) = delete;
   ~StatsCollector() = default;
 
+  void record(std::size_t worker_idx, std::int64_t timestamp_ms, std::string_view qname, std::string_view client_ip,
+              MatchAction action, CacheLookupStatus cache_status, std::uint64_t latency_us);
   void record(std::int64_t timestamp_ms, std::string_view qname, std::string_view client_ip, MatchAction action,
               CacheLookupStatus cache_status, std::uint64_t latency_us);
 
@@ -70,6 +73,7 @@ public:
   [[nodiscard]] Status load_from_file(const std::string &path);
 
   [[nodiscard]] std::size_t max_keys() const noexcept { return max_keys_; }
+  [[nodiscard]] std::size_t shard_count() const noexcept { return shard_count_; }
 
 private:
   struct TransparentStringHash {
@@ -85,14 +89,19 @@ private:
 
   using TopMap = std::unordered_map<std::string, std::uint64_t, TransparentStringHash, std::equal_to<>>;
 
+  struct alignas(64) Shard {
+    mutable std::mutex mu;
+    std::array<HourlyBucket, kMaxHours> buckets{};
+    TopMap top_queried;
+    TopMap top_blocked;
+    TopMap top_clients;
+  };
+
   void increment_bounded(TopMap &map, std::string_view key) const;
 
   std::size_t max_keys_{kDefaultMaxKeys};
-  mutable std::mutex mu_;
-  std::array<HourlyBucket, kMaxHours> buckets_{};
-  TopMap top_queried_;
-  TopMap top_blocked_;
-  TopMap top_clients_;
+  std::size_t shard_count_{1};
+  std::unique_ptr<Shard[]> shards_; // NOLINT(modernize-avoid-c-arrays)
 };
 
 } // namespace nxdrop
