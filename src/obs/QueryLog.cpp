@@ -236,7 +236,7 @@ void prune_rotated_logs(const std::string &stem_path, std::string_view today_utc
 }
 
 [[nodiscard]] Result<std::uint64_t> append_bytes_to_file(const std::string &path, std::string_view data) {
-  const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+  const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0640);
   if (fd < 0) {
     return std::unexpected(
         Error{.code = ErrorCode::IoError, .sys_errno = errno, .message = "failed to open query log output file"});
@@ -1208,26 +1208,34 @@ Status QueryLog::flush_to_file(const std::string &path) const {
 
   std::ranges::sort(snapshot, NXDROP_TU::oldest_first);
 
-  std::FILE *fp = std::fopen(path.c_str(), "wb");
-  if (fp == nullptr) {
-    return std::unexpected(
-        Error{.code = ErrorCode::IoError, .sys_errno = errno, .message = "failed to open query log output file"});
-  }
-
   std::string buf;
   buf.reserve(snapshot.size() * 192U);
   for (const NXDROP_TU::TaggedEntry &item : snapshot) {
     NXDROP_TU::append_tsv_line(buf, item.entry);
   }
 
-  if (!buf.empty() && std::fwrite(buf.data(), 1, buf.size(), fp) != buf.size()) {
-    const int err = errno;
-    (void)std::fclose(fp);
+  const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0640);
+  if (fd < 0) {
     return std::unexpected(
-        Error{.code = ErrorCode::IoError, .sys_errno = err, .message = "failed to write query log entry"});
+        Error{.code = ErrorCode::IoError, .sys_errno = errno, .message = "failed to open query log output file"});
   }
 
-  if (std::fclose(fp) != 0) {
+  std::size_t written = 0;
+  while (written < buf.size()) {
+    const ssize_t n = ::write(fd, buf.data() + written, buf.size() - written);
+    if (n < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      const int err = errno;
+      (void)::close(fd);
+      return std::unexpected(
+          Error{.code = ErrorCode::IoError, .sys_errno = err, .message = "failed to write query log entry"});
+    }
+    written += static_cast<std::size_t>(n);
+  }
+
+  if (::close(fd) != 0) {
     return std::unexpected(
         Error{.code = ErrorCode::IoError, .sys_errno = errno, .message = "failed to close query log output file"});
   }

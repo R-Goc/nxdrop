@@ -6,13 +6,8 @@ on:
       - 'v[0-9]+.[0-9]+.[0-9]+*'
   workflow_dispatch:
     inputs:
-      tag:
-        description: Existing release tag to build and publish (optional for dry runs)
-        required: false
-        type: string
-        default: ''
       draft:
-        description: Create the GitHub release as a draft
+        description: Create the GitHub release as a draft (when dispatched from a release tag)
         required: false
         type: boolean
         default: false
@@ -45,31 +40,39 @@ jobs:
       version: ${{ steps.meta.outputs.version }}
       is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
       publish: ${{ steps.meta.outputs.publish }}
-      checkout_ref: ${{ steps.meta.outputs.checkout_ref }}
       fuzz_time: ${{ steps.meta.outputs.fuzz_time }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
           persist-credentials: false
 
       - name: Validate tag and version consistency
         id: meta
         env:
           EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
-          COMMIT_SHA: ${{ github.sha }}
-          INPUT_TAG: ${{ inputs.tag }}
           INPUT_DRY_RUN: ${{ inputs.dry_run }}
           INPUT_FUZZ_TIME: ${{ inputs.fuzz_time }}
         run: |
           set -euo pipefail
 
+          cmake_version="$(sed -nE 's/^project\(nxdrop[[:space:]]+VERSION[[:space:]]+([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' CMakeLists.txt | head -n1)"
+          openwrt_version="$(sed -nE 's/^PKG_VERSION:=([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' packaging/openwrt/Makefile | head -n1)"
+
+          if [[ -z "$cmake_version" ]]; then
+            echo "::error::Failed to parse project(nxdrop VERSION X.Y.Z ...) from CMakeLists.txt" >&2
+            exit 1
+          fi
+          if [[ -z "$openwrt_version" ]]; then
+            echo "::error::Failed to parse PKG_VERSION:=X.Y.Z from packaging/openwrt/Makefile" >&2
+            exit 1
+          fi
+
           if [[ "$EVENT_NAME" == "push" ]]; then
             tag="$REF_NAME"
             publish="true"
-            checkout_ref="$REF_NAME"
             fuzz_time="300"
           else
             fuzz_time="${INPUT_FUZZ_TIME:-300}"
@@ -79,51 +82,23 @@ jobs:
             fi
             if [[ "$INPUT_DRY_RUN" == "true" ]]; then
               publish="false"
-              if [[ -z "$INPUT_TAG" ]]; then
-                head_cmake_version="$(sed -nE 's/^project\(nxdrop[[:space:]]+VERSION[[:space:]]+([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' CMakeLists.txt | head -n1)"
-                if [[ -z "$head_cmake_version" ]]; then
-                  echo "::error::Failed to parse project(nxdrop VERSION X.Y.Z ...) from CMakeLists.txt" >&2
-                  exit 1
-                fi
-                tag="v${head_cmake_version}-dryrun"
-                checkout_ref="$COMMIT_SHA"
+              if [[ "$REF_TYPE" == "tag" ]]; then
+                tag="$REF_NAME"
               else
-                tag="$INPUT_TAG"
-                if git rev-parse --verify "refs/tags/${tag}" >/dev/null 2>&1; then
-                  checkout_ref="$tag"
-                else
-                  checkout_ref="$COMMIT_SHA"
-                fi
+                tag="v${cmake_version}-dryrun"
               fi
             else
-              if [[ -z "$INPUT_TAG" ]]; then
-                echo "::error::tag input is required when dry_run is false" >&2
+              if [[ "$REF_TYPE" != "tag" ]]; then
+                echo "::error::To publish via workflow_dispatch, select a release tag in 'Use workflow from' (got ${REF_TYPE}: ${REF_NAME})" >&2
                 exit 1
               fi
-              if ! git rev-parse --verify "refs/tags/${INPUT_TAG}" >/dev/null 2>&1; then
-                echo "::error::Tag does not exist: ${INPUT_TAG}" >&2
-                exit 1
-              fi
-              tag="$INPUT_TAG"
+              tag="$REF_NAME"
               publish="true"
-              checkout_ref="$INPUT_TAG"
             fi
             if [[ "$publish" == "true" ]] && (( fuzz_time < 1 )); then
               echo "::error::fuzz_time must be >= 1 when publishing a release (got: ${fuzz_time})" >&2
               exit 1
             fi
-          fi
-
-          cmake_version="$(git show "${checkout_ref}:CMakeLists.txt" | sed -nE 's/^project\(nxdrop[[:space:]]+VERSION[[:space:]]+([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' | head -n1)"
-          openwrt_version="$(git show "${checkout_ref}:packaging/openwrt/Makefile" | sed -nE 's/^PKG_VERSION:=([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' | head -n1)"
-
-          if [[ -z "$cmake_version" ]]; then
-            echo "::error::Failed to parse project(nxdrop VERSION X.Y.Z ...) from ${checkout_ref}:CMakeLists.txt" >&2
-            exit 1
-          fi
-          if [[ -z "$openwrt_version" ]]; then
-            echo "::error::Failed to parse PKG_VERSION:=X.Y.Z from ${checkout_ref}:packaging/openwrt/Makefile" >&2
-            exit 1
           fi
 
           if [[ ! "$tag" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)(-[0-9A-Za-z.-]+)?$ ]]; then
@@ -153,7 +128,6 @@ jobs:
             echo "version=$version"
             echo "is_prerelease=$is_prerelease"
             echo "publish=$publish"
-            echo "checkout_ref=$checkout_ref"
             echo "fuzz_time=$fuzz_time"
           } >> "$GITHUB_OUTPUT"
 
@@ -177,7 +151,6 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.validate.outputs.checkout_ref }}
           persist-credentials: false
 
       - name: Setup environment
@@ -230,7 +203,6 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.validate.outputs.checkout_ref }}
           persist-credentials: false
 
       - name: Setup environment
@@ -320,7 +292,6 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.validate.outputs.checkout_ref }}
           persist-credentials: false
 
       - name: Build OpenWrt APK package
