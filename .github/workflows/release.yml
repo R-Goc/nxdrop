@@ -581,11 +581,13 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist
-          docker run --rm \
+          cid_name="nxdrop-openwrt-${PKGARCH}-${GITHUB_RUN_ID:-local}"
+          trap 'docker rm -f "$cid_name" >/dev/null 2>&1 || true' EXIT
+          docker rm -f "$cid_name" >/dev/null 2>&1 || true
+          docker run --name "$cid_name" \
             -e TAG="$TAG" \
             -e PKGARCH="$PKGARCH" \
             -v "$PWD:/src:ro" \
-            -v "$PWD/dist:/out" \
             "$SDK_IMAGE" \
             bash -euo pipefail -c '
               ./setup.sh
@@ -635,9 +637,11 @@ jobs:
               fi
               "$readelf_cmd" -d "$bin" | grep -q "BIND_NOW"
 
-              out_apk="nxdrop-${TAG}-openwrt-25.12-${PKGARCH}.apk"
-              cp "${apks[0]}" "/out/${out_apk}"
+              cp "${apks[0]}" /tmp/nxdrop-out.apk
             '
+          docker cp "${cid_name}:/tmp/nxdrop-out.apk" "dist/nxdrop-${TAG}-openwrt-25.12-${PKGARCH}.apk"
+          docker rm -f "$cid_name" >/dev/null
+          trap - EXIT
           (cd dist && sha256sum "nxdrop-${TAG}-openwrt-25.12-${PKGARCH}.apk" > "nxdrop-${TAG}-openwrt-25.12-${PKGARCH}.apk.sha256")
 
       - name: Upload OpenWrt APK artifact
