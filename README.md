@@ -10,13 +10,51 @@ A fast, low-memory C++23 DNS ad, tracker, and threat blocker built for Linux hos
 - **Per-Client Policies & Access Controls**: Identify clients by IP, CIDR, tags, or DHCP leases; configure per-client filtering bypass, list scoping, custom upstreams, rate limiting, and allow/disallow lists.
 - **Admin Web UI & Observability**: Zero-dependency embedded Web UI (Dashboard charts, Query Log search with zstd-compressed disk persistence, Filter Lists, DNS Rewrites, Services & Schedules, Clients, Config editor, Rule Test), protected by bearer token or OpenSSL Argon2id password sessions with optional HTTPS.
 
-## Requirements
+## Install
 
-- Linux with C++23 compiler (Clang recommended), CMake >= 4.0, Ninja, and Python 3
-- Libraries: OpenSSL, PCRE2, zstd, nghttp2, nghttp3, ngtcp2, and optionally `liburing`
-- Header/library dependencies fetched automatically by CMake if not installed: `tomlplusplus`, `cpp-httplib`, `Catch2` (tests)
+### Prebuilt Linux binaries
 
-## Build & Test
+Download the release tarball for `linux-x86_64` or `linux-arm64` along with `SHA256SUMS.txt` from the [GitHub Releases](https://github.com/R-Goc/nxdrop/releases) page, verify the checksum, and extract the bundle:
+
+```bash
+sha256sum -c --ignore-missing SHA256SUMS.txt
+gh attestation verify nxdrop-v0.1.0-linux-x86_64.tar.gz --repo R-Goc/nxdrop
+tar -xzf nxdrop-v0.1.0-linux-x86_64.tar.gz
+```
+
+Release binaries target Linux with OpenSSL 3.5+ and ship with ThinLTO, forward-edge CFI, PIE, stack-protector-strong, stack-clash protection, CET or PAC/BTI, `_FORTIFY_SOURCE=3`, `_GLIBCXX_ASSERTIONS`, and full RELRO.
+
+### OpenWrt 25.12+ (`.apk`)
+
+Download the matching `nxdrop-<tag>-openwrt-25.12-<pkgarch>.apk` package (`x86_64`, `aarch64_generic`, or `aarch64_cortex-a53`) from GitHub Releases and install it on the router:
+
+```sh
+apk add --allow-untrusted nxdrop-v0.1.0-openwrt-25.12-aarch64_cortex-a53.apk
+/etc/init.d/nxdrop enable
+/etc/init.d/nxdrop start
+```
+
+Edit `/etc/nxdrop/config.toml` before starting the service, then run `/etc/init.d/nxdrop reload` after configuration or filter list edits.
+
+## Build from source
+
+### Requirements
+
+- Linux with a C++23 compiler (Clang 22+ with `lld` recommended for Release ThinLTO and CFI; GCC 14+ supported), CMake >= 4.0, Ninja, and Python 3
+- System libraries: OpenSSL >= 3.5, PCRE2, zstd, `libnghttp2`, `libnghttp3` >= 1.11, `libngtcp2` >= 1.15 (with `libngtcp2_crypto_ossl`), and optionally `liburing`
+- Header and test dependencies fetched automatically by CMake when not preinstalled: `tomlplusplus`, `cpp-httplib`, `Catch2` (tests), and `mimalloc` (optional allocator)
+
+On Ubuntu 26.04:
+
+```bash
+sudo apt-get update
+sudo apt-get install -y --no-install-recommends \
+  clang-22 lld-22 llvm-22 cmake ninja-build pkg-config python3 \
+  libssl-dev libpcre2-dev libzstd-dev libnghttp2-dev libnghttp3-dev \
+  libngtcp2-dev libngtcp2-crypto-ossl-dev liburing-dev
+```
+
+### Configure, build, and test
 
 Configure and build using CMake presets (`RelWithDebInfo`, `Debug`, `Release`, `Sanitizers`, `TSan`, `Fuzz`, `Tracy`):
 
@@ -27,6 +65,10 @@ ctest --test-dir build/dev --output-on-failure
 ```
 
 The binary is built at `build/dev/bin/nxdrop`.
+
+Release builds enable LTO (`NXDROP_ENABLE_LTO=ON`), Clang forward-edge CFI (`NXDROP_ENABLE_CFI=ON`), and binary plus C++ standard library hardening (`NXDROP_ENABLE_HARDENING=ON`) by default. Pass `-DNXDROP_GLOBAL_ALLOCATOR=mimalloc` to link `mimalloc` statically on non-sanitizer builds.
+
+For local `clang-format`, `clang-tidy`, and repo hygiene pre-commit hooks, see [.githooks/README.md](.githooks/README.md).
 
 ## Quick Start
 
@@ -74,3 +116,4 @@ nxdrop [--config <path>] [--validate-config] [--check-backend] [--hash-password 
 - Example configuration: [packaging/openwrt/files/config.toml.example](packaging/openwrt/files/config.toml.example)
 - Design & internals: [ARCHITECTURE.md](ARCHITECTURE.md)
 - Performance benchmarks: [BENCHMARKS.md](BENCHMARKS.md)
+- Security policy: [SECURITY.md](SECURITY.md)
