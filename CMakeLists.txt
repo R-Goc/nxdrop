@@ -13,6 +13,9 @@ option(NXDROP_ENABLE_TSAN "Enable ThreadSanitizer (TSan)" OFF)
 option(NXDROP_ENABLE_TRACY "Enable Tracy profiler instrumentation" OFF)
 option(NXDROP_BUILD_TESTS "Build unit tests" ON)
 option(NXDROP_BUILD_FUZZERS "Build Clang LibFuzzer targets (with ASan + UBSan)" OFF)
+option(NXDROP_ENABLE_LTO "Enable Link-Time Optimization (ThinLTO on Clang, LTO on GCC) for Release builds" ON)
+option(NXDROP_ENABLE_HARDENING "Enable binary hardening flags for Release builds" ON)
+option(NXDROP_ENABLE_CFI "Enable Clang forward-edge CFI (vcall, icall, mfcall) for Release ThinLTO builds" ON)
 set(NXDROP_GLOBAL_ALLOCATOR "system" CACHE STRING "Global allocator: system or mimalloc")
 set_property(CACHE NXDROP_GLOBAL_ALLOCATOR PROPERTY STRINGS system mimalloc)
 
@@ -55,6 +58,8 @@ if(UNIX AND NOT APPLE AND NOT CMAKE_CROSSCOMPILING)
         add_compile_options($<$<CONFIG:RelWithDebInfo>:-gline-tables-only>)
     endif()
 endif()
+
+include(cmake/Hardening.cmake)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)

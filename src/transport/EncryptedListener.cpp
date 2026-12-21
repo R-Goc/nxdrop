@@ -890,7 +890,7 @@ int srv_quic_recv_stream_data_cb(ngtcp2_conn *conn, std::uint32_t flags, std::in
     }
     const int fin = ((flags & NGTCP2_STREAM_DATA_FLAG_FIN) != 0U) ? 1 : 0;
     const nghttp3_ssize nconsumed =
-        nghttp3_conn_read_stream2(sess->h3_conn, stream_id, data, datalen, fin, quic_now_ns());
+        detail::h3_conn_read_stream(sess->h3_conn, stream_id, data, datalen, fin, quic_now_ns());
     if (nconsumed < 0) {
       return NGTCP2_ERR_CALLBACK_FAILURE;
     }
