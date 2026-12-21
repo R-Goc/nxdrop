@@ -96,21 +96,49 @@ Result<std::string> read_file_to_string(std::string_view path, std::size_t max_b
   return out;
 }
 
+namespace detail {
+
+std::uint64_t peek_atomic_write_seq() noexcept { return NXDROP_TU::g_save_seq.load(std::memory_order_relaxed); }
+
+} // namespace detail
+
 Status write_file_atomic(std::string_view path, std::string_view data, std::uint32_t mode) {
   if (path.empty()) {
     return std::unexpected(
         Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "output path must not be empty"});
   }
 
+  constexpr int kMaxCreateAttempts = 64;
   const std::string target_path(path);
-  const std::uint64_t seq = NXDROP_TU::g_save_seq.fetch_add(1, std::memory_order_relaxed);
-  const std::string tmp_path = target_path + ".tmp." + std::to_string(::getpid()) + "." + std::to_string(seq);
+  const pid_t pid = ::getpid();
+  std::string tmp_path;
+  NXDROP_TU::FdGuard guard(-1);
+  int open_errno = 0;
 
-  NXDROP_TU::FdGuard guard(
-      ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, static_cast<mode_t>(mode)));
+  for (int attempt = 0; attempt < kMaxCreateAttempts; ++attempt) {
+    const std::uint64_t seq = NXDROP_TU::g_save_seq.fetch_add(1, std::memory_order_relaxed);
+    tmp_path = target_path + ".tmp." + std::to_string(pid) + "." + std::to_string(seq);
+    const int fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, static_cast<mode_t>(mode));
+    if (fd >= 0) {
+      guard.fd = fd;
+      break;
+    }
+    open_errno = errno;
+    if (open_errno != EEXIST && open_errno != EINTR) {
+      break;
+    }
+  }
+
   if (guard.fd < 0) {
     return std::unexpected(
-        Error{.code = ErrorCode::IoError, .sys_errno = errno, .message = "failed to open temporary file"});
+        Error{.code = ErrorCode::IoError, .sys_errno = open_errno, .message = "failed to open temporary file"});
+  }
+
+  if (::fchmod(guard.fd, static_cast<mode_t>(mode)) != 0) {
+    const int err = errno;
+    (void)::unlink(tmp_path.c_str());
+    return std::unexpected(
+        Error{.code = ErrorCode::IoError, .sys_errno = err, .message = "failed to set temporary file permissions"});
   }
 
   if (const auto st = NXDROP_TU::write_all(guard.fd, data); !st) {
