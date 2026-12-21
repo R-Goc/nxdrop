@@ -37,8 +37,10 @@ if(UNIX AND NOT APPLE AND CMAKE_BUILD_TYPE STREQUAL "Release"
             -Werror=format-security
             -U_FORTIFY_SOURCE
             -D_FORTIFY_SOURCE=3
+            "$<$<COMPILE_LANGUAGE:CXX>:-D_GLIBCXX_ASSERTIONS>"
+            "$<$<COMPILE_LANGUAGE:CXX>:-D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_FAST>"
         )
-        set(_nxdrop_hardening_summary "PIE,SSP,format-security,FORTIFY=3,RELRO,BIND_NOW,noexecstack")
+        set(_nxdrop_hardening_summary "PIE,SSP,format-security,FORTIFY=3,stdlib-hardening,RELRO,BIND_NOW,noexecstack")
 
         if(NXDROP_HAS_STACK_CLASH_PROTECTION)
             add_compile_options(-fstack-clash-protection)
