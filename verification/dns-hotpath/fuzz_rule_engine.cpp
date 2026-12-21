@@ -65,6 +65,9 @@ std::string ref_pattern_to_regex(std::string_view pattern) {
       rx += '$';
     } else if (c == '*') {
       rx += ".*";
+      while (i + 1 < pattern.size() && pattern[i + 1] == '*') {
+        ++i;
+      }
     } else if (c == '^') {
       rx += "(?:[^a-z0-9_.%-]|$)";
     } else if (c == '.' || c == '+' || c == '?' || c == '(' || c == ')' || c == '[' || c == ']' || c == '{' ||

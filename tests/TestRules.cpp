@@ -1272,3 +1272,24 @@ TEST_CASE("RuleSnapshot::has_ip_rules tracks IP, wildcard, and regex rules accur
     CHECK(snap->match("93.184.216.34").action == MatchAction::Block);
   }
 }
+
+TEST_CASE("RuleEngine collapses consecutive wildcards without catastrophic backtracking",
+          "[rules][pattern][wildcard]") {
+  for (const bool jit : {true, false}) {
+    INFO("jit_enabled=" << jit);
+    RuleCompiler compiler;
+    compiler.set_jit_enabled(jit);
+    compiler.add_list("*****c\n"
+                      "17****ads.example.org\n",
+                      0);
+    const auto snap = compiler.build(1);
+    REQUIRE(snap != nullptr);
+
+    CHECK(snap->match("a1.b2.c3.d4.e5.f6.g7.h8.i9.j0.k1.l2.m3.n4.o5.p6.q7.r8.s9.example.org").action ==
+          MatchAction::Block);
+    CHECK(snap->match("a1.b2.d3.e4.f5.g6.h7.i8.j9.k0.l1.m2.n3.o4.p5.q6.r7.s8.example.org").action ==
+          MatchAction::Allow);
+    CHECK(snap->match("17-xyz-ads.example.org").action == MatchAction::Block);
+    CHECK(snap->match("17-xyz-ok.example.org").action == MatchAction::Allow);
+  }
+}
