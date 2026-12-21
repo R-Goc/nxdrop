@@ -1,0 +1,123 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# syntax=docker/dockerfile:1
+
+FROM alpine:3.23 AS builder
+
+ARG NGTCP2_VERSION=v1.22.1
+ARG VERSION=""
+
+RUN apk add --no-cache \
+    clang21 \
+    compiler-rt \
+    fortify-headers \
+    lld21 \
+    llvm21 \
+    g++ \
+    cmake \
+    ninja-build \
+    pkgconf \
+    python3 \
+    git \
+    ca-certificates \
+    openssl-dev \
+    pcre2-dev \
+    zstd-dev \
+    nghttp2-dev \
+    nghttp3-dev \
+    liburing-dev \
+    linux-headers \
+    binutils
+
+ENV CC=clang-21 \
+    CXX=clang++-21 \
+    PATH="/usr/lib/ninja-build/bin:${PATH}"
+
+# Alpine 3.23 ships ngtcp2 built with GnuTLS only; build ngtcp2 statically with OpenSSL 3.5.
+RUN git clone --depth 1 --branch "${NGTCP2_VERSION}" https://github.com/ngtcp2/ngtcp2.git /tmp/ngtcp2 && \
+    cmake -S /tmp/ngtcp2 -B /tmp/ngtcp2/build -G Ninja \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_INSTALL_PREFIX=/opt/ngtcp2-ossl \
+        -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+        -DENABLE_LIB_ONLY=ON \
+        -DENABLE_OPENSSL=ON \
+        -DENABLE_GNUTLS=OFF \
+        -DENABLE_SHARED_LIB=OFF \
+        -DENABLE_STATIC_LIB=ON \
+        -DBUILD_TESTING=OFF && \
+    cmake --build /tmp/ngtcp2/build && \
+    cmake --install /tmp/ngtcp2/build && \
+    rm -rf /tmp/ngtcp2
+
+WORKDIR /src
+COPY . .
+
+# Do not install Alpine's prebuilt mimalloc2-dev so FetchContent builds mimalloc v2.2.7
+# with the exact same Clang 21 + ThinLTO + hardening flags.
+RUN cmake --preset Release \
+        -DCMAKE_C_COMPILER=clang-21 \
+        -DCMAKE_CXX_COMPILER=clang++-21 \
+        -DCMAKE_PREFIX_PATH=/opt/ngtcp2-ossl \
+        -DNXDROP_GLOBAL_ALLOCATOR=mimalloc \
+        -DNXDROP_VERSION_STRING="${VERSION#v}" && \
+    cmake --build --preset Release && \
+    mkdir -p /out && \
+    cp build/Release/bin/nxdrop /out/nxdrop && \
+    /usr/lib/llvm21/bin/llvm-strip /out/nxdrop
+
+FROM builder AS test
+
+RUN ctest --test-dir build/Release --output-on-failure && \
+    ./build/Release/bin/nxdrop --help && \
+    ./build/Release/bin/nxdrop --version && \
+    ./build/Release/bin/nxdrop --check-backend && \
+    ./build/Release/bin/nxdrop --config packaging/openwrt/files/config.toml.example --validate-config && \
+    bin="build/Release/bin/nxdrop" && \
+    readelf -h "$bin" | grep -qE "Type:[[:space:]]+DYN" && \
+    readelf -lW "$bin" | grep -q "GNU_RELRO" && \
+    readelf -lW "$bin" | grep -qE "GNU_STACK.*RW " && \
+    ! readelf -lW "$bin" | grep -qE "GNU_STACK.*RWE" && \
+    readelf -d "$bin" | grep -q "BIND_NOW"
+
+FROM alpine:3.23 AS runtime
+
+ARG VERSION=dev
+ARG VCS_REF=unknown
+ARG BUILD_DATE=unknown
+
+LABEL org.opencontainers.image.title="nxdrop" \
+      org.opencontainers.image.description="High-performance C++23 DNS ad, tracker, and threat blocker (Alpine)" \
+      org.opencontainers.image.url="https://github.com/R-Goc/nxdrop" \
+      org.opencontainers.image.source="https://github.com/R-Goc/nxdrop" \
+      org.opencontainers.image.licenses="BSD-3-Clause" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.revision="${VCS_REF}" \
+      org.opencontainers.image.created="${BUILD_DATE}"
+
+RUN apk add --no-cache \
+    libstdc++ \
+    libssl3 \
+    libcrypto3 \
+    pcre2 \
+    zstd-libs \
+    nghttp2-libs \
+    nghttp3 \
+    liburing \
+    ca-certificates \
+    tzdata \
+    libcap && \
+    addgroup -S nxdrop && \
+    adduser -S -G nxdrop -H -D -h /var/lib/nxdrop nxdrop && \
+    mkdir -p /etc/nxdrop/lists /var/lib/nxdrop && \
+    chown -R nxdrop:nxdrop /etc/nxdrop /var/lib/nxdrop
+
+COPY --from=builder /out/nxdrop /usr/local/bin/nxdrop
+COPY packaging/openwrt/files/config.toml.example /etc/nxdrop/config.toml.example
+
+RUN setcap 'cap_net_bind_service=+eip' /usr/local/bin/nxdrop
+
+EXPOSE 53/udp 53/tcp 443/tcp 443/udp 853/tcp 853/udp 8080/tcp
+
+USER nxdrop
+
+ENTRYPOINT ["/usr/local/bin/nxdrop"]
+CMD ["--config", "/etc/nxdrop/config.toml"]

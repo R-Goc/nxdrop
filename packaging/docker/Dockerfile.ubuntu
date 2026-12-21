@@ -1,0 +1,109 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# syntax=docker/dockerfile:1
+
+FROM ubuntu:26.04 AS builder
+
+ARG VERSION=""
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    CC=clang-22 \
+    CXX=clang++-22
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends \
+        clang-22 \
+        lld-22 \
+        llvm-22 \
+        libclang-rt-22-dev \
+        cmake \
+        ninja-build \
+        pkg-config \
+        python3 \
+        git \
+        ca-certificates \
+        libssl-dev \
+        libpcre2-dev \
+        libzstd-dev \
+        libnghttp2-dev \
+        libnghttp3-dev \
+        libngtcp2-dev \
+        libngtcp2-crypto-ossl-dev \
+        liburing-dev && \
+    rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src
+COPY . .
+
+RUN cmake --preset Release \
+        -DCMAKE_C_COMPILER=clang-22 \
+        -DCMAKE_CXX_COMPILER=clang++-22 \
+        -DNXDROP_VERSION_STRING="${VERSION#v}" && \
+    cmake --build --preset Release && \
+    mkdir -p /out && \
+    cp build/Release/bin/nxdrop /out/nxdrop && \
+    llvm-strip-22 /out/nxdrop
+
+FROM builder AS test
+
+RUN ctest --test-dir build/Release --output-on-failure && \
+    ./build/Release/bin/nxdrop --help && \
+    ./build/Release/bin/nxdrop --version && \
+    ./build/Release/bin/nxdrop --check-backend && \
+    ./build/Release/bin/nxdrop --config packaging/openwrt/files/config.toml.example --validate-config && \
+    bin="build/Release/bin/nxdrop" && \
+    readelf_cmd="$(command -v llvm-readelf-22)" && \
+    "$readelf_cmd" -h "$bin" | grep -qE "Type:[[:space:]]+DYN" && \
+    "$readelf_cmd" -lW "$bin" | grep -q "GNU_RELRO" && \
+    "$readelf_cmd" -lW "$bin" | grep -qE "GNU_STACK.*RW " && \
+    ! "$readelf_cmd" -lW "$bin" | grep -qE "GNU_STACK.*RWE" && \
+    "$readelf_cmd" -d "$bin" | grep -q "BIND_NOW"
+
+FROM ubuntu:26.04 AS runtime
+
+ARG VERSION=dev
+ARG VCS_REF=unknown
+ARG BUILD_DATE=unknown
+
+LABEL org.opencontainers.image.title="nxdrop" \
+      org.opencontainers.image.description="High-performance C++23 DNS ad, tracker, and threat blocker (Ubuntu)" \
+      org.opencontainers.image.url="https://github.com/R-Goc/nxdrop" \
+      org.opencontainers.image.source="https://github.com/R-Goc/nxdrop" \
+      org.opencontainers.image.licenses="BSD-3-Clause" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.revision="${VCS_REF}" \
+      org.opencontainers.image.created="${BUILD_DATE}"
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends \
+        libstdc++6 \
+        libatomic1 \
+        libssl3t64 \
+        libpcre2-8-0 \
+        libzstd1 \
+        libnghttp2-14 \
+        libnghttp3-9 \
+        libngtcp2-16 \
+        libngtcp2-crypto-ossl0 \
+        liburing2 \
+        ca-certificates \
+        tzdata \
+        libcap2-bin && \
+    rm -rf /var/lib/apt/lists/* && \
+    groupadd --system nxdrop && \
+    useradd --system --gid nxdrop --no-create-home --home-dir /var/lib/nxdrop --shell /usr/sbin/nologin nxdrop && \
+    mkdir -p /etc/nxdrop/lists /var/lib/nxdrop && \
+    chown -R nxdrop:nxdrop /etc/nxdrop /var/lib/nxdrop
+
+COPY --from=builder /out/nxdrop /usr/local/bin/nxdrop
+COPY packaging/openwrt/files/config.toml.example /etc/nxdrop/config.toml.example
+
+RUN setcap 'cap_net_bind_service=+eip' /usr/local/bin/nxdrop
+
+EXPOSE 53/udp 53/tcp 443/tcp 443/udp 853/tcp 853/udp 8080/tcp
+
+USER nxdrop
+
+ENTRYPOINT ["/usr/local/bin/nxdrop"]
+CMD ["--config", "/etc/nxdrop/config.toml"]

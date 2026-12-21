@@ -1,0 +1,11 @@
+.git
+.github
+.agents
+.audit
+build
+dist
+benchmarks
+verification
+core.*
+*.md
+!README.md
