@@ -1209,3 +1209,15 @@ TEST_CASE("RuleManager validates custom rules and invokes persist callback on ad
   CHECK(store.load()->match("custom-persist.test").action == MatchAction::Allow);
   CHECK(mgr.overview().custom_rules == std::vector<std::string>{"||nas.lan^$dnsrewrite=NOERROR;A;192.168.1.10"});
 }
+
+TEST_CASE("RuleEngine escapes literal mid-pattern pipe characters in wildcard rules", "[rules][pattern]") {
+  RuleCompiler compiler;
+  compiler.add_list("bad|c|example.com\n"
+                    "foo||bar\n",
+                    0);
+  const auto snap = compiler.build(1);
+  REQUIRE(snap != nullptr);
+  CHECK(snap->match("ads.example.com").action == MatchAction::Allow);
+  CHECK(snap->match("google.com").action == MatchAction::Allow);
+  CHECK(snap->match("c").action == MatchAction::Allow);
+}

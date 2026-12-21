@@ -1,4 +1,5 @@
 add_executable(nxdrop_tests
+    TestConcurrency.cpp
     TestDns.cpp
     TestObservabilityAndAdmin.cpp
     TestRules.cpp

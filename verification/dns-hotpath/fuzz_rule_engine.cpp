@@ -1,15 +1,21 @@
+#include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <ctime>
 #include <dns/DnsMessage.hpp>
+#include <optional>
 #include <rules/BinaryFuseFilter.hpp>
 #include <rules/ClientMatcher.hpp>
 #include <rules/RuleEngine.hpp>
 #include <rules/RuleParser.hpp>
+#include <rules/ServiceCatalog.hpp>
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -17,6 +23,284 @@ namespace {
 [[noreturn]] void fail_invariant(const char *name, const char *detail) noexcept {
   (void)std::fprintf(stderr, "FORMAL VERIFICATION INVARIANT VIOLATION [%s]: %s\n", name, detail);
   std::abort();
+}
+
+char lower_ascii(char c) noexcept { return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c; }
+
+std::string normalize_qname(std::string_view qname) {
+  while (!qname.empty() && qname.back() == '.') {
+    qname.remove_suffix(1);
+  }
+  const std::size_t len = std::min(qname.size(), nxdrop::kMaxDnsNameLen);
+  std::string out(len, '\0');
+  for (std::size_t i = 0; i < len; ++i) {
+    out[i] = lower_ascii(qname[i]);
+  }
+  return out;
+}
+
+bool suffix_matches(std::string_view qname, std::string_view domain) noexcept {
+  if (qname == domain) {
+    return true;
+  }
+  return qname.size() > domain.size() && qname.ends_with(domain) && qname[qname.size() - domain.size() - 1] == '.';
+}
+
+std::string ref_pattern_to_regex(std::string_view pattern) {
+  std::string rx;
+  rx.reserve(pattern.size() * 2U + 16U);
+  std::size_t i = 0;
+  if (pattern.starts_with("||")) {
+    rx += "(?:^|\\.)";
+    i = 2;
+  } else if (pattern.starts_with('|')) {
+    rx += '^';
+    i = 1;
+  }
+  for (; i < pattern.size(); ++i) {
+    const char c = pattern[i];
+    if (c == '|' && i + 1U == pattern.size()) {
+      rx += '$';
+    } else if (c == '*') {
+      rx += ".*";
+    } else if (c == '^') {
+      rx += "(?:[^a-z0-9_.%-]|$)";
+    } else if (c == '.' || c == '+' || c == '?' || c == '(' || c == ')' || c == '[' || c == ']' || c == '{' ||
+               c == '}' || c == '\\' || c == '$' || c == '|') {
+      rx.push_back('\\');
+      rx.push_back(c);
+    } else {
+      rx.push_back(c);
+    }
+  }
+  return rx;
+}
+
+std::string ref_canonical_key(const nxdrop::ParsedRule &r) {
+  if (!r.canonical_key.empty()) {
+    return r.canonical_key;
+  }
+  std::string out;
+  if ((r.flags & nxdrop::kRuleFlagException) != 0U) {
+    out += "@@";
+  }
+  if (r.kind == nxdrop::RuleKind::PureDomain) {
+    out += "||";
+    out += r.pattern;
+    out += "^";
+  } else {
+    out += r.pattern;
+  }
+  return out;
+}
+
+bool ref_dnstype_matches(const std::vector<nxdrop::DnsTypeEntry> &entries, std::uint16_t qtype) noexcept {
+  if (entries.empty()) {
+    return true;
+  }
+  bool has_pos = false;
+  bool hit_pos = false;
+  for (const auto &e : entries) {
+    const bool hit = (qtype != 0U) && (e.qtype == qtype);
+    if (e.negated) {
+      if (hit) {
+        return false;
+      }
+    } else {
+      has_pos = true;
+      if (hit) {
+        hit_pos = true;
+      }
+    }
+  }
+  return !has_pos || hit_pos;
+}
+
+bool ref_ctag_matches(const std::vector<nxdrop::CtagEntry> &entries, const nxdrop::ClientContext *client) noexcept {
+  if (entries.empty()) {
+    return true;
+  }
+  bool has_pos = false;
+  bool hit_pos = false;
+  for (const auto &e : entries) {
+    const bool hit = (client != nullptr) && client->has_tag(e.tag);
+    if (e.negated) {
+      if (hit) {
+        return false;
+      }
+    } else {
+      has_pos = true;
+      if (hit) {
+        hit_pos = true;
+      }
+    }
+  }
+  return !has_pos || hit_pos;
+}
+
+bool ref_modifiers_match(const nxdrop::RuleModifiers &m, const nxdrop::MatchQuery &q,
+                         std::string_view norm_qname) noexcept {
+  if (m.hosts_rewrite && m.dnsrewrite.has_value() && q.qtype != 0U && q.qtype != m.dnsrewrite->rrtype) {
+    return false;
+  }
+  if (!ref_dnstype_matches(m.dnstypes, q.qtype)) {
+    return false;
+  }
+  if (!nxdrop::matches_client_spec(m.clients, q.client)) {
+    return false;
+  }
+  if (!ref_ctag_matches(m.ctags, q.client)) {
+    return false;
+  }
+  for (const std::string &allowed : m.denyallow) {
+    if (suffix_matches(norm_qname, allowed)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+struct OracleResult {
+  nxdrop::MatchAction action{nxdrop::MatchAction::Allow};
+  std::vector<nxdrop::DnsRewriteSpec> rewrites;
+};
+
+// Naive O(N) linear reference evaluator that bypasses SimpleDomainIndex, BinaryFuseFilter,
+// ShortcutIndex, Tier-3 combined prefilters, PCRE2 JIT, and the 64-bit ListScope bitmask.
+OracleResult evaluate_reference(const std::vector<nxdrop::ParsedRule> &rules,
+                                const std::vector<nxdrop::ListScope> &scopes, const nxdrop::MatchQuery &query) {
+  const std::string norm_qname = normalize_qname(query.qname);
+  if (norm_qname.empty()) {
+    return {};
+  }
+
+  const std::time_t now_t =
+      query.now_epoch_secs.has_value() ? static_cast<std::time_t>(*query.now_epoch_secs) : ::time(nullptr);
+  std::tm local_tm{};
+  ::localtime_r(&now_t, &local_tm);
+  const int wday = local_tm.tm_wday;
+  const int minute_of_day = (local_tm.tm_hour * 60) + local_tm.tm_min;
+
+  std::unordered_set<std::string> badfilter_keys;
+  for (const auto &r : rules) {
+    if ((r.flags & nxdrop::kRuleFlagBadfilter) != 0U && !r.canonical_key.empty()) {
+      badfilter_keys.insert(r.canonical_key);
+    }
+  }
+
+  int best_prio = 0; // 0=None, 1=NormalBlock, 2=NormalAllow, 3=ImportantBlock, 4=ImportantAllow
+  struct RefRewrite {
+    bool important{false};
+    nxdrop::DnsRewriteSpec spec;
+  };
+  struct RefCancel {
+    bool important{false};
+    std::optional<nxdrop::DnsRewriteSpec> spec;
+  };
+  std::vector<RefRewrite> rw_cands;
+  std::vector<RefCancel> rw_cancels;
+
+  for (const auto &r : rules) {
+    if ((r.flags & nxdrop::kRuleFlagBadfilter) != 0U) {
+      continue;
+    }
+    if (!badfilter_keys.empty() && badfilter_keys.contains(ref_canonical_key(r))) {
+      continue;
+    }
+    if (r.list_idx < scopes.size() && !scopes[r.list_idx].matches(query.client, wday, minute_of_day)) {
+      continue;
+    }
+
+    bool name_matched = false;
+    if (r.kind == nxdrop::RuleKind::ExactDomain) {
+      name_matched = (norm_qname == r.pattern);
+    } else if (r.kind == nxdrop::RuleKind::PureDomain) {
+      name_matched = suffix_matches(norm_qname, r.pattern);
+    } else {
+      const std::string rx = (r.kind == nxdrop::RuleKind::Pattern) ? ref_pattern_to_regex(r.pattern) : r.pattern;
+      auto compiled = nxdrop::Pcre2Pattern::compile(rx, true, false);
+      if (!compiled.has_value()) {
+        continue;
+      }
+      name_matched = compiled->matches(norm_qname);
+    }
+    if (!name_matched) {
+      continue;
+    }
+    if (!r.modifiers.empty() && !ref_modifiers_match(r.modifiers, query, norm_qname)) {
+      continue;
+    }
+
+    const bool is_exc = (r.flags & nxdrop::kRuleFlagException) != 0U;
+    const bool is_imp = (r.flags & nxdrop::kRuleFlagImportant) != 0U;
+    if ((r.flags & nxdrop::kRuleFlagHasRewrite) != 0U) {
+      if (is_exc) {
+        rw_cancels.push_back(RefCancel{.important = is_imp, .spec = r.modifiers.dnsrewrite});
+      } else if (r.modifiers.dnsrewrite.has_value()) {
+        rw_cands.push_back(RefRewrite{.important = is_imp, .spec = *r.modifiers.dnsrewrite});
+      }
+      continue;
+    }
+    const int prio = is_imp ? (is_exc ? 4 : 3) : (is_exc ? 2 : 1);
+    best_prio = std::max(best_prio, prio);
+  }
+
+  if (!rw_cands.empty() && best_prio != 4) {
+    std::vector<RefRewrite> surviving;
+    bool has_imp_surviving = false;
+    for (const auto &c : rw_cands) {
+      if (!c.important && (best_prio == 2 || best_prio == 3)) {
+        continue;
+      }
+      bool cancelled = false;
+      for (const auto &cancel : rw_cancels) {
+        if (c.important && !cancel.important) {
+          continue;
+        }
+        if (!cancel.spec.has_value() || *cancel.spec == c.spec) {
+          cancelled = true;
+          break;
+        }
+      }
+      if (!cancelled) {
+        has_imp_surviving = has_imp_surviving || c.important;
+        surviving.push_back(c);
+      }
+    }
+    if (!surviving.empty()) {
+      OracleResult out{.action = nxdrop::MatchAction::Rewrite, .rewrites = {}};
+      for (const auto &c : surviving) {
+        if (has_imp_surviving && !c.important) {
+          continue;
+        }
+        if (std::ranges::find(out.rewrites, c.spec) == out.rewrites.end()) {
+          out.rewrites.push_back(c.spec);
+        }
+      }
+      return out;
+    }
+  }
+
+  OracleResult out{};
+  out.action = (best_prio == 1 || best_prio == 3) ? nxdrop::MatchAction::Block : nxdrop::MatchAction::Allow;
+  return out;
+}
+
+bool rewrite_sets_equal(const nxdrop::MatchResult &actual, const OracleResult &oracle) {
+  std::vector<nxdrop::DnsRewriteSpec> actual_specs;
+  if (actual.rewrite.has_value()) {
+    actual_specs.push_back(*actual.rewrite);
+  }
+  actual_specs.insert(actual_specs.end(), actual.extra_rewrites.begin(), actual.extra_rewrites.end());
+  if (actual_specs.size() != oracle.rewrites.size()) {
+    return false;
+  }
+  for (const auto &spec : oracle.rewrites) {
+    if (std::ranges::find(actual_specs, spec) == actual_specs.end()) {
+      return false;
+    }
+  }
+  return true;
 }
 
 } // namespace
@@ -40,25 +324,75 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t *data, std::size_t size
   (void)nxdrop::CidrPrefix::parse(query_text);
   nxdrop::ClientRegistry registry;
   registry.load_dhcp_leases(list_text);
+  nxdrop::ClientDefinition static_client{};
+  static_client.name = "fuzz-client";
+  static_client.ips = {*nxdrop::IpAddr::parse("192.168.1.10")};
+  static_client.tags = ((data[0] & 1U) != 0U) ? std::vector<std::string>{"kids"} : std::vector<std::string>{"adult"};
+  registry.add_client(std::move(static_client));
   static const nxdrop::IpAddr kClientIp = *nxdrop::IpAddr::parse("192.168.1.10");
   const nxdrop::ClientContext client = registry.resolve(kClientIp);
 
-  // 2. Fuzz AdGuard DNS rule parser + 3-tier compiler + PCRE2 JIT matcher.
+  // 2. Parse rules across global (list 0), scoped (list 1, list 2), and >=64 fallback (list 65).
+  constexpr std::array<std::uint16_t, 4> kListIds{0, 1, 2, 65};
+  std::vector<nxdrop::ParsedRule> all_parsed;
   nxdrop::RuleCompiler compiler;
-  compiler.add_list(list_text, 0);
+
+  std::vector<nxdrop::ListScope> scopes(66);
+  scopes[1].tags = {"kids"};
+  scopes[2].tags = {"adult"};
+  static const std::array<std::string, 1> kWeekdays{"weekdays"};
+  if (auto win = nxdrop::parse_service_schedule_window(kWeekdays, "08:00", "20:00"); win.has_value()) {
+    scopes[65].schedule_windows.push_back(*win);
+  }
+  compiler.set_list_scope(1, scopes[1]);
+  compiler.set_list_scope(2, scopes[2]);
+  compiler.set_list_scope(65, scopes[65]);
+
+  // Distribute parsed lines across the 4 lists deterministically so ListScope bitmask & >=64 fallback are exercised.
+  std::size_t line_start = 0;
+  std::size_t line_idx = 0;
+  while (line_start < list_text.size() && line_idx < 256U) {
+    const std::size_t nl = list_text.find('\n', line_start);
+    const std::size_t line_end = (nl == std::string_view::npos) ? list_text.size() : nl;
+    const std::string_view line = list_text.substr(line_start, line_end - line_start);
+    const std::uint16_t list_id = kListIds[line_idx % kListIds.size()];
+    auto parsed = nxdrop::parse_rule_line(line, list_id, static_cast<std::uint64_t>(line_start));
+    for (auto &rule : parsed) {
+      compiler.add_rule(rule);
+      all_parsed.push_back(std::move(rule));
+    }
+    if (nl == std::string_view::npos) {
+      break;
+    }
+    line_start = nl + 1U;
+    ++line_idx;
+  }
+
   const auto snapshot = compiler.build(1);
   if (snapshot == nullptr) {
     fail_invariant("snapshot_nonnull", "RuleCompiler::build returned nullptr");
   }
 
+  // Deterministic timestamp toggled between inside/outside the list-65 schedule window.
+  const std::int64_t now_epoch = ((data[0] & 2U) != 0U) ? 1700050000 : 1700100000;
   const nxdrop::MatchQuery q{
       .qname = query_text,
       .qtype = static_cast<std::uint16_t>((data[0] % 32U) + 1U),
       .client = &client,
+      .now_epoch_secs = now_epoch,
   };
   const nxdrop::MatchResult res = snapshot->match(q);
   if (res.action == nxdrop::MatchAction::Rewrite && !res.rewrite.has_value()) {
     fail_invariant("rewrite_payload", "MatchAction::Rewrite returned without DnsRewriteSpec");
+  }
+
+  // Differential oracle check: 3-tier RuleSnapshot must match naive linear evaluation on action and rewrite set.
+  const OracleResult oracle = evaluate_reference(all_parsed, scopes, q);
+  if (res.action != oracle.action) {
+    fail_invariant("differential_action", "RuleSnapshot::match action diverged from linear reference oracle");
+  }
+  if (res.action == nxdrop::MatchAction::Rewrite && !rewrite_sets_equal(res, oracle)) {
+    fail_invariant("differential_rewrites", "RuleSnapshot::match rewrite set diverged from linear reference oracle");
   }
 
   // 3. Fuzz BinaryFuse8 zero-false-negative invariant on keys derived from input bytes.

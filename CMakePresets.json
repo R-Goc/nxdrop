@@ -51,6 +51,16 @@
       }
     },
     {
+      "name": "TSan",
+      "displayName": "TSan",
+      "description": "ThreadSanitizer build (RelWithDebInfo + -fsanitize=thread)",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "NXDROP_ENABLE_TSAN": "ON"
+      }
+    },
+    {
       "name": "Tracy",
       "displayName": "Tracy",
       "description": "RelWithDebInfo build with Tracy profiler and heap tracking",
@@ -92,6 +102,11 @@
       "name": "Sanitizers",
       "displayName": "Sanitizers",
       "configurePreset": "Sanitizers"
+    },
+    {
+      "name": "TSan",
+      "displayName": "TSan",
+      "configurePreset": "TSan"
     },
     {
       "name": "Tracy",

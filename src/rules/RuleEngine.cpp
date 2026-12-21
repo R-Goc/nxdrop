@@ -375,7 +375,7 @@ std::string pattern_to_regex(std::string_view pattern) {
     } else if (c == '^') {
       rx += "(?:[^a-z0-9_.%-]|$)";
     } else if (c == '.' || c == '+' || c == '?' || c == '(' || c == ')' || c == '[' || c == ']' || c == '{' ||
-               c == '}' || c == '\\' || c == '$') {
+               c == '}' || c == '\\' || c == '$' || c == '|') {
       rx.push_back('\\');
       rx.push_back(c);
     } else {
