@@ -31,10 +31,12 @@ Multi-arch (`amd64` and `arm64`) OCI images are published to GitHub Container Re
 - Alpine 3.23 (musl): `ghcr.io/r-goc/nxdrop:latest`, `ghcr.io/r-goc/nxdrop:alpine`, `ghcr.io/r-goc/nxdrop:<tag>`, `ghcr.io/r-goc/nxdrop:<tag>-alpine`
 - Ubuntu 26.04 (glibc): `ghcr.io/r-goc/nxdrop:ubuntu`, `ghcr.io/r-goc/nxdrop:<tag>-ubuntu`
 
+Before publishing port `8080`, set `admin.listen = "0.0.0.0:8080"` in your mounted `config.toml` and configure admin authentication (`admin.auth_token` or `admin.auth_username` with an Argon2id `admin.auth_password_hash` from `nxdrop --hash-password`). The example config binds `127.0.0.1:8080`, and `nxdrop` rejects non-loopback `admin.listen` addresses without authentication.
+
 ```bash
 docker run --rm -d \
   --name nxdrop \
-  -p 53:53/udp -p 53:53/tcp -p 8080:8080/tcp \
+  -p 53:53/udp -p 53:53/tcp -p 127.0.0.1:8080:8080/tcp \
   -v /path/to/config.toml:/etc/nxdrop/config.toml:ro \
   -v nxdrop-data:/var/lib/nxdrop \
   ghcr.io/r-goc/nxdrop:latest
