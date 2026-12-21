@@ -50,9 +50,7 @@ public:
   [[nodiscard]] void *allocate(std::size_t size) {
     const std::size_t aligned_size = align_up_min(size);
     if (std::cmp_greater_equal(end_ - cur_, aligned_size)) [[likely]] {
-      std::byte *ptr = cur_;
-      cur_ += aligned_size;
-      return ptr;
+      return std::exchange(cur_, cur_ + aligned_size);
     }
     return allocate_slow(aligned_size, kMinAlign);
   }
@@ -84,8 +82,7 @@ public:
 
   template <typename T, typename... Args> [[nodiscard]] T *create(Args &&...args) {
     static_assert(std::is_trivially_destructible_v<T>, "BumpArena only manages trivially destructible types");
-    void *mem = allocate(sizeof(T), alignof(T));
-    return ::new (mem) T(std::forward<Args>(args)...);
+    return ::new (allocate(sizeof(T), alignof(T))) T(std::forward<Args>(args)...);
   }
 
   [[nodiscard]] std::string_view copy_string(std::string_view sv) {

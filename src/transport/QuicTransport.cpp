@@ -17,6 +17,7 @@
 #include <string>
 #include <string_view>
 #include <sys/socket.h>
+#include <transport/Ngtcp2Compat.hpp>
 #include <unistd.h>
 #include <vector>
 
@@ -225,7 +226,7 @@ void send_quic_close_best_effort(const QuicClientBase &base) noexcept {
   int wait_ms = rem_ms > 0 ? static_cast<int>(rem_ms) : 1;
 
   const ngtcp2_tstamp now_ns = quic_now_ns();
-  const ngtcp2_tstamp expiry = ngtcp2_conn_get_expiry2(base.conn);
+  const ngtcp2_tstamp expiry = detail::quic_conn_expiry(base.conn);
   if (expiry <= now_ns) {
     if (ngtcp2_conn_handle_expiry(base.conn, now_ns) != 0) {
       return std::unexpected(Error{.code = ErrorCode::IoError, .sys_errno = 0, .message = "QUIC expiry failed"});

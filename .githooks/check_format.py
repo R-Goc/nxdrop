@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Pre-commit clang-format check on staged C/C++ files under src/ and tests/."""
+"""clang-format check on staged or full-repo C/C++ files under src/, tests/, and verification/."""
 
 from __future__ import annotations
 
+import argparse
 import os
 import shutil
 import subprocess
@@ -10,9 +11,27 @@ import sys
 from pathlib import Path
 
 CPP_EXTENSIONS = {".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx"}
+CHECK_DIRS = ("src", "tests", "verification")
 
 
-def find_clang_format() -> str | None:
+def find_clang_format(explicit: str | None = None) -> str | None:
+    if explicit:
+        exe = shutil.which(explicit)
+        if exe:
+            return exe
+        if Path(explicit).is_file():
+            return explicit
+        return None
+
+    env_exe = os.environ.get("CLANG_FORMAT")
+    if env_exe:
+        exe = shutil.which(env_exe)
+        if exe:
+            return exe
+        if Path(env_exe).is_file():
+            return env_exe
+        return None
+
     exe = shutil.which("clang-format")
     if exe:
         return exe
@@ -43,8 +62,7 @@ def staged_cpp_files(repo_root: Path) -> list[str]:
             "--diff-filter=ACMR",
             "-z",
             "--",
-            "src",
-            "tests",
+            *CHECK_DIRS,
         ],
         cwd=repo_root,
         check=True,
@@ -60,7 +78,27 @@ def staged_cpp_files(repo_root: Path) -> list[str]:
     return files
 
 
-def check_file(clang_format: str, repo_root: Path, rel_path: str) -> bool:
+def all_cpp_files(repo_root: Path) -> list[str]:
+    files: list[str] = []
+    for root_name in CHECK_DIRS:
+        root = repo_root / root_name
+        if not root.is_dir():
+            continue
+        for path in sorted(root.rglob("*")):
+            if path.is_file() and path.suffix.lower() in CPP_EXTENSIONS:
+                files.append(path.relative_to(repo_root).as_posix())
+    return files
+
+
+def check_file(clang_format: str, repo_root: Path, rel_path: str, from_disk: bool) -> bool:
+    if from_disk:
+        fmt = subprocess.run(
+            [clang_format, "--dry-run", "--Werror", rel_path],
+            cwd=repo_root,
+            capture_output=True,
+        )
+        return fmt.returncode == 0
+
     staged = subprocess.run(
         ["git", "show", f":{rel_path}"],
         cwd=repo_root,
@@ -76,23 +114,41 @@ def check_file(clang_format: str, repo_root: Path, rel_path: str) -> bool:
     return fmt.returncode == 0
 
 
-def main() -> int:
-    repo_root = git_repo_root()
-    files = staged_cpp_files(repo_root)
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--all",
+        action="store_true",
+        help="Check all C/C++ files on disk under src/, tests/, and verification/",
+    )
+    parser.add_argument(
+        "--clang-format",
+        default=None,
+        help="Path or name of clang-format executable (overrides CLANG_FORMAT)",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(sys.argv[1:] if argv is None else argv)
+    repo_root = Path(__file__).resolve().parent.parent if args.all else git_repo_root()
+    files = all_cpp_files(repo_root) if args.all else staged_cpp_files(repo_root)
     if not files:
         return 0
 
-    clang_format = find_clang_format()
+    clang_format = find_clang_format(args.clang_format)
     if not clang_format:
-        print("pre-commit: clang-format not found in PATH", file=sys.stderr)
+        requested = args.clang_format or os.environ.get("CLANG_FORMAT") or "clang-format"
+        print(f"pre-commit: {requested} not found in PATH", file=sys.stderr)
         return 1
 
-    unformatted = [f for f in files if not check_file(clang_format, repo_root, f)]
+    unformatted = [f for f in files if not check_file(clang_format, repo_root, f, args.all)]
     if unformatted:
-        print("pre-commit: clang-format check failed on staged file(s):", file=sys.stderr)
+        label = "file(s)" if args.all else "staged file(s)"
+        print(f"pre-commit: clang-format check failed on {label}:", file=sys.stderr)
         for path in unformatted:
             print(f"  {path}", file=sys.stderr)
-        print(f"Run: clang-format -i {' '.join(unformatted)}", file=sys.stderr)
+        print(f"Run: {clang_format} -i {' '.join(unformatted)}", file=sys.stderr)
         return 1
 
     return 0

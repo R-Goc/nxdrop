@@ -574,9 +574,8 @@ void epoll_drain_multishot_recv(EpollContext *ctx, int fd) {
     const std::uint16_t buf_id = ring.free_ids.back();
     ring.free_ids.pop_back();
     ctx->rx_buf_ids[i] = buf_id;
-    std::byte *dst = ring.storage.data() + (static_cast<std::size_t>(buf_id) * ring.buf_size);
     ring.peers[buf_id].len = sizeof(ring.peers[buf_id].storage);
-    ctx->rx_iovs[i].iov_base = dst;
+    ctx->rx_iovs[i].iov_base = ring.storage.data() + (static_cast<std::size_t>(buf_id) * ring.buf_size);
     ctx->rx_iovs[i].iov_len = ring.buf_size;
     ctx->rx_msgs[i] = mmsghdr{};
     ctx->rx_msgs[i].msg_hdr.msg_name = ring.peers[buf_id].raw();

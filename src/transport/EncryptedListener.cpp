@@ -25,6 +25,7 @@
 #include <system_error>
 #include <thread>
 #include <transport/DnsTransport.hpp>
+#include <transport/Ngtcp2Compat.hpp>
 #include <unistd.h>
 #include <unordered_map>
 #include <vector>
@@ -1378,7 +1379,7 @@ struct EncryptedListener::Impl {
   void handle_quic_expiries() {
     const ngtcp2_tstamp now_ns = NXDROP_TU::quic_now_ns();
     for (const auto &sess : quic_sessions) {
-      if (!sess->closed && ngtcp2_conn_get_expiry2(sess->conn) <= now_ns) {
+      if (!sess->closed && detail::quic_conn_expiry(sess->conn) <= now_ns) {
         if (ngtcp2_conn_handle_expiry(sess->conn, now_ns) != 0) {
           sess->closed = true;
         } else {

@@ -19,6 +19,7 @@
 #include <string>
 #include <string_view>
 #include <sys/socket.h>
+#include <transport/Ngtcp2Compat.hpp>
 #include <unistd.h>
 #include <vector>
 
@@ -641,7 +642,7 @@ void ensure_quic_crypto_init() noexcept {
   std::call_once(init_once, [] {
     (void)std::signal(SIGPIPE, SIG_IGN);
     if (ngtcp2_crypto_ossl_init() == 0) {
-      (void)std::atexit(&ngtcp2_crypto_ossl_free);
+      detail::register_quic_crypto_cleanup();
     }
   });
 }
