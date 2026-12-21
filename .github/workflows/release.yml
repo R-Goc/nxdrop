@@ -17,10 +17,10 @@ on:
         type: boolean
         default: true
       fuzz_time:
-        description: LibFuzzer duration per target in seconds (0 to skip on dry runs, default 300)
+        description: LibFuzzer duration per target in seconds (0 to skip on dry runs, default 900)
         required: false
         type: string
-        default: '300'
+        default: '900'
 
 permissions: {}
 
@@ -73,9 +73,9 @@ jobs:
           if [[ "$EVENT_NAME" == "push" ]]; then
             tag="$REF_NAME"
             publish="true"
-            fuzz_time="300"
+            fuzz_time="900"
           else
-            fuzz_time="${INPUT_FUZZ_TIME:-300}"
+            fuzz_time="${INPUT_FUZZ_TIME:-900}"
             if [[ ! "$fuzz_time" =~ ^[0-9]+$ ]] || (( fuzz_time > 3600 )); then
               echo "::error::fuzz_time must be an integer between 0 and 3600 (got: ${fuzz_time})" >&2
               exit 1
