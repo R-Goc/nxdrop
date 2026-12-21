@@ -1,4 +1,4 @@
-foreach(fuzzer IN ITEMS fuzz_dns_hotpath fuzz_rule_engine fuzz_list_fetcher)
+foreach(fuzzer IN ITEMS fuzz_dns_hotpath fuzz_rule_engine fuzz_list_fetcher fuzz_transport_and_stats)
     add_executable(${fuzzer} ${fuzzer}.cpp)
     target_link_libraries(${fuzzer} PRIVATE nxdrop_core)
     target_compile_options(${fuzzer} PRIVATE -Wall -Wextra -Werror)

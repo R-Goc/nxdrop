@@ -30,6 +30,7 @@ TARGETS: dict[str, FuzzTarget] = {
     "dns": FuzzTarget("dns", "fuzz_dns_hotpath", "corpus_dns", "dns.dict"),
     "rules": FuzzTarget("rules", "fuzz_rule_engine", "corpus_rules", "rules.dict"),
     "fetcher": FuzzTarget("fetcher", "fuzz_list_fetcher", "corpus_fetcher", "fetcher.dict"),
+    "transport": FuzzTarget("transport", "fuzz_transport_and_stats", "corpus_transport", "transport_stats.dict"),
 }
 
 
@@ -92,6 +93,25 @@ def ensure_seed_corpora() -> None:
         )
         (fetch_dir / "chunk_overflow.bin").write_bytes(b"\x01ffffffffffffffff\r\nabc\r\n0\r\n\r\n")
 
+    transport_dir = BUILD_DIR / TARGETS["transport"].corpus
+    if not any(transport_dir.iterdir()):
+        # Mode 0: valid NXSTAT01 binary stats payload (24 buckets + 3 small maps).
+        buckets = b"".join(struct.pack("<qQQQQQ", 472222 + i, i, 0, 0, 0, i * 10) for i in range(24))
+        key = b"example.com"
+        one_map = struct.pack("<IH", 1, len(key)) + key + struct.pack("<Q", 42)
+        empty_map = struct.pack("<I", 0)
+        stats_blob = b"NXSTAT01" + struct.pack("<II", 1, 24) + buckets + one_map + empty_map + empty_map
+        (transport_dir / "stats_valid.bin").write_bytes(b"\x00\x02" + stats_blob)
+        # Mode 1: HTTP/2 client connection preface + empty SETTINGS frame.
+        h2_preface = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" + b"\x00\x00\x00\x04\x00\x00\x00\x00\x00"
+        (transport_dir / "doh_srv_h2.bin").write_bytes(b"\x01" + h2_preface)
+        # Mode 2: HTTP/2 server SETTINGS + HEADERS frame on stream 1.
+        (transport_dir / "doh_cli_h2.bin").write_bytes(b"\x02\x12\x34\x00\x00\x00\x04\x00\x00\x00\x00\x00")
+        # Mode 3: ALPN wire list + 2-byte length-prefixed DNS query.
+        (transport_dir / "alpn_and_frame.bin").write_bytes(b"\x03\x03\x02h2\x03dot\x03doq")
+        # Mode 4: Upstream URL.
+        (transport_dir / "upstream_url.bin").write_bytes(b"\x04https://[2606:4700:4700::1111]:443/dns-query")
+
 
 def build_targets(selected: list[FuzzTarget]) -> None:
     if not (BUILD_DIR / "build.ninja").exists():
@@ -130,7 +150,7 @@ def parse_args() -> argparse.Namespace:
         "target",
         nargs="?",
         default="all",
-        choices=["all", "dns", "rules", "fetcher", "build-only"],
+        choices=["all", "dns", "rules", "fetcher", "transport", "build-only"],
         help="Fuzzer target to build and run (default: all)",
     )
     parser.add_argument("--runs", type=int, default=int(os.environ.get("NXDROP_FUZZ_RUNS", "200000")))
