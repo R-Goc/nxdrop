@@ -73,3 +73,4 @@ nxdrop [--config <path>] [--validate-config] [--check-backend] [--hash-password 
 
 - Example configuration: [packaging/openwrt/files/config.toml.example](packaging/openwrt/files/config.toml.example)
 - Design & internals: [ARCHITECTURE.md](ARCHITECTURE.md)
+- Performance benchmarks: [BENCHMARKS.md](BENCHMARKS.md)
