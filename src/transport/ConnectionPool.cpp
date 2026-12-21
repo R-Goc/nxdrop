@@ -38,6 +38,7 @@ namespace NXDROP_TU {
 using Clock = std::chrono::steady_clock;
 
 constexpr std::size_t kMaxDnsMessageSize = 65535;
+constexpr std::size_t kMaxDoqFrameSize = 2 + kMaxDnsMessageSize;
 constexpr std::size_t kMaxQuicUdpPayload = 1452;
 
 struct SslCtxDeleter {
@@ -667,6 +668,10 @@ int pool_doh_data_cb(nghttp2_session * /*session*/, std::uint8_t /*flags*/, std:
                      const std::uint8_t *data, std::size_t len, void *user_data) {
   auto *st = static_cast<DohPoolState *>(user_data);
   if (stream_id == st->stream_id && len > 0) {
+    if (len > kMaxDnsMessageSize || st->response_body.size() > kMaxDnsMessageSize - len) {
+      st->response_body.clear();
+      return NGHTTP2_ERR_CALLBACK_FAILURE;
+    }
     const auto *ptr = reinterpret_cast<const std::byte *>(data);
     st->response_body.insert(st->response_body.end(), ptr, ptr + len);
   }
@@ -1193,6 +1198,12 @@ int pool_doq_recv_stream_cb(ngtcp2_conn *conn, std::uint32_t flags, std::int64_t
     return 0;
   }
   if (datalen > 0) {
+    if (datalen > kMaxDoqFrameSize || st->recv_buf.size() > kMaxDoqFrameSize - datalen) {
+      st->recv_buf.clear();
+      st->base.closed = true;
+      st->base.done = true;
+      return NGTCP2_ERR_CALLBACK_FAILURE;
+    }
     const auto *ptr = reinterpret_cast<const std::byte *>(data);
     st->recv_buf.insert(st->recv_buf.end(), ptr, ptr + datalen);
     ngtcp2_conn_extend_max_stream_offset(conn, stream_id, datalen);
@@ -1317,16 +1328,11 @@ int pool_doq_recv_stream_cb(ngtcp2_conn *conn, std::uint32_t flags, std::int64_t
   // Flush ACKs so server can advance flow control.
   [[maybe_unused]] const auto ack_st = doq_flush_packets(conn);
 
-  if (conn.recv_buf.size() < 2 + kDnsHeaderSize) {
-    return std::unexpected(Error{.code = ErrorCode::IoError, .sys_errno = 0, .message = "truncated DoQ response"});
-  }
-  const std::size_t resp_len = (static_cast<std::size_t>(std::to_integer<std::uint8_t>(conn.recv_buf[0])) << 8U) |
-                               static_cast<std::size_t>(std::to_integer<std::uint8_t>(conn.recv_buf[1]));
-  if (conn.recv_buf.size() < 2 + resp_len) {
+  const auto frame = detail::extract_length_prefixed_dns_frame(conn.recv_buf, kMaxDnsMessageSize);
+  if (!frame || frame->size() < kDnsHeaderSize) {
     return std::unexpected(Error{.code = ErrorCode::IoError, .sys_errno = 0, .message = "incomplete DoQ frame"});
   }
-  std::vector<std::byte> resp(conn.recv_buf.begin() + 2,
-                              conn.recv_buf.begin() + 2 + static_cast<std::ptrdiff_t>(resp_len));
+  std::vector<std::byte> resp(frame->begin(), frame->end());
   return validate_dns_response(std::move(resp), expected_id);
 }
 
@@ -1366,6 +1372,12 @@ int pool_h3_recv_data_cb(nghttp3_conn * /*conn*/, std::int64_t stream_id, const 
                          void *user_data, void * /*stream_user_data*/) {
   auto *st = static_cast<PooledDoh3Conn *>(user_data);
   if (stream_id == st->req_stream_id && datalen > 0) {
+    if (datalen > kMaxDnsMessageSize || st->response_body.size() > kMaxDnsMessageSize - datalen) {
+      st->response_body.clear();
+      st->base.closed = true;
+      st->base.done = true;
+      return NGHTTP3_ERR_CALLBACK_FAILURE;
+    }
     const auto *ptr = reinterpret_cast<const std::byte *>(data);
     st->response_body.insert(st->response_body.end(), ptr, ptr + datalen);
   }
@@ -1971,5 +1983,64 @@ ConnectionPoolStats ConnectionPool::stats() const noexcept {
       .reconnect_retries = impl_->reconnect_retries.load(std::memory_order_relaxed),
   };
 }
+
+namespace detail {
+
+Result<std::vector<std::byte>> fuzz_doh_client_wire(std::span<const std::byte> h2_wire, std::uint16_t expected_id) {
+  auto state = std::make_unique<NXDROP_TU::DohPoolState>();
+  nghttp2_session_callbacks *cbs = nullptr;
+  if (nghttp2_session_callbacks_new(&cbs) != 0) {
+    return std::unexpected(Error{.code = ErrorCode::Internal, .sys_errno = 0, .message = "nghttp2_callbacks failed"});
+  }
+  nghttp2_session_callbacks_set_on_header_callback(cbs, &NXDROP_TU::pool_doh_header_cb);
+  nghttp2_session_callbacks_set_on_data_chunk_recv_callback(cbs, &NXDROP_TU::pool_doh_data_cb);
+  nghttp2_session_callbacks_set_on_stream_close_callback(cbs, &NXDROP_TU::pool_doh_stream_close_cb);
+  nghttp2_session_callbacks_set_on_frame_recv_callback(cbs, &NXDROP_TU::pool_doh_frame_recv_cb);
+
+  nghttp2_session *raw_sess = nullptr;
+  const int rc = nghttp2_session_client_new(&raw_sess, cbs, state.get());
+  nghttp2_session_callbacks_del(cbs);
+  if (rc != 0 || raw_sess == nullptr) {
+    return std::unexpected(Error{.code = ErrorCode::Internal, .sys_errno = 0, .message = "nghttp2_client_new failed"});
+  }
+  const NXDROP_TU::Nghttp2SessionPtr session(raw_sess);
+  (void)nghttp2_submit_settings(session.get(), NGHTTP2_FLAG_NONE, nullptr, 0);
+
+  const std::array<std::byte, 12> dummy_query{};
+  state->query = dummy_query;
+  state->query_offset = 0;
+  const std::array<nghttp2_nv, 4> hdrs = {
+      NXDROP_TU::make_h2_nv(":method", "POST"),
+      NXDROP_TU::make_h2_nv(":scheme", "https"),
+      NXDROP_TU::make_h2_nv(":authority", "fuzz.local"),
+      NXDROP_TU::make_h2_nv(":path", "/dns-query"),
+  };
+  nghttp2_data_provider2 dp{};
+  dp.source.ptr = state.get();
+  dp.read_callback = &NXDROP_TU::pool_doh_body_read_cb;
+  state->stream_id = nghttp2_submit_request2(session.get(), nullptr, hdrs.data(), hdrs.size(), &dp, nullptr);
+  if (state->stream_id < 0) {
+    return std::unexpected(Error{.code = ErrorCode::Internal, .sys_errno = 0, .message = "nghttp2 submit failed"});
+  }
+
+  // Drain client preface + request frames into memory so stream state is open.
+  while (nghttp2_session_want_write(session.get()) != 0) {
+    const std::uint8_t *chunk = nullptr;
+    if (nghttp2_session_mem_send2(session.get(), &chunk) <= 0) {
+      break;
+    }
+  }
+
+  const auto *ptr = reinterpret_cast<const std::uint8_t *>(h2_wire.data());
+  if (nghttp2_session_mem_recv2(session.get(), ptr, h2_wire.size()) < 0) {
+    return std::unexpected(Error{.code = ErrorCode::IoError, .sys_errno = 0, .message = "malformed DoH H2 wire"});
+  }
+  if (state->status_code != 200 || state->response_body.empty()) {
+    return std::unexpected(Error{.code = ErrorCode::IoError, .sys_errno = 0, .message = "incomplete DoH H2 response"});
+  }
+  return NXDROP_TU::validate_dns_response(std::move(state->response_body), expected_id);
+}
+
+} // namespace detail
 
 } // namespace nxdrop

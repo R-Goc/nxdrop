@@ -3182,6 +3182,34 @@ TEST_CASE("StatsCollector evicts in batches on mixed hot and cold workloads", "[
   CHECK(wsnap.buckets.back().queries == (28 * 5) + 100);
 }
 
+TEST_CASE("StatsCollector::load_from_bytes rejects corrupt headers, overflow hours, and truncated maps",
+          "[obs][stats]") {
+  nxdrop::StatsCollector src(16, 2);
+  const std::int64_t now_ms = std::int64_t{1700000000} * 1000;
+  src.record(0, now_ms, "good.example", "192.0.2.1", nxdrop::MatchAction::Allow, nxdrop::CacheLookupStatus::Hit, 42);
+  src.record(1, now_ms, "bad.example", "192.0.2.2", nxdrop::MatchAction::Block, nxdrop::CacheLookupStatus::Miss, 15);
+
+  const std::string valid = src.serialize_to_bytes();
+  nxdrop::StatsCollector dst(16, 4);
+  REQUIRE(dst.load_from_bytes(valid).has_value());
+  CHECK(dst.snapshot(24, 16, now_ms).buckets == src.snapshot(24, 16, now_ms).buckets);
+
+  // Truncated payload must fail.
+  CHECK(!dst.load_from_bytes(std::string_view(valid).substr(0, valid.size() - 1)).has_value());
+
+  // Out-of-range bucket_epoch_hour (would overflow hour * kHourMs) must fail.
+  std::string overflow_hour = valid;
+  const std::int64_t huge_hour = std::numeric_limits<std::int64_t>::max();
+  std::memcpy(overflow_hour.data() + 16, &huge_hour, sizeof(huge_hour));
+  CHECK(!dst.load_from_bytes(overflow_hour).has_value());
+
+  // Negative bucket_epoch_hour must fail.
+  std::string neg_hour = valid;
+  const std::int64_t bad_neg = -1;
+  std::memcpy(neg_hour.data() + 16, &bad_neg, sizeof(bad_neg));
+  CHECK(!dst.load_from_bytes(neg_hour).has_value());
+}
+
 TEST_CASE("AdminServer serves authenticated GET /api/stats/timeseries", "[admin][stats]") {
   nxdrop::StatsCollector stats;
   const auto now_ms =

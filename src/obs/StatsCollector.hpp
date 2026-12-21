@@ -69,6 +69,8 @@ public:
   [[nodiscard]] std::string format_json(std::size_t hours = kDefaultHours, std::size_t top_n = kDefaultTopN,
                                         std::int64_t now_ms = 0) const;
 
+  [[nodiscard]] std::string serialize_to_bytes() const;
+  [[nodiscard]] Status load_from_bytes(std::string_view buf);
   [[nodiscard]] Status save_to_file(const std::string &path) const;
   [[nodiscard]] Status load_from_file(const std::string &path);
 

@@ -62,4 +62,11 @@ private:
   std::unique_ptr<Impl> impl_;
 };
 
+namespace detail {
+
+[[nodiscard]] bool fuzz_doh_server_wire(std::span<const std::byte> h2_wire, DnsQueryHandlerFn handler,
+                                        void *handler_ctx);
+
+} // namespace detail
+
 } // namespace nxdrop

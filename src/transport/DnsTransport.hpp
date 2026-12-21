@@ -3,7 +3,9 @@
 #include <common/Result.hpp>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
+#include <string_view>
 #include <transport/UpstreamEndpoint.hpp>
 #include <vector>
 
@@ -23,6 +25,12 @@ void ensure_quic_crypto_init() noexcept;
                                                           std::span<const SocketAddr> bootstrap_servers = {});
 
 namespace detail {
+
+[[nodiscard]] std::optional<std::span<const unsigned char>>
+select_alpn_protocol(std::span<const unsigned char> offered_wire, std::string_view target) noexcept;
+
+[[nodiscard]] Result<std::span<const std::byte>>
+extract_length_prefixed_dns_frame(std::span<const std::byte> frame_bytes, std::size_t max_msg_bytes = 65535) noexcept;
 
 [[nodiscard]] Result<std::vector<std::byte>> exchange_doq(const UpstreamEndpoint &endpoint,
                                                           std::span<const std::byte> query_wire,

@@ -47,4 +47,11 @@ private:
   std::unique_ptr<Impl> impl_;
 };
 
+namespace detail {
+
+[[nodiscard]] Result<std::vector<std::byte>> fuzz_doh_client_wire(std::span<const std::byte> h2_wire,
+                                                                  std::uint16_t expected_id);
+
+} // namespace detail
+
 } // namespace nxdrop

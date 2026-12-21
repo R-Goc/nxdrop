@@ -152,24 +152,16 @@ using Nghttp2SessionPtr = std::unique_ptr<nghttp2_session, Nghttp2SessionDeleter
 int alpn_select_cb(SSL * /*ssl*/, const unsigned char **out, unsigned char *outlen, const unsigned char *in,
                    unsigned int inlen, void *arg) { // NOLINT(misc-const-correctness)
   const auto *target = static_cast<const std::string_view *>(arg);
-  if (target == nullptr || target->empty()) {
+  if (target == nullptr) {
     return SSL_TLSEXT_ERR_NOACK;
   }
-  std::size_t pos = 0;
-  while (pos < inlen) {
-    const unsigned char len = in[pos];
-    if (pos + 1 + len > inlen) {
-      break;
-    }
-    const std::string_view offered(reinterpret_cast<const char *>(in + pos + 1), len);
-    if (offered == *target) {
-      *out = in + pos + 1;
-      *outlen = len;
-      return SSL_TLSEXT_ERR_OK;
-    }
-    pos += 1 + len;
+  const auto selected = detail::select_alpn_protocol(std::span<const unsigned char>(in, inlen), *target);
+  if (!selected.has_value()) {
+    return SSL_TLSEXT_ERR_NOACK;
   }
-  return SSL_TLSEXT_ERR_NOACK;
+  *out = selected->data();
+  *outlen = static_cast<unsigned char>(selected->size());
+  return SSL_TLSEXT_ERR_OK;
 }
 
 [[nodiscard]] const std::string_view *alpn_target_for(TransportProto proto) noexcept {
@@ -923,15 +915,19 @@ int srv_quic_recv_stream_data_cb(ngtcp2_conn *conn, std::uint32_t flags, std::in
     ngtcp2_conn_extend_max_offset(conn, datalen);
   }
   if (!sb->handled && sb->rx.size() >= 2) {
-    const std::size_t qlen = (static_cast<std::size_t>(std::to_integer<std::uint8_t>(sb->rx[0])) << 8U) |
-                             static_cast<std::size_t>(std::to_integer<std::uint8_t>(sb->rx[1]));
-    if (sb->rx.size() >= 2 + qlen) {
+    const auto frame = detail::extract_length_prefixed_dns_frame(sb->rx, kMaxDnsMessageSize);
+    if (!frame && frame.error().code == ErrorCode::InvalidArgument) {
+      sb->rx.clear();
       sb->handled = true;
-      const auto query_span = std::span<const std::byte>(sb->rx.data() + 2, qlen);
+      (void)ngtcp2_conn_shutdown_stream(conn, 0, stream_id, 0);
+      return 0;
+    }
+    if (frame.has_value()) {
+      sb->handled = true;
       if (sess->resp_buf.size() < kMaxDnsMessageSize) {
         sess->resp_buf.resize(kMaxDnsMessageSize);
       }
-      if (const auto res = sess->handler(sess->handler_ctx, query_span, sess->remote_addr, sess->resp_buf);
+      if (const auto res = sess->handler(sess->handler_ctx, *frame, sess->remote_addr, sess->resp_buf);
           res && *res > 0 && *res <= kMaxDnsMessageSize) {
         sb->tx.resize(2 + *res);
         sb->tx[0] = static_cast<std::byte>((*res >> 8U) & 0xFFU);
@@ -1483,5 +1479,53 @@ void EncryptedListener::stop() noexcept { impl_->stop_requested.store(true, std:
 const SocketAddr &EncryptedListener::bound_addr() const noexcept { return impl_->bound_addr; }
 
 TransportProto EncryptedListener::proto() const noexcept { return impl_->config.proto; }
+
+namespace detail {
+
+bool fuzz_doh_server_wire(std::span<const std::byte> h2_wire, DnsQueryHandlerFn handler, void *handler_ctx) {
+  if (handler == nullptr) {
+    return false;
+  }
+  NXDROP_TU::DohServerState state{};
+  state.handler = handler;
+  state.handler_ctx = handler_ctx;
+  if (auto peer = SocketAddr::parse("127.0.0.1", 5353); peer.has_value()) {
+    state.peer = *peer;
+  }
+
+  nghttp2_session_callbacks *cbs = nullptr;
+  if (nghttp2_session_callbacks_new(&cbs) != 0) {
+    return false;
+  }
+  nghttp2_session_callbacks_set_on_data_chunk_recv_callback(cbs, &NXDROP_TU::doh_srv_data_cb);
+  nghttp2_session_callbacks_set_on_frame_recv_callback(cbs, &NXDROP_TU::doh_srv_frame_recv_cb);
+  nghttp2_session_callbacks_set_on_stream_close_callback(cbs, &NXDROP_TU::doh_srv_stream_close_cb);
+
+  nghttp2_session *raw_sess = nullptr;
+  const int rc = nghttp2_session_server_new(&raw_sess, cbs, &state);
+  nghttp2_session_callbacks_del(cbs);
+  if (rc != 0 || raw_sess == nullptr) {
+    return false;
+  }
+  const NXDROP_TU::Nghttp2SessionPtr session(raw_sess);
+  const std::array<nghttp2_settings_entry, 1> settings = {
+      nghttp2_settings_entry{.settings_id = NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS,
+                             .value = NXDROP_TU::kH2MaxConcurrentStreams},
+  };
+  (void)nghttp2_submit_settings(session.get(), NGHTTP2_FLAG_NONE, settings.data(), settings.size());
+
+  const auto *ptr = reinterpret_cast<const std::uint8_t *>(h2_wire.data());
+  const nghttp2_ssize consumed = nghttp2_session_mem_recv2(session.get(), ptr, h2_wire.size());
+  std::size_t drain_budget = 64;
+  while (drain_budget-- > 0 && nghttp2_session_want_write(session.get()) != 0) {
+    const std::uint8_t *chunk = nullptr;
+    if (nghttp2_session_mem_send2(session.get(), &chunk) <= 0) {
+      break;
+    }
+  }
+  return consumed >= 0 && state.responded;
+}
+
+} // namespace detail
 
 } // namespace nxdrop

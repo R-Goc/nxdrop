@@ -465,6 +465,10 @@ int doh_on_data_cb(nghttp2_session * /*session*/, std::uint8_t /*flags*/, std::i
                    const std::uint8_t *data, std::size_t len, void *user_data) {
   auto *st = static_cast<DohClientState *>(user_data);
   if (stream_id == st->stream_id && len > 0) {
+    if (len > kMaxDnsMessageSize || st->response_body.size() > kMaxDnsMessageSize - len) {
+      st->response_body.clear();
+      return NGHTTP2_ERR_CALLBACK_FAILURE;
+    }
     const auto *ptr = reinterpret_cast<const std::byte *>(data);
     st->response_body.insert(st->response_body.end(), ptr, ptr + len);
   }
@@ -669,5 +673,46 @@ Result<std::vector<std::byte>> exchange_dns(const UpstreamEndpoint &endpoint, st
   }
   return fn(endpoint, query_wire, expected_id, timeout_ms);
 }
+
+namespace detail {
+
+std::optional<std::span<const unsigned char>> select_alpn_protocol(std::span<const unsigned char> offered_wire,
+                                                                   std::string_view target) noexcept {
+  if (target.empty()) {
+    return std::nullopt;
+  }
+  std::size_t pos = 0;
+  while (pos < offered_wire.size()) {
+    const unsigned char len = offered_wire[pos];
+    if (len == 0U || len > offered_wire.size() - pos - 1U) {
+      break;
+    }
+    const std::string_view offered(reinterpret_cast<const char *>(offered_wire.data() + pos + 1U), len);
+    if (offered == target) {
+      return offered_wire.subspan(pos + 1U, len);
+    }
+    pos += 1U + len;
+  }
+  return std::nullopt;
+}
+
+Result<std::span<const std::byte>> extract_length_prefixed_dns_frame(std::span<const std::byte> frame_bytes,
+                                                                     std::size_t max_msg_bytes) noexcept {
+  if (frame_bytes.size() < 2U) {
+    return std::unexpected(Error{.code = ErrorCode::WouldBlock, .sys_errno = 0, .message = "incomplete length prefix"});
+  }
+  const std::size_t msg_len = (static_cast<std::size_t>(std::to_integer<std::uint8_t>(frame_bytes[0])) << 8U) |
+                              static_cast<std::size_t>(std::to_integer<std::uint8_t>(frame_bytes[1]));
+  if (msg_len == 0U || msg_len > max_msg_bytes) {
+    return std::unexpected(
+        Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "invalid length-prefixed DNS frame size"});
+  }
+  if (frame_bytes.size() - 2U < msg_len) {
+    return std::unexpected(Error{.code = ErrorCode::WouldBlock, .sys_errno = 0, .message = "incomplete DNS frame"});
+  }
+  return frame_bytes.subspan(2U, msg_len);
+}
+
+} // namespace detail
 
 } // namespace nxdrop

@@ -1301,3 +1301,42 @@ TEST_CASE("DnsServer blocks responses whose answer IP matches a rule", "[dns][se
   server->stop();
   srv_thread.join();
 }
+
+TEST_CASE("Transport framing helpers enforce ALPN bounds, length prefixes, and DoH wire safety", "[transport][fuzz]") {
+  const std::array<unsigned char, 10> alpn_list = {3, 'd', 'o', 't', 2, 'h', '2', 3, 'd', 'o'};
+  const auto dot = detail::select_alpn_protocol(alpn_list, "dot");
+  REQUIRE(dot.has_value());
+  if (dot.has_value()) {
+    CHECK(dot->size() == 3);
+  }
+  const auto h2 = detail::select_alpn_protocol(alpn_list, "h2");
+  REQUIRE(h2.has_value());
+  if (h2.has_value()) {
+    CHECK(h2->size() == 2);
+  }
+  // Truncated trailing protocol entry must not over-read.
+  CHECK(!detail::select_alpn_protocol(alpn_list, "doq").has_value());
+
+  // Zero-length, truncated, and oversized length-prefixed frames are rejected.
+  const std::array<std::byte, 4> zero_frame = {std::byte{0}, std::byte{0}, std::byte{1}, std::byte{2}};
+  CHECK(!detail::extract_length_prefixed_dns_frame(zero_frame).has_value());
+  const std::array<std::byte, 4> truncated_frame = {std::byte{0}, std::byte{5}, std::byte{1}, std::byte{2}};
+  CHECK(!detail::extract_length_prefixed_dns_frame(truncated_frame).has_value());
+  const std::array<std::byte, 6> ok_frame = {std::byte{0},    std::byte{3},    std::byte{0xAA},
+                                             std::byte{0xBB}, std::byte{0xCC}, std::byte{0xDD}};
+  const auto extracted = detail::extract_length_prefixed_dns_frame(ok_frame, 16);
+  REQUIRE(extracted.has_value());
+  CHECK(extracted->size() == 3);
+  CHECK(!detail::extract_length_prefixed_dns_frame(ok_frame, 2).has_value());
+
+  // Malformed HTTP/2 bytes fail cleanly in both DoH client and server wire harnesses.
+  const std::array<std::byte, 8> garbage = {std::byte{0xFF}, std::byte{0x00}, std::byte{0x01}, std::byte{0x02},
+                                            std::byte{0x03}, std::byte{0x04}, std::byte{0x05}, std::byte{0x06}};
+  CHECK(!detail::fuzz_doh_client_wire(garbage, 0x1234).has_value());
+  CHECK(!detail::fuzz_doh_server_wire(
+      garbage,
+      [](void *, std::span<const std::byte>, const SocketAddr &, std::span<std::byte>) -> Result<std::size_t> {
+        return std::unexpected(Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "reject"});
+      },
+      nullptr));
+}

@@ -405,78 +405,81 @@ std::string StatsCollector::format_json(std::size_t hours, std::size_t top_n, st
   return out;
 }
 
+std::string StatsCollector::serialize_to_bytes() const {
+  std::string payload;
+  std::vector<std::unique_lock<std::mutex>> locks;
+  locks.reserve(shard_count_);
+  for (std::size_t i = 0; i < shard_count_; ++i) {
+    locks.emplace_back(shards_[i].mu);
+  }
+
+  std::array<HourlyBucket, kMaxHours> merged_buckets{};
+  for (std::size_t slot_idx = 0; slot_idx < kMaxHours; ++slot_idx) {
+    std::int64_t max_hour = 0;
+    for (std::size_t s = 0; s < shard_count_; ++s) {
+      max_hour = std::max(max_hour, shards_[s].buckets[slot_idx].bucket_epoch_hour);
+    }
+    HourlyBucket merged{.bucket_epoch_hour = max_hour};
+    for (std::size_t s = 0; s < shard_count_; ++s) {
+      const HourlyBucket &b = shards_[s].buckets[slot_idx];
+      if (b.bucket_epoch_hour == max_hour) {
+        merged.queries += b.queries;
+        merged.blocked += b.blocked;
+        merged.rewritten += b.rewritten;
+        merged.cache_hits += b.cache_hits;
+        merged.latency_us_sum += b.latency_us_sum;
+      }
+    }
+    merged_buckets[slot_idx] = merged;
+  }
+
+  TopMap merged_queried_storage;
+  TopMap merged_blocked_storage;
+  TopMap merged_clients_storage;
+  const TopMap *out_queried = &shards_[0].top_queried;
+  const TopMap *out_blocked = &shards_[0].top_blocked;
+  const TopMap *out_clients = &shards_[0].top_clients;
+  if (shard_count_ > 1) {
+    for (std::size_t s = 0; s < shard_count_; ++s) {
+      NXDROP_TU::merge_map_into(merged_queried_storage, shards_[s].top_queried);
+      NXDROP_TU::merge_map_into(merged_blocked_storage, shards_[s].top_blocked);
+      NXDROP_TU::merge_map_into(merged_clients_storage, shards_[s].top_clients);
+    }
+    NXDROP_TU::trim_to_top_k(merged_queried_storage, max_keys_);
+    NXDROP_TU::trim_to_top_k(merged_blocked_storage, max_keys_);
+    NXDROP_TU::trim_to_top_k(merged_clients_storage, max_keys_);
+    out_queried = &merged_queried_storage;
+    out_blocked = &merged_blocked_storage;
+    out_clients = &merged_clients_storage;
+  }
+
+  payload.reserve(64 + (kMaxHours * sizeof(HourlyBucket)) +
+                  (out_queried->size() + out_blocked->size() + out_clients->size()) * 32);
+  payload.append(NXDROP_TU::kStatsMagic.data(), NXDROP_TU::kStatsMagic.size());
+  NXDROP_TU::append_pod(payload, NXDROP_TU::kStatsVersion);
+  const auto bucket_count = static_cast<std::uint32_t>(kMaxHours);
+  NXDROP_TU::append_pod(payload, bucket_count);
+  for (const HourlyBucket &b : merged_buckets) {
+    NXDROP_TU::append_pod(payload, b.bucket_epoch_hour);
+    NXDROP_TU::append_pod(payload, b.queries);
+    NXDROP_TU::append_pod(payload, b.blocked);
+    NXDROP_TU::append_pod(payload, b.rewritten);
+    NXDROP_TU::append_pod(payload, b.cache_hits);
+    NXDROP_TU::append_pod(payload, b.latency_us_sum);
+  }
+  NXDROP_TU::append_map(payload, *out_queried);
+  NXDROP_TU::append_map(payload, *out_blocked);
+  NXDROP_TU::append_map(payload, *out_clients);
+  return payload;
+}
+
 Status StatsCollector::save_to_file(const std::string &path) const {
   if (path.empty()) {
     return std::unexpected(
         Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "stats path must not be empty"});
   }
 
-  std::string payload;
-  {
-    std::vector<std::unique_lock<std::mutex>> locks;
-    locks.reserve(shard_count_);
-    for (std::size_t i = 0; i < shard_count_; ++i) {
-      locks.emplace_back(shards_[i].mu);
-    }
-
-    std::array<HourlyBucket, kMaxHours> merged_buckets{};
-    for (std::size_t slot_idx = 0; slot_idx < kMaxHours; ++slot_idx) {
-      std::int64_t max_hour = 0;
-      for (std::size_t s = 0; s < shard_count_; ++s) {
-        max_hour = std::max(max_hour, shards_[s].buckets[slot_idx].bucket_epoch_hour);
-      }
-      HourlyBucket merged{.bucket_epoch_hour = max_hour};
-      for (std::size_t s = 0; s < shard_count_; ++s) {
-        const HourlyBucket &b = shards_[s].buckets[slot_idx];
-        if (b.bucket_epoch_hour == max_hour) {
-          merged.queries += b.queries;
-          merged.blocked += b.blocked;
-          merged.rewritten += b.rewritten;
-          merged.cache_hits += b.cache_hits;
-          merged.latency_us_sum += b.latency_us_sum;
-        }
-      }
-      merged_buckets[slot_idx] = merged;
-    }
-
-    TopMap merged_queried_storage;
-    TopMap merged_blocked_storage;
-    TopMap merged_clients_storage;
-    const TopMap *out_queried = &shards_[0].top_queried;
-    const TopMap *out_blocked = &shards_[0].top_blocked;
-    const TopMap *out_clients = &shards_[0].top_clients;
-    if (shard_count_ > 1) {
-      for (std::size_t s = 0; s < shard_count_; ++s) {
-        NXDROP_TU::merge_map_into(merged_queried_storage, shards_[s].top_queried);
-        NXDROP_TU::merge_map_into(merged_blocked_storage, shards_[s].top_blocked);
-        NXDROP_TU::merge_map_into(merged_clients_storage, shards_[s].top_clients);
-      }
-      NXDROP_TU::trim_to_top_k(merged_queried_storage, max_keys_);
-      NXDROP_TU::trim_to_top_k(merged_blocked_storage, max_keys_);
-      NXDROP_TU::trim_to_top_k(merged_clients_storage, max_keys_);
-      out_queried = &merged_queried_storage;
-      out_blocked = &merged_blocked_storage;
-      out_clients = &merged_clients_storage;
-    }
-
-    payload.reserve(64 + (kMaxHours * sizeof(HourlyBucket)) +
-                    (out_queried->size() + out_blocked->size() + out_clients->size()) * 32);
-    payload.append(NXDROP_TU::kStatsMagic.data(), NXDROP_TU::kStatsMagic.size());
-    NXDROP_TU::append_pod(payload, NXDROP_TU::kStatsVersion);
-    const auto bucket_count = static_cast<std::uint32_t>(kMaxHours);
-    NXDROP_TU::append_pod(payload, bucket_count);
-    for (const HourlyBucket &b : merged_buckets) {
-      NXDROP_TU::append_pod(payload, b.bucket_epoch_hour);
-      NXDROP_TU::append_pod(payload, b.queries);
-      NXDROP_TU::append_pod(payload, b.blocked);
-      NXDROP_TU::append_pod(payload, b.rewritten);
-      NXDROP_TU::append_pod(payload, b.cache_hits);
-      NXDROP_TU::append_pod(payload, b.latency_us_sum);
-    }
-    NXDROP_TU::append_map(payload, *out_queried);
-    NXDROP_TU::append_map(payload, *out_blocked);
-    NXDROP_TU::append_map(payload, *out_clients);
-  }
+  const std::string payload = serialize_to_bytes();
 
   const std::uint64_t seq = NXDROP_TU::g_save_seq.fetch_add(1, std::memory_order_relaxed);
   const std::string tmp_path = path + ".tmp." + std::to_string(::getpid()) + "." + std::to_string(seq);
@@ -508,17 +511,11 @@ Status StatsCollector::save_to_file(const std::string &path) const {
   return {};
 }
 
-Status StatsCollector::load_from_file(const std::string &path) {
-  if (path.empty()) {
+Status StatsCollector::load_from_bytes(std::string_view buf) {
+  if (buf.size() > NXDROP_TU::kMaxStatsFileBytes) {
     return std::unexpected(
-        Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "stats path must not be empty"});
+        Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "stats payload exceeds size limit"});
   }
-  auto raw = read_file_to_string(path, NXDROP_TU::kMaxStatsFileBytes);
-  if (!raw) {
-    return std::unexpected(raw.error());
-  }
-
-  const std::string_view buf(*raw);
   std::size_t offset = 0;
   if (buf.size() < NXDROP_TU::kStatsMagic.size() ||
       std::memcmp(buf.data(), NXDROP_TU::kStatsMagic.data(), NXDROP_TU::kStatsMagic.size()) != 0) {
@@ -535,6 +532,7 @@ Status StatsCollector::load_from_file(const std::string &path) {
         Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "unsupported stats file version/layout"});
   }
 
+  constexpr std::int64_t kMaxValidEpochHour = std::numeric_limits<std::int64_t>::max() / kHourMs;
   std::array<HourlyBucket, kMaxHours> loaded_buckets{};
   for (HourlyBucket &b : loaded_buckets) {
     if (!NXDROP_TU::read_pod(buf, offset, b.bucket_epoch_hour) || !NXDROP_TU::read_pod(buf, offset, b.queries) ||
@@ -542,6 +540,10 @@ Status StatsCollector::load_from_file(const std::string &path) {
         !NXDROP_TU::read_pod(buf, offset, b.cache_hits) || !NXDROP_TU::read_pod(buf, offset, b.latency_us_sum)) {
       return std::unexpected(
           Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "truncated stats file buckets"});
+    }
+    if (b.bucket_epoch_hour < 0 || b.bucket_epoch_hour > kMaxValidEpochHour) {
+      return std::unexpected(
+          Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "out-of-range stats bucket hour"});
     }
   }
 
@@ -571,6 +573,18 @@ Status StatsCollector::load_from_file(const std::string &path) {
     shards_[i].top_clients.clear();
   }
   return {};
+}
+
+Status StatsCollector::load_from_file(const std::string &path) {
+  if (path.empty()) {
+    return std::unexpected(
+        Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "stats path must not be empty"});
+  }
+  auto raw = read_file_to_string(path, NXDROP_TU::kMaxStatsFileBytes);
+  if (!raw) {
+    return std::unexpected(raw.error());
+  }
+  return load_from_bytes(*raw);
 }
 
 } // namespace nxdrop
