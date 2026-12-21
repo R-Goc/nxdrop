@@ -299,6 +299,7 @@ struct RuleSnapshot {
   bool has_tier3_rewrites{false};
   bool has_scoped_lists{false};
   bool has_scheduled_lists{false};
+  bool has_ip_rules{false};
 
   [[nodiscard]] MatchResult match(const MatchQuery &query) const noexcept;
   [[nodiscard]] MatchResult match(std::string_view qname) const noexcept {

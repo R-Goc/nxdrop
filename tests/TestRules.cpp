@@ -1221,3 +1221,52 @@ TEST_CASE("RuleEngine escapes literal mid-pattern pipe characters in wildcard ru
   CHECK(snap->match("google.com").action == MatchAction::Allow);
   CHECK(snap->match("c").action == MatchAction::Allow);
 }
+
+TEST_CASE("RuleSnapshot::has_ip_rules tracks IP, wildcard, and regex rules accurately", "[rules][ip]") {
+  {
+    RuleCompiler compiler;
+    compiler.add_list("||ads.example.com^\n"
+                      "exact.tracker.test\n"
+                      "@@||allow.example.com^\n",
+                      0);
+    const auto snap = compiler.build(1);
+    REQUIRE(snap != nullptr);
+    CHECK_FALSE(snap->has_ip_rules);
+  }
+  {
+    RuleCompiler compiler;
+    compiler.add_list("||93.184.216.34^\n", 0);
+    const auto snap = compiler.build(2);
+    REQUIRE(snap != nullptr);
+    CHECK(snap->has_ip_rules);
+  }
+  {
+    RuleCompiler compiler;
+    compiler.add_list("||2001:db8::1^\n", 0);
+    const auto snap = compiler.build(3);
+    REQUIRE(snap != nullptr);
+    CHECK(snap->has_ip_rules);
+  }
+  {
+    RuleCompiler compiler;
+    compiler.add_list("||*.ads.example.com^\n", 0);
+    const auto snap = compiler.build(4);
+    REQUIRE(snap != nullptr);
+    CHECK(snap->has_ip_rules);
+  }
+  {
+    RuleCompiler compiler;
+    compiler.add_list("/^93\\.184\\.216\\./\n", 0);
+    const auto snap = compiler.build(5);
+    REQUIRE(snap != nullptr);
+    CHECK(snap->has_ip_rules);
+  }
+  {
+    RuleCompiler compiler;
+    compiler.add_list("||216.34^\n", 0);
+    const auto snap = compiler.build(6);
+    REQUIRE(snap != nullptr);
+    CHECK(snap->has_ip_rules);
+    CHECK(snap->match("93.184.216.34").action == MatchAction::Block);
+  }
+}

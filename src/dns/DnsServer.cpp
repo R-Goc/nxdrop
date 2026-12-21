@@ -133,7 +133,7 @@ void record_query_obs(const DnsServerConfig &cfg, std::chrono::steady_clock::tim
                                                                 std::span<const std::byte> wire,
                                                                 const DnsQuestion &question,
                                                                 const ClientContext &client_ctx) {
-  if (snapshot == nullptr) {
+  if (snapshot == nullptr || !snapshot->has_ip_rules) {
     return std::nullopt;
   }
   std::vector<std::string> ips;

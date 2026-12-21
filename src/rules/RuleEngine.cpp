@@ -1326,6 +1326,30 @@ std::shared_ptr<const RuleSnapshot> RuleCompiler::build_and_release(std::uint64_
   return build_impl(generation, jit_enabled_, rules_, modifiers_, list_scopes_, this);
 }
 
+namespace {
+
+[[nodiscard]] bool tier1_pattern_can_match_ip(RuleKind kind, std::string_view pattern) noexcept {
+  if (pattern.empty()) {
+    return false;
+  }
+  if (pattern.contains(':')) {
+    return true;
+  }
+  const auto is_ipv4_char = [](char c) noexcept { return (c >= '0' && c <= '9') || c == '.'; };
+  if (kind == RuleKind::PureDomain) {
+    return std::ranges::all_of(pattern, is_ipv4_char);
+  }
+  return pattern.front() >= '0' && pattern.front() <= '9' && IpAddr::parse(pattern).has_value();
+}
+
+void mark_if_ip_rule(bool &has_ip_rules, RuleKind kind, std::string_view pattern) noexcept {
+  if (!has_ip_rules && tier1_pattern_can_match_ip(kind, pattern)) {
+    has_ip_rules = true;
+  }
+}
+
+} // namespace
+
 std::shared_ptr<const RuleSnapshot> RuleCompiler::build_impl(std::uint64_t generation, bool jit_enabled,
                                                              const std::vector<CompactRule> &rules,
                                                              const std::vector<RuleModifiers> &modifiers,
@@ -1413,6 +1437,7 @@ std::shared_ptr<const RuleSnapshot> RuleCompiler::build_impl(std::uint64_t gener
     }
 
     if (r.kind == RuleKind::ExactDomain || r.kind == RuleKind::PureDomain) {
+      mark_if_ip_rule(snap->has_ip_rules, r.kind, r.pattern);
       const auto t1_flags = static_cast<std::uint16_t>(
           r.flags | (r.kind == RuleKind::ExactDomain ? kTier1FlagExactOnly : std::uint16_t{0}));
       tier1_inputs.push_back(SimpleDomainIndex::EntryInput{
@@ -1482,6 +1507,7 @@ std::shared_ptr<const RuleSnapshot> RuleCompiler::build_impl(std::uint64_t gener
   }
   snap->tier2_shortcuts.build(std::move(tier2_pairs));
   snap->tier2_override_shortcuts.build(std::move(tier2_override_pairs));
+  snap->has_ip_rules = snap->has_ip_rules || !snap->regex_rules.empty();
   snap->tier3_all_prefilter = NXDROP_TU::build_tier3_prefilter(tier3_all_sources, jit_enabled);
   snap->tier3_override_prefilter = NXDROP_TU::build_tier3_prefilter(tier3_override_sources, jit_enabled);
   snap->rule_count = active_rules;

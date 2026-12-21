@@ -1233,3 +1233,71 @@ TEST_CASE("ConnectionPool reuses connected UDP sockets and clears idle sockets",
   CHECK(pool.stats().connections_created == 2);
   CHECK(pool.stats().connections_reused == 2);
 }
+
+TEST_CASE("DnsServer blocks responses whose answer IP matches a rule", "[dns][server][ip]") {
+  const auto lo_zero = SocketAddr::from_ipv4("127.0.0.1", 0);
+  REQUIRE(lo_zero.has_value());
+
+  NXDROP_TU::MockUdpUpstream blocked_ip_up({93, 184, 216, 34});
+  auto resolver_res = create_forwarding_resolver(ForwardingResolverConfig{
+      .upstreams = {blocked_ip_up.addr},
+      .upstream_timeout_ms = 1000,
+      .cache_config = DnsCacheConfig{},
+  });
+  REQUIRE(resolver_res.has_value());
+
+  RuleStore rule_store;
+  RuleCompiler compiler;
+  compiler.add_list("||93.184.216.34^\n", 0);
+  const auto snap = compiler.build(1);
+  REQUIRE(snap->has_ip_rules);
+  rule_store.publish(snap);
+
+  auto server_res = DnsServer::create(
+      DnsServerConfig{
+          .bind_addr = *lo_zero,
+          .reuse_port = true,
+          .block_mode = BlockMode::NullIp,
+          .io_config = IoBackendConfig{.sq_entries = 64, .cq_entries = 128, .prefer_io_uring = false},
+          .async_workers = 2,
+      },
+      *resolver_res, &rule_store);
+  REQUIRE(server_res.has_value());
+  auto server = std::move(*server_res);
+  const SocketAddr server_addr = server->bound_addr();
+
+  std::thread srv_thread([&] { server->run(); });
+
+  const int sock = ::socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+  REQUIRE(sock >= 0);
+
+  const auto send_and_recv = [&](std::uint16_t id) {
+    const auto pkt = NXDROP_TU::make_query(id, "innocent.example.com");
+    REQUIRE(::sendto(sock, pkt.data(), pkt.size(), 0, server_addr.raw(), server_addr.len) ==
+            static_cast<ssize_t>(pkt.size()));
+    pollfd pfd{};
+    pfd.fd = sock;
+    pfd.events = POLLIN;
+    REQUIRE(::poll(&pfd, 1, 1000) == 1);
+    std::array<std::byte, 4096> buf{};
+    const ssize_t n = ::recvfrom(sock, buf.data(), buf.size(), 0, nullptr, nullptr);
+    REQUIRE(std::cmp_greater_equal(n, kDnsHeaderSize + 4));
+    return std::vector<std::byte>(buf.begin(), buf.begin() + n);
+  };
+
+  // First query (cache miss, async worker direct sendto) is blocked by answer IP.
+  const auto r1 = send_and_recv(0xF201);
+  for (std::size_t i = r1.size() - 4; i < r1.size(); ++i) {
+    CHECK(r1[i] == std::byte{0});
+  }
+  // Second query (cache hit fast path) is also blocked by answer IP.
+  const auto r2 = send_and_recv(0xF202);
+  for (std::size_t i = r2.size() - 4; i < r2.size(); ++i) {
+    CHECK(r2[i] == std::byte{0});
+  }
+  CHECK(blocked_ip_up.hits.load() == 1);
+
+  ::close(sock);
+  server->stop();
+  srv_thread.join();
+}

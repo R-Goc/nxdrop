@@ -395,6 +395,22 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t *data, std::size_t size
     fail_invariant("differential_rewrites", "RuleSnapshot::match rewrite set diverged from linear reference oracle");
   }
 
+  // Soundness check for RuleSnapshot::has_ip_rules fast path used by DnsServer::find_blocked_answer_ip.
+  if (!snapshot->has_ip_rules) {
+    const std::string norm_q = normalize_qname(query_text);
+    if (res.action == nxdrop::MatchAction::Block && nxdrop::IpAddr::parse(norm_q).has_value()) {
+      fail_invariant("has_ip_rules_soundness", "has_ip_rules=false but snapshot blocked an IP literal query");
+    }
+    constexpr std::array<std::string_view, 3> kIpProbes{"93.184.216.34", "2001:db8::1", "::ffff:93.184.216.34"};
+    for (const std::string_view ip_probe : kIpProbes) {
+      nxdrop::MatchQuery ip_q = q;
+      ip_q.qname = ip_probe;
+      if (snapshot->match(ip_q).action == nxdrop::MatchAction::Block) {
+        fail_invariant("has_ip_rules_soundness", "has_ip_rules=false but snapshot blocked a probed answer IP");
+      }
+    }
+  }
+
   // 3. Fuzz BinaryFuse8 zero-false-negative invariant on keys derived from input bytes.
   if (size >= 16) {
     std::vector<std::uint64_t> keys;
