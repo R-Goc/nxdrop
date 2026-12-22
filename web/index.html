@@ -37,6 +37,20 @@
         <button type="button" class="seg-btn active" id="authModePasswordBtn" data-auth-mode="password">Password</button>
         <button type="button" class="seg-btn" id="authModeTokenBtn" data-auth-mode="token">Bearer Token</button>
       </div>
+      <form class="auth-form-col hidden" id="setupAuthForm">
+        <label for="setupUsernameInput">Username</label>
+        <input id="setupUsernameInput" type="text" autocomplete="username" value="admin" placeholder="admin" required>
+        <label for="setupPasswordInput">Password (min 8 characters)</label>
+        <div class="token-row">
+          <input id="setupPasswordInput" type="password" autocomplete="new-password" minlength="8" placeholder="Create password" required>
+          <button type="button" class="btn btn-sec" id="toggleSetupPasswordVisBtn">Show</button>
+        </div>
+        <label for="setupConfirmInput">Confirm Password</label>
+        <input id="setupConfirmInput" type="password" autocomplete="new-password" minlength="8" placeholder="Repeat password" required>
+        <div class="auth-actions">
+          <button type="submit" class="btn btn-pri" id="setupSubmitBtn">Create admin account</button>
+        </div>
+      </form>
       <form class="auth-form-col hidden" id="passwordAuthForm">
         <label for="usernameInput">Username</label>
         <input id="usernameInput" type="text" autocomplete="username" placeholder="admin">
@@ -727,6 +741,25 @@
               <label>Query Log Max Bytes<input id="cfg_admin_qlog_max_bytes" type="number" min="0" placeholder="0 (unlimited)"></label>
               <label>Query Log Retention (days)<input id="cfg_admin_qlog_retention_days" type="number" min="0" max="3650" placeholder="30 (0 = forever)"></label>
               <label>Stats Path<input id="cfg_admin_stats_path" type="text" placeholder="/var/lib/nxdrop/stats.json (optional)"></label>
+            </div>
+            <div class="cfg-password-block">
+              <div class="safe-search-head">
+                <div>
+                  <h3>Admin Password</h3>
+                  <p class="meta-text">Update Web UI login credentials immediately without saving other configuration changes.</p>
+                </div>
+              </div>
+              <form id="cfgPasswordForm">
+                <div class="form-grid">
+                  <label>Username<input id="cfg_pw_username" type="text" autocomplete="username" placeholder="admin" required></label>
+                  <label id="cfgPwCurrentWrap" class="hidden">Current Password<input id="cfg_pw_current" type="password" autocomplete="current-password" placeholder="Current password"></label>
+                  <label>New Password (min 8 chars)<input id="cfg_pw_new" type="password" autocomplete="new-password" minlength="8" placeholder="New password" required></label>
+                  <label>Confirm New Password<input id="cfg_pw_confirm" type="password" autocomplete="new-password" minlength="8" placeholder="Confirm new password" required></label>
+                </div>
+                <div class="auth-actions mt-sm">
+                  <button type="submit" class="btn btn-pri btn-sm" id="cfgUpdatePasswordBtn">Update Password</button>
+                </div>
+              </form>
             </div>
           </fieldset>
         </div>

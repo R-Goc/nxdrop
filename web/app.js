@@ -38,6 +38,7 @@
     tab: 'dashboard',
     auth: 'checking',
     authRequired: false,
+    setupRequired: false,
     passwordAuth: false,
     tokenAuth: false,
     authMode: 'password',
@@ -56,6 +57,7 @@
     cfgLoaded: false,
     cfgRawDirty: false,
     cfgAuthTokenSet: false,
+    cfgPasswordConfigured: false,
     catalog: [],
     services: [],
     blockedServices: [],
@@ -152,10 +154,35 @@
   }
 
   function updateAuthControls() {
-    const showSignOut = state.auth === 'authenticated' && state.authRequired;
+    const showSignOut = state.auth === 'authenticated' && state.authRequired && !state.setupRequired;
     $('signOutBtn').classList.toggle('hidden', !showSignOut);
     $('signOutBtn').title = state.username ? ('Signed in as ' + state.username) : 'Sign out';
-    $('authToggleBtn').classList.toggle('hidden', !state.tokenAuth && state.auth === 'authenticated');
+    $('authToggleBtn').classList.toggle('hidden', state.setupRequired || (!state.tokenAuth && state.auth === 'authenticated'));
+  }
+
+  function showSetupGate(errorMsg = '') {
+    state.auth = 'unauthenticated';
+    state.setupRequired = true;
+    clearInterval(state.protTimer);
+    state.protTimer = null;
+    $('protectionBar').classList.add('hidden');
+    $('mainTabs').classList.add('hidden');
+    $('mainContent').classList.add('hidden');
+    setConnState('warn', 'Setup required', 'Create an admin account to continue');
+    updateAuthControls();
+    $('authTitle').textContent = 'Set up nxdrop admin account';
+    $('authReason').textContent = 'Create an administrator username and password to secure the Web UI.';
+    $('authModeToggle').classList.add('hidden');
+    $('passwordAuthForm').classList.add('hidden');
+    $('authForm').classList.add('hidden');
+    $('setupAuthForm').classList.remove('hidden');
+    setAuthError(errorMsg);
+    $('authGate').classList.remove('hidden');
+    if (document.activeElement !== $('setupUsernameInput') &&
+        document.activeElement !== $('setupPasswordInput') &&
+        document.activeElement !== $('setupConfirmInput')) {
+      $('setupPasswordInput').focus();
+    }
   }
 
   function setAuthMode(mode) {
@@ -171,6 +198,7 @@
     $('authModePasswordBtn').classList.toggle('active', next === 'password');
     $('authModeTokenBtn').classList.toggle('active', next === 'token');
 
+    $('setupAuthForm').classList.add('hidden');
     $('passwordAuthForm').classList.toggle('hidden', next !== 'password');
     $('authForm').classList.toggle('hidden', next !== 'token');
 
@@ -183,6 +211,7 @@
   }
 
   function showAuthGate(errorMsg = '', allowCancel = false) {
+    state.setupRequired = false;
     if (!allowCancel) {
       state.auth = 'unauthenticated';
       clearInterval(state.protTimer);
@@ -193,6 +222,7 @@
       const hint = state.passwordAuth ? 'Sign in to connect' : 'Enter admin.auth_token to connect';
       setConnState('warn', 'Sign in required', hint);
     }
+    $('authTitle').textContent = 'Sign in to nxdrop';
     updateAuthControls();
     setAuthMode(state.passwordAuth ? state.authMode : 'token');
     $('closeAuthBtn').classList.toggle('hidden', !allowCancel);
@@ -210,6 +240,7 @@
 
   function hideAuthGate() {
     $('authGate').classList.add('hidden');
+    $('setupAuthForm').classList.add('hidden');
     setAuthError('');
     $('protectionBar').classList.remove('hidden');
     $('mainTabs').classList.remove('hidden');
@@ -227,9 +258,14 @@
       }
       const status = await res.json();
       state.authRequired = Boolean(status.auth_required);
+      state.setupRequired = Boolean(status.setup_required);
       state.passwordAuth = Boolean(status.password_auth);
       state.tokenAuth = Boolean(status.token_auth);
       state.username = status.username || '';
+      if (state.setupRequired) {
+        showSetupGate('');
+        return false;
+      }
       if (state.passwordAuth) {
         state.authMode = 'password';
       } else {
@@ -253,6 +289,64 @@
       setConnState('err', 'Offline', 'Cannot reach admin server');
       showAuthGate('Cannot reach nxdrop admin server: ' + err.message, false);
       return false;
+    }
+  }
+
+  async function submitInitialSetup(username, password, confirm) {
+    const trimmedUser = String(username || '').trim();
+    const pw = String(password || '');
+    const pwConfirm = String(confirm || '');
+    if (!trimmedUser) {
+      showSetupGate('Username is required.');
+      return false;
+    }
+    if (pw.length < 8) {
+      showSetupGate('Password must be at least 8 characters.');
+      return false;
+    }
+    if (pw !== pwConfirm) {
+      showSetupGate('Passwords do not match.');
+      return false;
+    }
+    const submitBtn = $('setupSubmitBtn');
+    submitBtn.disabled = true;
+    submitBtn.textContent = 'Creating...';
+    setAuthError('');
+    try {
+      const res = await fetch('/api/auth/setup', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: trimmedUser, password: pw })
+      });
+      let data = null;
+      try { data = await res.json(); } catch (_) { data = null; }
+      if (!res.ok) {
+        const msg = (data && data.error) ? data.error : ('Setup failed (HTTP ' + res.status + ')');
+        showSetupGate(msg);
+        return false;
+      }
+      state.setupRequired = false;
+      state.authRequired = true;
+      state.passwordAuth = true;
+      state.authMode = 'password';
+      state.username = (data && data.username) ? data.username : trimmedUser;
+      state.auth = 'authenticated';
+      state.cfgLoaded = false;
+      $('setupPasswordInput').value = '';
+      $('setupConfirmInput').value = '';
+      hideAuthGate();
+      showToast('Admin account created', 'ok');
+      const initialTab = VALID_TABS.has(state.tab) ? state.tab : 'dashboard';
+      setTab(initialTab, false);
+      return true;
+    } catch (err) {
+      setConnState('err', 'Offline', 'Cannot reach admin server');
+      showSetupGate('Cannot reach nxdrop admin server: ' + err.message);
+      return false;
+    } finally {
+      submitBtn.disabled = false;
+      submitBtn.textContent = 'Create admin account';
     }
   }
 
@@ -318,7 +412,14 @@
     const headers = trimmed ? { Authorization: 'Bearer ' + trimmed } : {};
     try {
       const res = await fetch('/api/stats', { headers, credentials: 'same-origin' });
-      if (res.status === 401) {
+      if (res.status === 403 && data && data.setup_required) {
+      showSetupGate('');
+      const err = new Error('Initial admin setup required');
+      err.status = 403;
+      err.data = data;
+      throw err;
+    }
+    if (res.status === 401) {
         state.token = trimmed;
         const msg = userSubmitted
           ? (trimmed
@@ -364,6 +465,13 @@
     const ct = res.headers.get('content-type') || '';
     if (ct.includes('application/json')) {
       try { data = await res.json(); } catch (_) { data = null; }
+    }
+    if (res.status === 403 && data && data.setup_required) {
+      showSetupGate('');
+      const err = new Error('Initial admin setup required');
+      err.status = 403;
+      err.data = data;
+      throw err;
     }
     if (res.status === 401) {
       showAuthGate('Session expired or authentication rejected (HTTP 401). Please sign in again.', false);
@@ -1710,6 +1818,13 @@
     $('cfg_admin_token').value = '';
     $('cfg_admin_auth_username').value = a.auth_username || '';
     $('cfgPasswordAuthHint').textContent = a.auth_password_configured ? '(password configured)' : '(not configured)';
+    state.cfgPasswordConfigured = Boolean(a.auth_password_configured);
+    $('cfg_pw_username').value = a.auth_username || state.username || 'admin';
+    $('cfg_pw_current').value = '';
+    $('cfg_pw_new').value = '';
+    $('cfg_pw_confirm').value = '';
+    $('cfgPwCurrentWrap').classList.toggle('hidden', !state.cfgPasswordConfigured);
+    $('cfg_pw_current').required = state.cfgPasswordConfigured && !state.token;
     $('cfg_admin_tls_cert').value = a.tls_cert || '';
     $('cfg_admin_tls_key').value = a.tls_key || '';
     $('cfg_admin_session_ttl').value = a.session_ttl_secs ?? 86400;
@@ -1917,6 +2032,70 @@
     }
   }
 
+  async function updateAdminPassword() {
+    const username = $('cfg_pw_username').value.trim();
+    const currentPassword = $('cfg_pw_current').value;
+    const newPassword = $('cfg_pw_new').value;
+    const confirmPassword = $('cfg_pw_confirm').value;
+    if (!username) {
+      showToast('Username is required', 'err');
+      return;
+    }
+    if (newPassword.length < 8) {
+      showToast('New password must be at least 8 characters', 'err');
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      showToast('New passwords do not match', 'err');
+      return;
+    }
+    const payload = { username, password: newPassword };
+    if (state.cfgPasswordConfigured) {
+      payload.current_password = currentPassword;
+    }
+    const btn = $('cfgUpdatePasswordBtn');
+    const origText = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = 'Updating...';
+    try {
+      const res = await fetch('/api/auth/password', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: Object.assign(
+          { 'Content-Type': 'application/json' },
+          state.token ? { Authorization: 'Bearer ' + state.token } : {}
+        ),
+        body: JSON.stringify(payload)
+      });
+      let data = null;
+      try { data = await res.json(); } catch (_) { data = null; }
+      if (!res.ok) {
+        const msg = (data && data.error) ? data.error : ('HTTP ' + res.status);
+        showToast('Password update failed: ' + msg, 'err');
+        return;
+      }
+      state.username = (data && data.username) ? data.username : username;
+      state.authRequired = true;
+      state.passwordAuth = true;
+      state.cfgPasswordConfigured = true;
+      $('cfg_admin_auth_username').value = state.username;
+      $('cfgPasswordAuthHint').textContent = '(password configured)';
+      $('cfg_pw_username').value = state.username;
+      $('cfg_pw_current').value = '';
+      $('cfg_pw_new').value = '';
+      $('cfg_pw_confirm').value = '';
+      $('cfgPwCurrentWrap').classList.remove('hidden');
+      $('cfg_pw_current').required = !state.token;
+      updateAuthControls();
+      showToast('Admin password updated', 'ok');
+    } catch (err) {
+      showToast('Password update failed: ' + err.message, 'err');
+    } finally {
+      btn.disabled = false;
+      btn.textContent = origText;
+    }
+  }
+
   async function saveConfig() {
     const toml = currentTomlText();
     try {
@@ -1965,6 +2144,16 @@
 
     $('signOutBtn').addEventListener('click', () => {
       signOut();
+    });
+    $('toggleSetupPasswordVisBtn').addEventListener('click', () => {
+      const inp = $('setupPasswordInput');
+      const showing = inp.type === 'text';
+      inp.type = showing ? 'password' : 'text';
+      $('toggleSetupPasswordVisBtn').textContent = showing ? 'Show' : 'Hide';
+    });
+    $('setupAuthForm').addEventListener('submit', (ev) => {
+      ev.preventDefault();
+      submitInitialSetup($('setupUsernameInput').value, $('setupPasswordInput').value, $('setupConfirmInput').value);
     });
     $('authModePasswordBtn').addEventListener('click', () => setAuthMode('password'));
     $('authModeTokenBtn').addEventListener('click', () => setAuthMode('token'));
@@ -2400,6 +2589,10 @@
     $('addListBtn').addEventListener('click', () => addFilterListRow('', '', ''));
     $('addClientBtn').addEventListener('click', () => addClientRow('', [], [], []));
     $('cfgValidateBtn').addEventListener('click', validateConfig);
+    $('cfgPasswordForm').addEventListener('submit', (ev) => {
+      ev.preventDefault();
+      updateAdminPassword();
+    });
     $('cfgSaveBtn').addEventListener('click', saveConfig);
   }
 
