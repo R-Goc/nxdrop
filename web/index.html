@@ -5,6 +5,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>nxdrop</title>
+<link rel="stylesheet" href="vendor/uplot/uPlot.min.css">
 <link rel="stylesheet" href="styles.css">
 </head>
 <body>
@@ -143,12 +144,20 @@
       <section class="panel">
         <div class="panel-head">
           <div>
-            <h2>24-Hour Queries vs Blocked</h2>
+            <h2 id="tsChartTitle">Queries vs Blocked</h2>
             <span class="meta-text" id="tsSummaryMeta">Last 24 hours</span>
           </div>
-          <div class="legend">
-            <span><i class="dot dot-allow"></i>Queries</span>
-            <span><i class="dot dot-block"></i>Blocked</span>
+          <div class="ts-controls">
+            <div class="seg-toggle ts-range-toggle" role="group" aria-label="Chart time range">
+              <button type="button" class="seg-btn" data-ts-range="1h">1h</button>
+              <button type="button" class="seg-btn" data-ts-range="6h">6h</button>
+              <button type="button" class="seg-btn" data-ts-range="12h">12h</button>
+              <button type="button" class="seg-btn active" data-ts-range="24h">24h</button>
+            </div>
+            <div class="legend">
+              <span><i class="dot dot-allow"></i>Queries</span>
+              <span><i class="dot dot-block"></i>Blocked</span>
+            </div>
           </div>
         </div>
         <div class="chart-wrap" id="timelineWrap">
@@ -259,6 +268,12 @@
             <option value="86400000">Last 24h</option>
             <option value="604800000">Last 7d</option>
           </select>
+          <div class="date-filter-group">
+            <button type="button" class="btn btn-sec btn-sm" id="qlogDatePrev" title="Previous day" aria-label="Previous day">&lsaquo;</button>
+            <input id="qlogDate" type="date" aria-label="Specific date filter">
+            <button type="button" class="btn btn-sec btn-sm" id="qlogDateNext" title="Next day" aria-label="Next day">&rsaquo;</button>
+            <button type="button" class="btn btn-sec btn-sm" id="qlogDateToday" title="Filter to today">Today</button>
+          </div>
           <select id="qlLimit" aria-label="Row limit">
             <option value="50">50 rows</option>
             <option value="100" selected>100 rows</option>
@@ -269,18 +284,30 @@
           <button type="button" class="btn btn-sec" id="qlClearBtn">Clear Filters</button>
           <button type="button" class="btn btn-sec" id="qlPauseBtn">Pause</button>
         </form>
-        <div class="qlog-meta-bar">
+        <div class="qlog-meta-bar" id="qlTopBar">
           <div class="qlog-status">
             <span class="meta-text" id="qlSummary">Showing 0 of 0</span>
             <span class="badge b-proto hidden" id="qlDiskBadge">Includes disk archive</span>
+            <span class="ql-scroll-notice hidden" id="qlScrollNotice">
+              <span>Live paused while scrolling</span>
+              <button type="button" class="btn btn-sec btn-sm" id="qlScrollTopBtn">Top</button>
+            </span>
           </div>
-          <div class="pagination-controls">
-            <button type="button" class="btn btn-sec btn-sm" id="qlPrevBtn" disabled>Prev</button>
-            <button type="button" class="btn btn-sec btn-sm" id="qlNextBtn" disabled>Next</button>
-          </div>
+          <div class="pagination-controls" id="qlTopPagination" aria-label="Query log pagination"></div>
         </div>
-        <div class="tbl-wrap">
-          <table>
+        <div class="tbl-wrap qlog-tbl-wrap">
+          <table class="qlog-table">
+            <colgroup>
+              <col class="qcol-time">
+              <col class="qcol-client">
+              <col class="qcol-domain">
+              <col class="qcol-type">
+              <col class="qcol-action">
+              <col class="qcol-cache">
+              <col class="qcol-latency">
+              <col class="qcol-rule">
+              <col class="qcol-quick">
+            </colgroup>
             <thead>
               <tr>
                 <th>Time</th>
@@ -298,6 +325,13 @@
               <tr><td colspan="9" class="empty-cell">No queries recorded yet.</td></tr>
             </tbody>
           </table>
+        </div>
+        <div class="qlog-meta-bar qlog-bottom-bar" id="qlBottomBar">
+          <div class="qlog-status">
+            <span class="meta-text" id="qlBottomSummary">Showing 0 of 0</span>
+            <span class="badge b-proto hidden" id="qlBottomDiskBadge">Includes disk archive</span>
+          </div>
+          <div class="pagination-controls" id="qlBottomPagination" aria-label="Query log bottom pagination"></div>
         </div>
       </section>
     </section>
@@ -773,6 +807,7 @@
     </section>
   </main>
 </div>
+<script src="vendor/uplot/uPlot.iife.min.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

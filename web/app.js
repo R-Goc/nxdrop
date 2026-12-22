@@ -19,6 +19,15 @@
 
   const VALID_TABS = new Set(['dashboard', 'querylog', 'rules', 'rewrites', 'clients', 'config']);
 
+  const TS_RANGES = {
+    '1h': { hours: 1, granularity: 'minute', label: 'Last 1 hour', stepSecs: 60, tickEverySecs: 600 },
+    '6h': { hours: 6, granularity: 'hour', label: 'Last 6 hours', stepSecs: 3600, tickEverySecs: 3600 },
+    '12h': { hours: 12, granularity: 'hour', label: 'Last 12 hours', stepSecs: 3600, tickEverySecs: 7200 },
+    '24h': { hours: 24, granularity: 'hour', label: 'Last 24 hours', stepSecs: 3600, tickEverySecs: 14400 }
+  };
+
+  const QLOG_MAX_OFFSET = 100000;
+
   const NO_VALUE_REWRITE_TYPES = new Set(['NXDOMAIN', 'NODATA', 'REFUSED']);
   const REWRITE_PLACEHOLDERS = {
     A: '192.168.1.10',
@@ -48,10 +57,6 @@
     protIndefinite: false,
     protUntilClientMs: 0,
     protTimer: null,
-    qlPaused: false,
-    qlOffset: 0,
-    qlTotal: 0,
-    qlHasMore: false,
     cfgMode: 'form',
     cfgWritable: false,
     cfgLoaded: false,
@@ -73,6 +78,37 @@
     clientsData: { clients: [], leases: [] },
     toastTimer: null,
     searchTimer: null
+  };
+
+  const chartState = {
+    range: '24h',
+    plot: null,
+    observer: null,
+    resizeRaf: 0,
+    buckets: [],
+    granularity: 'hour',
+    tooltipEl: null,
+    lastWidth: 0,
+    tsReqSeq: 0,
+    lastFingerprint: ''
+  };
+
+  const qlogState = {
+    timeMode: { kind: 'all' },
+    offset: 0,
+    limit: 100,
+    total: 0,
+    hasMore: false,
+    searchedDisk: false,
+    manualPaused: false,
+    isActivelyScrolling: false,
+    scrolledFromTop: false,
+    pendingRefresh: false,
+    scrollSettleTimer: null,
+    reqSeq: 0,
+    lastFingerprint: '',
+    lastTopBarFp: '',
+    lastBottomBarFp: ''
   };
 
   const $ = (id) => document.getElementById(id);
@@ -130,6 +166,10 @@
     const effectiveDark = theme === 'dark' ||
       (!theme && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
     $('themeToggleBtn').textContent = effectiveDark ? 'Light' : 'Dark';
+    if (chartState.buckets && chartState.buckets.length > 0 && chartState.plot) {
+      chartState.lastFingerprint = '';
+      renderTimeline(chartState.buckets, { granularity: chartState.granularity });
+    }
   }
 
   function toggleTheme() {
@@ -617,124 +657,422 @@
     }
     if (state.auth !== 'authenticated') return;
     refreshProtection();
-    if (target === 'dashboard') refreshDashboard();
-    else if (target === 'querylog') refreshQueryLog();
-    else if (target === 'rules') refreshRules();
+    if (target === 'dashboard') {
+      requestAnimationFrame(() => {
+        const wrap = $('timelineWrap');
+        if (wrap && chartState.plot && wrap.clientWidth > 0 && wrap.clientWidth !== chartState.lastWidth) {
+          chartState.lastWidth = Math.floor(wrap.clientWidth);
+          chartState.plot.setSize({ width: chartState.lastWidth, height: 220 });
+        }
+      });
+      refreshDashboard();
+    } else if (target === 'querylog') {
+      syncQlogDateControls();
+      updateQlScrollNotice();
+      refreshQueryLog();
+    } else if (target === 'rules') refreshRules();
     else if (target === 'rewrites') refreshRewrites();
     else if (target === 'clients') refreshClients();
     else if (target === 'config' && !state.cfgLoaded) loadConfig();
   }
 
   // --- Dashboard ---
-  function formatHourLabel(ms) {
-    if (!ms) return '';
-    const d = new Date(ms);
-    return String(d.getHours()).padStart(2, '0') + ':00';
+  function getTsRangeCfg(rangeKey = chartState.range) {
+    return TS_RANGES[rangeKey] || TS_RANGES['24h'];
   }
 
-  function renderTimeline(buckets) {
+  function tsEndpointUrl(rangeKey = chartState.range) {
+    const cfg = getTsRangeCfg(rangeKey);
+    const params = new URLSearchParams({ hours: String(cfg.hours), top: '10' });
+    if (cfg.granularity === 'minute') {
+      params.set('granularity', 'minute');
+    }
+    return '/api/stats/timeseries?' + params.toString();
+  }
+
+  function readCssColor(varName, fallback) {
+    const val = getComputedStyle(document.documentElement).getPropertyValue(varName).trim();
+    return val || fallback;
+  }
+
+  function colorWithAlpha(color, alpha) {
+    const c = String(color || '').trim();
+    const hex3 = /^#([0-9a-f]{3})$/i.exec(c);
+    if (hex3) {
+      const h = hex3[1];
+      const r = parseInt(h[0] + h[0], 16);
+      const g = parseInt(h[1] + h[1], 16);
+      const b = parseInt(h[2] + h[2], 16);
+      return 'rgba(' + r + ',' + g + ',' + b + ',' + alpha + ')';
+    }
+    const hex6 = /^#([0-9a-f]{6})$/i.exec(c);
+    if (hex6) {
+      const h = hex6[1];
+      const r = parseInt(h.slice(0, 2), 16);
+      const g = parseInt(h.slice(2, 4), 16);
+      const b = parseInt(h.slice(4, 6), 16);
+      return 'rgba(' + r + ',' + g + ',' + b + ',' + alpha + ')';
+    }
+    const rgb = /^rgba?\(([^)]+)\)$/i.exec(c);
+    if (rgb) {
+      const parts = rgb[1].split(',').map((p) => p.trim());
+      if (parts.length >= 3) {
+        return 'rgba(' + parts[0] + ',' + parts[1] + ',' + parts[2] + ',' + alpha + ')';
+      }
+    }
+    return c;
+  }
+
+  function getChartColors() {
+    const accent = readCssColor('--accent', '#0f62fe');
+    const danger = readCssColor('--danger', '#b91c1c');
+    const border = readCssColor('--border', '#dce2e8');
+    const muted = readCssColor('--muted', '#475569');
+    const fg = readCssColor('--fg', '#111827');
+    const surface = readCssColor('--surface', '#ffffff');
+    return {
+      accent,
+      accentFill: colorWithAlpha(accent, 0.42),
+      danger,
+      dangerFill: colorWithAlpha(danger, 0.88),
+      border,
+      grid: colorWithAlpha(border, 0.78),
+      muted,
+      fg,
+      surface,
+      key: accent + '|' + danger + '|' + border + '|' + muted + '|' + fg + '|' + surface
+    };
+  }
+
+  function computeNiceYAxis(rawMax) {
+    const maxVal = Number(rawMax || 0);
+    if (!(maxVal > 0)) {
+      return { max: 10, step: 2 };
+    }
+    const targetIntervals = 4;
+    const rawStep = maxVal / targetIntervals;
+    const mag = Math.pow(10, Math.floor(Math.log10(rawStep)));
+    const norm = rawStep / mag;
+    let mult = 1;
+    if (norm <= 1) mult = 1;
+    else if (norm <= 2) mult = 2;
+    else if (norm <= 5) mult = 5;
+    else mult = 10;
+    const step = Math.max(1, Math.round(mult * mag));
+    const max = Math.max(step, Math.ceil(maxVal / step) * step);
+    return { max, step };
+  }
+
+  function formatYAxisTick(val) {
+    const v = Math.round(Number(val || 0));
+    if (v === 0) return '0';
+    if (v >= 1000000) {
+      return (v / 1000000).toFixed(v % 1000000 === 0 ? 0 : 1).replace(/\.0$/, '') + 'M';
+    }
+    if (v >= 1000) {
+      const k = v / 1000;
+      if (v % 1000 === 0) return String(k) + 'k';
+      return k.toFixed(1).replace(/\.0$/, '') + 'k';
+    }
+    return String(v);
+  }
+
+  function formatLocalHHMM(sec) {
+    if (!sec) return '';
+    const d = new Date(sec * 1000);
+    return String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
+  }
+
+  function formatBucketRangeLabel(sec, granularity) {
+    if (!sec) return '-';
+    const start = new Date(sec * 1000);
+    const stepMs = (granularity === 'minute' ? 60 : 3600) * 1000;
+    const end = new Date(sec * 1000 + stepMs);
+    const dateStr = start.toLocaleDateString([], { month: 'short', day: 'numeric' });
+    const startHm = String(start.getHours()).padStart(2, '0') + ':' + String(start.getMinutes()).padStart(2, '0');
+    const endHm = String(end.getHours()).padStart(2, '0') + ':' + String(end.getMinutes()).padStart(2, '0');
+    return dateStr + ', ' + startHm + '–' + endHm;
+  }
+
+  function computeXTicks(xVals, stepSecs, plotWidth) {
+    if (!xVals.length) return [];
+    if (xVals.length === 1) return [xVals[0]];
+    const rangeCfg = getTsRangeCfg();
+    let every = stepSecs <= 60 ? 600 : rangeCfg.tickEverySecs;
+    if (plotWidth > 0 && plotWidth < 500) every *= 2;
+    else if (plotWidth > 0 && plotWidth < 680 && stepSecs <= 60) every = Math.max(every, 900);
+
+    const maxLabels = plotWidth > 0 ? Math.max(2, Math.floor(plotWidth / 76)) : 7;
+    if (stepSecs > 60 && xVals.length <= maxLabels) {
+      return xVals.slice();
+    }
+
+    const ticks = [];
+    for (let i = 0; i < xVals.length; i++) {
+      const ts = xVals[i];
+      const d = new Date(ts * 1000);
+      if (every < 3600) {
+        const everyMin = Math.max(1, Math.round(every / 60));
+        if (d.getMinutes() % everyMin === 0) ticks.push(ts);
+      } else {
+        const everyHours = Math.max(1, Math.round(every / 3600));
+        if (d.getMinutes() === 0 && d.getHours() % everyHours === 0) ticks.push(ts);
+      }
+    }
+    if (ticks.length < 2) {
+      const count = Math.min(xVals.length, maxLabels);
+      const picked = [];
+      for (let k = 0; k < count; k++) {
+        picked.push(xVals[Math.round((k * (xVals.length - 1)) / (count - 1))]);
+      }
+      return Array.from(new Set(picked));
+    }
+    if (ticks.length > maxLabels) {
+      const stride = Math.ceil(ticks.length / maxLabels);
+      return ticks.filter((_, i) => i % stride === 0 || i === ticks.length - 1);
+    }
+    return ticks;
+  }
+
+  function destroyTimelinePlot() {
+    if (chartState.resizeRaf) {
+      cancelAnimationFrame(chartState.resizeRaf);
+      chartState.resizeRaf = 0;
+    }
+    if (chartState.plot) {
+      chartState.plot.destroy();
+      chartState.plot = null;
+    }
+    chartState.lastWidth = 0;
+    if (chartState.tooltipEl) {
+      chartState.tooltipEl.classList.add('hidden');
+    }
+  }
+
+  function ensureTimelineTooltip(wrap) {
+    if (chartState.tooltipEl && chartState.tooltipEl.parentNode === wrap) {
+      return chartState.tooltipEl;
+    }
+    const tip = document.createElement('div');
+    tip.className = 'chart-tooltip hidden';
+    tip.setAttribute('role', 'status');
+    tip.setAttribute('aria-live', 'polite');
+    wrap.appendChild(tip);
+    chartState.tooltipEl = tip;
+    return tip;
+  }
+
+  function ensureTimelineResizeObserver(wrap) {
+    if (chartState.observer || typeof ResizeObserver === 'undefined') return;
+    chartState.observer = new ResizeObserver(() => {
+      if (chartState.resizeRaf) cancelAnimationFrame(chartState.resizeRaf);
+      chartState.resizeRaf = requestAnimationFrame(() => {
+        chartState.resizeRaf = 0;
+        if (!chartState.plot || !wrap) return;
+        const w = Math.floor(wrap.clientWidth);
+        if (w <= 0 || w === chartState.lastWidth) return;
+        chartState.lastWidth = w;
+        chartState.plot.setSize({ width: w, height: 220 });
+      });
+    });
+    chartState.observer.observe(wrap);
+  }
+
+  function updateTimelineTooltip(u, idx, series, granularity) {
+    const wrap = $('timelineWrap');
+    if (!wrap) return;
+    const tip = ensureTimelineTooltip(wrap);
+    if (idx === null || idx === undefined || idx < 0 || idx >= series.length) {
+      tip.classList.add('hidden');
+      return;
+    }
+    const s = series[idx];
+    const pct = s.queries > 0 ? ((s.blocked / s.queries) * 100).toFixed(1) : '0.0';
+    const latTxt = s.avgLatUs > 0 ? fmtLatencyUs(s.avgLatUs) : '-';
+    tip.innerHTML =
+      '<div class="chart-tooltip-title">' + esc(formatBucketRangeLabel(s.tsSec, granularity)) + '</div>' +
+      '<div class="chart-tooltip-row"><span class="chart-tooltip-label"><i class="dot dot-allow"></i>Queries</span><span class="chart-tooltip-val">' + esc(fmtNum(s.queries)) + '</span></div>' +
+      '<div class="chart-tooltip-row"><span class="chart-tooltip-label"><i class="dot dot-block"></i>Blocked</span><span class="chart-tooltip-val">' + esc(fmtNum(s.blocked)) + ' (' + esc(pct) + '%)</span></div>' +
+      '<div class="chart-tooltip-row"><span class="chart-tooltip-label">Cache hits</span><span class="chart-tooltip-val">' + esc(fmtNum(s.cacheHits)) + '</span></div>' +
+      '<div class="chart-tooltip-row"><span class="chart-tooltip-label">Avg latency</span><span class="chart-tooltip-val">' + esc(latTxt) + '</span></div>';
+    tip.classList.remove('hidden');
+
+    const wrapW = wrap.clientWidth || 0;
+    const tipW = tip.offsetWidth || 190;
+    const cursorX = (u.bbox.left / (window.devicePixelRatio || 1)) + Number(u.cursor.left || 0);
+    let left = cursorX + 14;
+    if (wrapW > 0 && left + tipW + 8 > wrapW) {
+      left = cursorX - tipW - 14;
+    }
+    left = Math.max(8, wrapW > 0 ? Math.min(wrapW - tipW - 8, left) : left);
+    tip.style.left = Math.round(left) + 'px';
+  }
+
+  function renderTimeline(buckets, opts = {}) {
     const wrap = $('timelineWrap');
     const meta = $('tsSummaryMeta');
-    if (!buckets || !buckets.length) {
-      if (meta) meta.textContent = 'Last 24 hours';
+    const title = $('tsChartTitle');
+    const rangeCfg = getTsRangeCfg();
+    const granularity = (opts.granularity === 'minute' || opts.granularity === 'hour')
+      ? opts.granularity
+      : rangeCfg.granularity;
+
+    chartState.buckets = Array.isArray(buckets) ? buckets : [];
+    chartState.granularity = granularity;
+
+    if (title) title.textContent = 'Queries vs Blocked';
+
+    if (!chartState.buckets.length) {
+      destroyTimelinePlot();
+      chartState.lastFingerprint = '';
+      if (meta) meta.textContent = rangeCfg.label;
       wrap.innerHTML = '<div class="empty-state">No query time-series data yet.</div>';
       return;
     }
 
-    const totalQ = buckets.reduce((acc, b) => acc + Number(b.queries !== undefined ? b.queries : (b.total || 0)), 0);
-    const totalB = buckets.reduce((acc, b) => acc + Number(b.blocked || 0), 0);
+    const series = chartState.buckets.map((b) => {
+      const tsMs = Number(b.bucket_ms || b.ts_ms || b.hour_ms || 0);
+      return {
+        tsSec: Math.floor(tsMs / 1000),
+        queries: Number(b.queries !== undefined ? b.queries : (b.total || 0)),
+        blocked: Number(b.blocked || 0),
+        rewritten: Number(b.rewritten || 0),
+        cacheHits: Number(b.cache_hits !== undefined ? b.cache_hits : (b.cached || 0)),
+        avgLatUs: Number(b.avg_latency_us || 0)
+      };
+    }).sort((a, b) => a.tsSec - b.tsSec);
+
+    const totalQ = series.reduce((acc, s) => acc + s.queries, 0);
+    const totalB = series.reduce((acc, s) => acc + s.blocked, 0);
     const blockPct = totalQ > 0 ? ((totalB / totalQ) * 100).toFixed(1) : '0.0';
+    const spanLabel = granularity === 'minute'
+      ? (series.length + 'm')
+      : (series.length + 'h');
     if (meta) {
-      meta.textContent = fmtNum(totalQ) + ' queries · ' + fmtNum(totalB) + ' blocked (' + blockPct + '%) over ' + buckets.length + 'h';
+      meta.textContent = fmtNum(totalQ) + ' queries · ' + fmtNum(totalB) + ' blocked (' + blockPct + '%) over ' + spanLabel;
     }
 
-    const W = 760;
-    const H = 176;
-    const padL = 42;
-    const padR = 12;
-    const padT = 12;
-    const padB = 24;
-    const plotW = W - padL - padR;
-    const plotH = H - padT - padB;
-
-    const series = buckets.map((b) => ({
-      ts: b.hour_ms || b.ts_ms || 0,
-      queries: Number(b.queries !== undefined ? b.queries : (b.total || 0)),
-      blocked: Number(b.blocked || 0),
-      rewritten: Number(b.rewritten || 0),
-      cacheHits: Number(b.cache_hits !== undefined ? b.cache_hits : (b.cached || 0)),
-      avgLatUs: Number(b.avg_latency_us || 0)
-    }));
-
-    const maxVal = Math.max(1, ...series.map((s) => Math.max(s.queries, s.blocked)));
-    const step = plotW / series.length;
-    const barW = Math.max(4, Math.min(20, step * 0.68));
-    const offset = (step - barW) / 2;
-
-    const parts = [];
-    parts.push('<svg class="chart-svg" viewBox="0 0 ' + W + ' ' + H + '" preserveAspectRatio="xMidYMid meet" role="img" aria-label="24-hour Queries vs Blocked chart">');
-    [0, 0.25, 0.5, 0.75, 1].forEach((f) => {
-      const y = (padT + plotH * (1 - f)).toFixed(1);
-      const val = Math.round(maxVal * f);
-      parts.push('<line class="chart-grid" x1="' + padL + '" y1="' + y + '" x2="' + (W - padR) + '" y2="' + y + '"></line>');
-      if (f === 0 || f === 0.5 || f === 1) {
-        parts.push('<text class="chart-axis" x="' + (padL - 6) + '" y="' + (Number(y) + 3) + '" text-anchor="end">' + esc(val) + '</text>');
-      }
-    });
-
-    const qPts = [];
-    const bPts = [];
-
-    const tickIndices = new Set();
-    const tickCount = Math.min(series.length, 6);
-    if (tickCount === 1) {
-      tickIndices.add(0);
-    } else {
-      for (let k = 0; k < tickCount; k++) {
-        tickIndices.add(Math.round((k * (series.length - 1)) / (tickCount - 1)));
-      }
+    if (typeof uPlot === 'undefined') {
+      destroyTimelinePlot();
+      wrap.innerHTML = '<div class="empty-state">Chart library failed to load.</div>';
+      return;
     }
 
-    series.forEach((s, i) => {
-      const cx = padL + i * step + step / 2;
-      const x = (padL + i * step + offset).toFixed(1);
-      const baseBottom = padT + plotH;
+    const colors = getChartColors();
+    let fp = chartState.range + '|' + granularity + '|' + colors.key + '|' + series.length;
+    for (let i = 0; i < series.length; i++) {
+      const s = series[i];
+      fp += ';' + s.tsSec + ',' + s.queries + ',' + s.blocked + ',' + s.cacheHits + ',' + s.avgLatUs;
+    }
 
-      const qH = s.queries > 0 ? Math.max(1.5, (s.queries / maxVal) * plotH) : 0;
-      const bH = s.blocked > 0 ? Math.max(1.5, (s.blocked / maxVal) * plotH) : 0;
-      const qY = baseBottom - qH;
-      const bY = baseBottom - bH;
-
-      qPts.push(cx.toFixed(1) + ',' + qY.toFixed(1));
-      bPts.push(cx.toFixed(1) + ',' + bY.toFixed(1));
-
-      const label = s.ts ? new Date(s.ts).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : ('Hour ' + (i + 1));
-      const latTxt = s.avgLatUs > 0 ? ((s.avgLatUs / 1000).toFixed(2) + ' ms avg') : '-';
-      const tip = label + ' — Queries: ' + s.queries + ', Blocked: ' + s.blocked + ', Cache hits: ' + s.cacheHits + ', Latency: ' + latTxt;
-
-      parts.push('<g><title>' + esc(tip) + '</title>');
-      if (qH > 0) {
-        parts.push('<rect class="bar-allow" x="' + x + '" y="' + qY.toFixed(1) + '" width="' + barW.toFixed(1) + '" height="' + qH.toFixed(1) + '" rx="1.5"></rect>');
+    const width = Math.floor(wrap.clientWidth || wrap.parentElement?.clientWidth || 720);
+    if (chartState.plot && fp === chartState.lastFingerprint) {
+      if (width > 0 && width !== chartState.lastWidth) {
+        chartState.lastWidth = width;
+        chartState.plot.setSize({ width, height: 220 });
       }
-      if (bH > 0) {
-        parts.push('<rect class="bar-block" x="' + x + '" y="' + bY.toFixed(1) + '" width="' + barW.toFixed(1) + '" height="' + bH.toFixed(1) + '" rx="1.5"></rect>');
-      }
-      parts.push('</g>');
+      return;
+    }
 
-      if (tickIndices.has(i)) {
-        const lbl = formatHourLabel(s.ts);
-        if (lbl) {
-          parts.push('<text class="chart-axis" x="' + cx.toFixed(1) + '" y="' + (H - 6) + '" text-anchor="middle">' + esc(lbl) + '</text>');
+    chartState.lastFingerprint = fp;
+
+    let stepSecs = granularity === 'minute' ? 60 : 3600;
+    if (series.length >= 2) {
+      const diff = series[1].tsSec - series[0].tsSec;
+      if (diff > 0) stepSecs = diff;
+    }
+    const minTs = series[0].tsSec;
+    const maxTs = series[series.length - 1].tsSec;
+    const halfStep = stepSecs / 2;
+
+    const maxDataVal = Math.max(0, ...series.map((s) => Math.max(s.queries, s.blocked)));
+    const yAxis = computeNiceYAxis(maxDataVal);
+    const ySplits = [];
+    for (let v = 0; v <= yAxis.max; v += yAxis.step) {
+      ySplits.push(v);
+    }
+    const maxYLabelLen = Math.max(...ySplits.map((v) => formatYAxisTick(v).length), 2);
+    const yAxisSize = Math.max(42, maxYLabelLen * 8 + 14);
+
+    const xVals = series.map((s) => s.tsSec);
+    const qVals = series.map((s) => (s.queries > 0 ? s.queries : null));
+    const bVals = series.map((s) => (s.blocked > 0 ? s.blocked : null));
+
+    const barPaths = uPlot.paths.bars({ size: [0.68, 44], radius: 0.15, align: 0 });
+
+    destroyTimelinePlot();
+    wrap.innerHTML = '';
+
+    const plotW = Math.max(240, width > 0 ? width : 720);
+    const plotOpts = {
+      width: plotW,
+      height: 220,
+      padding: [10, 12, 4, 4],
+      legend: { show: false },
+      cursor: {
+        x: true,
+        y: false,
+        points: { show: false },
+        drag: { x: false, y: false, setScale: false }
+      },
+      scales: {
+        x: {
+          time: false,
+          range: () => [minTs - halfStep, maxTs + halfStep]
+        },
+        y: {
+          range: () => [0, yAxis.max]
         }
+      },
+      axes: [
+        {
+          stroke: colors.muted,
+          font: '11px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
+          grid: { show: false },
+          ticks: { stroke: colors.border, width: 1, size: 4 },
+          splits: (u) => computeXTicks(xVals, stepSecs, u.bbox.width / (window.devicePixelRatio || 1)),
+          values: (_u, splits) => splits.map((v) => formatLocalHHMM(v))
+        },
+        {
+          stroke: colors.muted,
+          size: yAxisSize,
+          font: '11px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
+          grid: { stroke: colors.grid, width: 1, dash: [2, 3] },
+          ticks: { show: false },
+          splits: () => ySplits,
+          values: (_u, splits) => splits.map((v) => formatYAxisTick(v))
+        }
+      ],
+      series: [
+        {},
+        {
+          label: 'Queries',
+          stroke: colors.accent,
+          fill: colors.accentFill,
+          width: 1,
+          points: { show: false },
+          paths: barPaths
+        },
+        {
+          label: 'Blocked',
+          stroke: colors.danger,
+          fill: colors.dangerFill,
+          width: 1,
+          points: { show: false },
+          paths: barPaths
+        }
+      ],
+      hooks: {
+        setCursor: [
+          (u) => updateTimelineTooltip(u, u.cursor.idx, series, granularity)
+        ]
       }
-    });
+    };
 
-    if (series.length > 1) {
-      parts.push('<polyline class="ts-line-queries" points="' + qPts.join(' ') + '"></polyline>');
-      parts.push('<polyline class="ts-line-blocked" points="' + bPts.join(' ') + '"></polyline>');
-    }
-    parts.push('</svg>');
-    wrap.innerHTML = parts.join('');
+    chartState.plot = new uPlot(plotOpts, [xVals, qVals, bVals], wrap);
+    chartState.lastWidth = plotW;
+    ensureTimelineTooltip(wrap);
+    ensureTimelineResizeObserver(wrap);
   }
 
   function renderPctCell(count, total, fillClass) {
@@ -789,12 +1127,38 @@
     }).join('');
   }
 
+  async function refreshTimeseries() {
+    const reqSeq = ++chartState.tsReqSeq;
+    const rangeKey = chartState.range;
+    const rangeCfg = getTsRangeCfg(rangeKey);
+    try {
+      const ts = await apiFetch(tsEndpointUrl(rangeKey));
+      if (reqSeq !== chartState.tsReqSeq) return;
+      const buckets = (ts && Array.isArray(ts.buckets)) ? ts.buckets : [];
+      const granularity = (ts && (ts.granularity === 'minute' || ts.granularity === 'hour'))
+        ? ts.granularity
+        : rangeCfg.granularity;
+      renderTimeline(buckets, { granularity });
+      renderTopDomainTable('topBlockedBody', (ts && ts.top_blocked) || [], 'allow');
+      renderTopDomainTable('topQueriedBody', (ts && ts.top_queried) || [], 'block');
+      renderTopClientsTable((ts && ts.top_clients) || []);
+    } catch (err) {
+      if (reqSeq !== chartState.tsReqSeq) return;
+      if (err.status !== 401) {
+        showToast('Failed to load time-series: ' + err.message, 'err');
+      }
+    }
+  }
+
   async function refreshDashboard() {
+    const tsReqSeq = ++chartState.tsReqSeq;
+    const rangeKey = chartState.range;
+    const rangeCfg = getTsRangeCfg(rangeKey);
     try {
       const [stats, summary, ts] = await Promise.all([
         apiFetch('/api/stats'),
         apiFetch('/api/stats/summary'),
-        apiFetch('/api/stats/timeseries?hours=24&top=10').catch(() => null)
+        apiFetch(tsEndpointUrl(rangeKey)).catch(() => null)
       ]);
 
       const total = Number(stats.queries_total || 0);
@@ -851,11 +1215,16 @@
         '</tr>';
       }).join('') : '<tr><td colspan="6" class="empty-cell">No upstreams reported.</td></tr>';
 
-      const useTs = ts && Array.isArray(ts.buckets) && ts.buckets.length > 0;
-      renderTimeline(useTs ? ts.buckets : (summary.timeline || []));
-      renderTopDomainTable('topBlockedBody', useTs ? (ts.top_blocked || []) : (summary.top_blocked || []), 'allow');
-      renderTopDomainTable('topQueriedBody', useTs ? (ts.top_queried || []) : (summary.top_queried || []), 'block');
-      renderTopClientsTable(useTs ? (ts.top_clients || []) : (summary.top_clients || []));
+      if (tsReqSeq === chartState.tsReqSeq) {
+        const useTs = ts && Array.isArray(ts.buckets) && ts.buckets.length > 0;
+        const granularity = useTs && (ts.granularity === 'minute' || ts.granularity === 'hour')
+          ? ts.granularity
+          : (useTs ? rangeCfg.granularity : 'hour');
+        renderTimeline(useTs ? ts.buckets : (summary.timeline || []), { granularity });
+        renderTopDomainTable('topBlockedBody', useTs ? (ts.top_blocked || []) : (summary.top_blocked || []), 'allow');
+        renderTopDomainTable('topQueriedBody', useTs ? (ts.top_queried || []) : (summary.top_queried || []), 'block');
+        renderTopClientsTable(useTs ? (ts.top_clients || []) : (summary.top_clients || []));
+      }
 
       const qtypes = summary.qtypes || [];
       $('qtypesBody').innerHTML = qtypes.length ? qtypes.map((qt) =>
@@ -871,56 +1240,249 @@
   }
 
   // --- Query Log ---
+  function formatLocalYmd(d) {
+    const y = String(d.getFullYear()).padStart(4, '0');
+    const m = String(d.getMonth() + 1).padStart(2, '0');
+    const day = String(d.getDate()).padStart(2, '0');
+    return y + '-' + m + '-' + day;
+  }
+
+  function localTodayYmd() {
+    return formatLocalYmd(new Date());
+  }
+
+  function parseLocalYmd(ymd) {
+    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(ymd || '').trim());
+    if (!m) return null;
+    const year = Number(m[1]);
+    const month = Number(m[2]);
+    const day = Number(m[3]);
+    const d = new Date(year, month - 1, day, 0, 0, 0, 0);
+    if (d.getFullYear() !== year || d.getMonth() !== month - 1 || d.getDate() !== day) {
+      return null;
+    }
+    return { year, month, day };
+  }
+
+  function localDayBoundsMs(ymd) {
+    const parsed = parseLocalYmd(ymd);
+    if (!parsed) return null;
+    const sinceMs = new Date(parsed.year, parsed.month - 1, parsed.day, 0, 0, 0, 0).getTime();
+    const untilMs = new Date(parsed.year, parsed.month - 1, parsed.day + 1, 0, 0, 0, 0).getTime() - 1;
+    return { sinceMs, untilMs };
+  }
+
+  function shiftLocalYmd(ymd, deltaDays) {
+    const parsed = parseLocalYmd(ymd);
+    if (!parsed) return null;
+    const d = new Date(parsed.year, parsed.month - 1, parsed.day + deltaDays, 0, 0, 0, 0);
+    return formatLocalYmd(d);
+  }
+
+  function isQueryLogLiveEligible() {
+    if (state.tab !== 'querylog' || qlogState.manualPaused || qlogState.offset !== 0) return false;
+    if (qlogState.timeMode.kind === 'day' && qlogState.timeMode.ymd !== localTodayYmd()) return false;
+    return true;
+  }
+
+  function syncQlogDateControls() {
+    const today = localTodayYmd();
+    const dateInput = $('qlogDate');
+    const nextBtn = $('qlogDateNext');
+    if (dateInput) {
+      dateInput.max = today;
+      dateInput.value = qlogState.timeMode.kind === 'day' ? qlogState.timeMode.ymd : '';
+    }
+    if (nextBtn) {
+      nextBtn.disabled = qlogState.timeMode.kind !== 'day' || qlogState.timeMode.ymd >= today;
+    }
+  }
+
+  function updateQlScrollNotice() {
+    const notice = $('qlScrollNotice');
+    if (!notice) return;
+    const show = qlogState.pendingRefresh || (qlogState.scrolledFromTop && isQueryLogLiveEligible());
+    notice.classList.toggle('hidden', !show);
+  }
+
+  function scrollToQueryLogTop(behavior = 'smooth') {
+    const view = $('view-querylog');
+    if (!view) {
+      window.scrollTo({ top: 0, behavior });
+      return;
+    }
+    const top = Math.max(0, view.getBoundingClientRect().top + window.scrollY - 12);
+    window.scrollTo({ top, behavior });
+  }
+
+  function buildPageList(currentPage, maxPage) {
+    if (maxPage <= 1) return [1];
+    const pages = new Set([1, maxPage]);
+    for (let p = currentPage - 2; p <= currentPage + 2; p++) {
+      if (p >= 1 && p <= maxPage) pages.add(p);
+    }
+    const sorted = Array.from(pages).sort((a, b) => a - b);
+    const out = [];
+    for (let i = 0; i < sorted.length; i++) {
+      if (i > 0) {
+        const gap = sorted[i] - sorted[i - 1];
+        if (gap === 2) out.push(sorted[i] - 1);
+        else if (gap > 2) out.push('...');
+      }
+      out.push(sorted[i]);
+    }
+    return out;
+  }
+
+  function renderPaginationBar(summaryId, diskBadgeId, controlsId, fpKey, info) {
+    const summaryEl = $(summaryId);
+    const diskEl = $(diskBadgeId);
+    const controlsEl = $(controlsId);
+    if (summaryEl) summaryEl.textContent = info.summaryText;
+    if (diskEl) diskEl.classList.toggle('hidden', !info.searchedDisk);
+    if (!controlsEl) return;
+
+    const totalPages = Math.max(1, Math.ceil(info.total / info.limit));
+    const maxAccessiblePage = Math.max(1, Math.min(totalPages, Math.ceil(QLOG_MAX_OFFSET / info.limit)));
+    const currentPage = Math.max(1, Math.floor(info.offset / info.limit) + 1);
+    const disablePrev = currentPage <= 1;
+    const disableNext = !info.hasMore || currentPage >= maxAccessiblePage;
+
+    const barFp = currentPage + '|' + maxAccessiblePage + '|' + (disablePrev ? 1 : 0) + '|' + (disableNext ? 1 : 0);
+    if (barFp === qlogState[fpKey]) return;
+
+    const activeEl = document.activeElement;
+    if (activeEl && activeEl.classList && activeEl.classList.contains('ql-jump-input') && controlsEl.contains(activeEl)) {
+      return;
+    }
+
+    qlogState[fpKey] = barFp;
+
+    const items = buildPageList(Math.min(currentPage, maxAccessiblePage), maxAccessiblePage);
+    const parts = [];
+    parts.push('<button type="button" class="btn btn-sec btn-sm ql-page-btn" data-ql-page="1" title="First page" aria-label="First page"' + (disablePrev ? ' disabled' : '') + '>&laquo;</button>');
+    parts.push('<button type="button" class="btn btn-sec btn-sm ql-page-btn" data-ql-page="' + (currentPage - 1) + '" title="Previous page" aria-label="Previous page"' + (disablePrev ? ' disabled' : '') + '>&lsaquo;</button>');
+    items.forEach((item) => {
+      if (item === '...') {
+        parts.push('<span class="ql-page-ellipsis" aria-hidden="true">&hellip;</span>');
+      } else {
+        const isActive = item === currentPage;
+        parts.push('<button type="button" class="btn btn-sec btn-sm ql-page-btn' + (isActive ? ' active' : '') + '" data-ql-page="' + item + '"' + (isActive ? ' aria-current="page"' : '') + '>' + esc(fmtNum(item)) + '</button>');
+      }
+    });
+    parts.push('<button type="button" class="btn btn-sec btn-sm ql-page-btn" data-ql-page="' + (currentPage + 1) + '" title="Next page" aria-label="Next page"' + (disableNext ? ' disabled' : '') + '>&rsaquo;</button>');
+    parts.push('<button type="button" class="btn btn-sec btn-sm ql-page-btn" data-ql-page="' + maxAccessiblePage + '" title="Last page" aria-label="Last page"' + (disableNext ? ' disabled' : '') + '>&raquo;</button>');
+    parts.push(
+      '<form class="ql-jump-form" data-ql-jump-form data-current-page="' + currentPage + '" data-max-page="' + maxAccessiblePage + '">' +
+        '<span>Page</span>' +
+        '<input type="number" min="1" max="' + maxAccessiblePage + '" value="' + currentPage + '" class="ql-jump-input" aria-label="Jump to page">' +
+        '<span>/ ' + esc(fmtNum(maxAccessiblePage)) + '</span>' +
+      '</form>'
+    );
+    controlsEl.innerHTML = parts.join('');
+  }
+
+  function computeQueryLogFingerprint(offset, limit, total, searchedDisk, dateLabel, entries) {
+    let fp = offset + '|' + limit + '|' + total + '|' + (searchedDisk ? 1 : 0) + '|' + dateLabel + '|' + entries.length;
+    for (let i = 0; i < entries.length; i++) {
+      const e = entries[i];
+      fp += '\n' + (e.timestamp_ms || 0) + '\t' + (e.client_ip || '') + '\t' + (e.qname || '') + '\t' +
+        (e.qtype || 0) + '\t' + (e.action || '') + '\t' + (e.cache_status || '') + '\t' +
+        (e.latency_us || 0) + '\t' + (e.rule_text || '');
+    }
+    return fp;
+  }
+
+  function goToQueryLogPage(targetPage, scrollTop = false) {
+    const limit = Math.max(1, Number($('qlLimit').value || qlogState.limit || 100));
+    const totalPages = Math.max(1, Math.ceil(qlogState.total / limit));
+    const maxAccessiblePage = Math.max(1, Math.min(totalPages, Math.ceil(QLOG_MAX_OFFSET / limit)));
+    const page = Math.max(1, Math.min(maxAccessiblePage, Math.floor(Number(targetPage) || 1)));
+    const nextOffset = (page - 1) * limit;
+    qlogState.limit = limit;
+    qlogState.offset = nextOffset;
+    qlogState.pendingRefresh = false;
+    updateQlScrollNotice();
+    if (scrollTop) scrollToQueryLogTop('auto');
+    refreshQueryLog();
+  }
+
   async function refreshQueryLog() {
+    const reqSeq = ++qlogState.reqSeq;
     const limit = Math.max(1, Number($('qlLimit').value || 100));
+    qlogState.limit = limit;
     const params = new URLSearchParams();
     params.set('limit', String(limit));
-    params.set('offset', String(state.qlOffset));
+    params.set('offset', String(qlogState.offset));
     const domain = $('qlogDomain').value.trim();
     const client = $('qlogClient').value.trim();
     const action = $('qlAction').value;
     const cache = $('qlCache').value;
-    const rangeMs = Number($('qlogRange').value || 0);
     if (domain) params.set('domain', domain);
     if (client) params.set('client', client);
     if (action) params.set('action', action);
     if (cache) params.set('cache', cache);
-    if (rangeMs > 0) params.set('since_ms', String(Math.max(1, Date.now() - rangeMs)));
+
+    let dateLabel = '';
+    if (qlogState.timeMode.kind === 'day') {
+      const bounds = localDayBoundsMs(qlogState.timeMode.ymd);
+      if (bounds) {
+        params.set('since_ms', String(bounds.sinceMs));
+        params.set('until_ms', String(bounds.untilMs));
+        dateLabel = qlogState.timeMode.ymd;
+      }
+    } else if (qlogState.timeMode.kind === 'relative' && qlogState.timeMode.ms > 0) {
+      params.set('since_ms', String(Math.max(1, Date.now() - qlogState.timeMode.ms)));
+    }
 
     try {
       const data = await apiFetch('/api/querylog?' + params.toString());
+      if (reqSeq !== qlogState.reqSeq) return;
+
       const entries = Array.isArray(data) ? data : (data && Array.isArray(data.entries) ? data.entries : []);
       const total = Array.isArray(data) ? entries.length : Number((data && data.total) || 0);
       const offset = Array.isArray(data) ? 0 : Number((data && data.offset) || 0);
       const hasMore = Array.isArray(data) ? false : Boolean(data && data.has_more);
       const searchedDisk = Array.isArray(data) ? false : Boolean(data && data.searched_disk);
 
-      state.qlTotal = total;
-      state.qlHasMore = hasMore;
+      qlogState.offset = offset;
+      qlogState.total = total;
+      qlogState.hasMore = hasMore;
+      qlogState.searchedDisk = searchedDisk;
+      qlogState.pendingRefresh = false;
+      updateQlScrollNotice();
 
-      const summaryEl = $('qlSummary');
-      if (entries.length > 0) {
-        summaryEl.textContent = 'Showing ' + fmtNum(offset + 1) + '–' + fmtNum(offset + entries.length) + ' of ' + fmtNum(total);
-      } else {
-        summaryEl.textContent = 'Showing 0 of ' + fmtNum(total);
+      const suffix = dateLabel ? (' · ' + dateLabel) : '';
+      const summaryText = entries.length > 0
+        ? ('Showing ' + fmtNum(offset + 1) + '–' + fmtNum(offset + entries.length) + ' of ' + fmtNum(total) + suffix)
+        : ('Showing 0 of ' + fmtNum(total) + suffix);
+
+      const pageInfo = { offset, limit, total, hasMore, searchedDisk, summaryText };
+      renderPaginationBar('qlSummary', 'qlDiskBadge', 'qlTopPagination', 'lastTopBarFp', pageInfo);
+      renderPaginationBar('qlBottomSummary', 'qlBottomDiskBadge', 'qlBottomPagination', 'lastBottomBarFp', pageInfo);
+
+      const fp = computeQueryLogFingerprint(offset, limit, total, searchedDisk, dateLabel, entries);
+      if (fp === qlogState.lastFingerprint) {
+        return;
       }
-      $('qlDiskBadge').classList.toggle('hidden', !searchedDisk);
-      $('qlPrevBtn').disabled = offset <= 0;
-      $('qlNextBtn').disabled = !hasMore;
+      qlogState.lastFingerprint = fp;
 
       const rows = entries.map((e) => {
         const ts = e.timestamp_ms ? new Date(e.timestamp_ms).toLocaleString() : '-';
         const actCls = e.action === 'block' ? 'b-block' : (e.action === 'rewrite' ? 'b-rewrite' : 'b-allow');
         const cacheCls = e.cache_status === 'hit' ? 'b-hit' : (e.cache_status === 'stale' ? 'b-stale' : 'b-miss');
-        const ruleHtml = e.rule_text ? '<code>' + esc(e.rule_text) + '</code>' : '<span class="meta-text">-</span>';
+        const ruleText = e.rule_text || '';
+        const ruleHtml = ruleText
+          ? '<code title="' + esc(ruleText) + '">' + esc(ruleText) + '</code>'
+          : '<span class="meta-text">-</span>';
         const isBlocked = e.action === 'block';
         const quickRule = isBlocked ? ('@@||' + e.qname + '^') : ('||' + e.qname + '^');
         const quickBtn = '<button type="button" class="btn btn-sm ' + (isBlocked ? 'btn-ok' : 'btn-danger') +
           '" data-quick-rule="' + esc(quickRule) + '">' + (isBlocked ? 'Allow' : 'Block') + '</button>';
         return '<tr>' +
-          '<td>' + esc(ts) + '</td>' +
-          '<td><code>' + esc(e.client_ip) + '</code></td>' +
-          '<td><code>' + esc(e.qname) + '</code></td>' +
+          '<td title="' + esc(ts) + '">' + esc(ts) + '</td>' +
+          '<td title="' + esc(e.client_ip) + '"><code>' + esc(e.client_ip) + '</code></td>' +
+          '<td title="' + esc(e.qname) + '"><code>' + esc(e.qname) + '</code></td>' +
           '<td>' + esc(qtypeLabel(e.qtype)) + '</td>' +
           '<td><span class="badge ' + actCls + '">' + esc(e.action) + '</span></td>' +
           '<td><span class="badge ' + cacheCls + '">' + esc(e.cache_status) + '</span></td>' +
@@ -931,6 +1493,7 @@
       }).join('');
       $('queryLogBody').innerHTML = rows || '<tr><td colspan="9" class="empty-cell">No matching queries.</td></tr>';
     } catch (err) {
+      if (reqSeq !== qlogState.reqSeq) return;
       if (err.status !== 401) {
         showToast('Query log failed: ' + err.message, 'err');
       }
@@ -2328,11 +2891,45 @@
       }
     });
 
+    document.querySelectorAll('.ts-range-toggle [data-ts-range]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const nextRange = btn.dataset.tsRange;
+        if (!TS_RANGES[nextRange] || nextRange === chartState.range) return;
+        chartState.range = nextRange;
+        document.querySelectorAll('.ts-range-toggle [data-ts-range]').forEach((b) => {
+          b.classList.toggle('active', b.dataset.tsRange === nextRange);
+        });
+        const meta = $('tsSummaryMeta');
+        if (meta) meta.textContent = TS_RANGES[nextRange].label + ' · Loading...';
+        if (state.auth === 'authenticated') {
+          refreshTimeseries();
+        }
+      });
+    });
+
     // Query log controls
     const triggerQueryLogSearch = () => {
-      state.qlOffset = 0;
+      qlogState.offset = 0;
+      qlogState.pendingRefresh = false;
+      updateQlScrollNotice();
       refreshQueryLog();
     };
+    const applyQueryLogDay = (rawYmd) => {
+      const today = localTodayYmd();
+      if (!rawYmd) {
+        qlogState.timeMode = { kind: 'all' };
+      } else if (parseLocalYmd(rawYmd)) {
+        const clamped = rawYmd > today ? today : rawYmd;
+        qlogState.timeMode = { kind: 'day', ymd: clamped };
+        $('qlogRange').value = '';
+      } else {
+        return;
+      }
+      syncQlogDateControls();
+      triggerQueryLogSearch();
+    };
+    syncQlogDateControls();
+
     $('qlogFilterForm').addEventListener('submit', (ev) => {
       ev.preventDefault();
       triggerQueryLogSearch();
@@ -2343,8 +2940,31 @@
         state.searchTimer = setTimeout(triggerQueryLogSearch, 250);
       });
     });
-    ['qlAction', 'qlCache', 'qlogRange', 'qlLimit'].forEach((id) => {
+    ['qlAction', 'qlCache', 'qlLimit'].forEach((id) => {
       $(id).addEventListener('change', triggerQueryLogSearch);
+    });
+    $('qlogRange').addEventListener('change', () => {
+      const ms = Number($('qlogRange').value || 0);
+      qlogState.timeMode = ms > 0 ? { kind: 'relative', ms } : { kind: 'all' };
+      syncQlogDateControls();
+      triggerQueryLogSearch();
+    });
+    $('qlogDate').addEventListener('change', () => {
+      applyQueryLogDay($('qlogDate').value);
+    });
+    $('qlogDatePrev').addEventListener('click', () => {
+      const base = qlogState.timeMode.kind === 'day' ? qlogState.timeMode.ymd : localTodayYmd();
+      const prev = shiftLocalYmd(base, -1);
+      if (prev) applyQueryLogDay(prev);
+    });
+    $('qlogDateNext').addEventListener('click', () => {
+      if (qlogState.timeMode.kind !== 'day') return;
+      const today = localTodayYmd();
+      const next = shiftLocalYmd(qlogState.timeMode.ymd, 1);
+      if (next && next <= today) applyQueryLogDay(next);
+    });
+    $('qlogDateToday').addEventListener('click', () => {
+      applyQueryLogDay(localTodayYmd());
     });
     $('qlClearBtn').addEventListener('click', () => {
       $('qlogDomain').value = '';
@@ -2352,23 +2972,80 @@
       $('qlAction').value = '';
       $('qlCache').value = '';
       $('qlogRange').value = '';
+      qlogState.timeMode = { kind: 'all' };
+      syncQlogDateControls();
       triggerQueryLogSearch();
     });
-    $('qlPrevBtn').addEventListener('click', () => {
-      const limit = Math.max(1, Number($('qlLimit').value || 100));
-      state.qlOffset = Math.max(0, state.qlOffset - limit);
-      refreshQueryLog();
-    });
-    $('qlNextBtn').addEventListener('click', () => {
-      if (!state.qlHasMore) return;
-      const limit = Math.max(1, Number($('qlLimit').value || 100));
-      state.qlOffset += limit;
-      refreshQueryLog();
-    });
     $('qlPauseBtn').addEventListener('click', () => {
-      state.qlPaused = !state.qlPaused;
-      $('qlPauseBtn').textContent = state.qlPaused ? 'Resume' : 'Pause';
+      qlogState.manualPaused = !qlogState.manualPaused;
+      $('qlPauseBtn').textContent = qlogState.manualPaused ? 'Resume' : 'Pause';
+      if (qlogState.manualPaused) qlogState.pendingRefresh = false;
+      updateQlScrollNotice();
     });
+    $('qlScrollTopBtn').addEventListener('click', () => {
+      scrollToQueryLogTop();
+    });
+
+    const wirePaginationContainer = (containerId, isBottom) => {
+      const container = $(containerId);
+      if (!container) return;
+      container.addEventListener('click', (ev) => {
+        const btn = ev.target.closest('[data-ql-page]');
+        if (!btn || btn.disabled) return;
+        const page = Number(btn.dataset.qlPage);
+        if (Number.isInteger(page) && page >= 1) {
+          goToQueryLogPage(page, isBottom);
+        }
+      });
+      container.addEventListener('submit', (ev) => {
+        const form = ev.target.closest('[data-ql-jump-form]');
+        if (!form) return;
+        ev.preventDefault();
+        const input = form.querySelector('.ql-jump-input');
+        const page = Number(input && input.value);
+        if (Number.isFinite(page) && page >= 1) {
+          goToQueryLogPage(page, isBottom);
+        }
+      });
+      container.addEventListener('focusout', (ev) => {
+        const input = ev.target.closest('.ql-jump-input');
+        if (!input) return;
+        const form = input.closest('[data-ql-jump-form]');
+        if (!form) return;
+        const curPage = Number(form.dataset.currentPage || 1);
+        const maxPage = Number(form.dataset.maxPage || 1);
+        const parsed = Number(input.value);
+        if (Number.isInteger(parsed) && parsed >= 1 && parsed <= maxPage && parsed !== curPage) {
+          goToQueryLogPage(parsed, isBottom);
+        }
+      });
+    };
+    wirePaginationContainer('qlTopPagination', false);
+    wirePaginationContainer('qlBottomPagination', true);
+
+    const computeScrolledFromTop = () => {
+      if (state.tab !== 'querylog') return false;
+      const view = $('view-querylog');
+      const threshold = view ? (view.getBoundingClientRect().top + window.scrollY + 120) : 120;
+      return window.scrollY > threshold;
+    };
+    window.addEventListener('scroll', () => {
+      if (state.tab !== 'querylog') return;
+      qlogState.scrolledFromTop = computeScrolledFromTop();
+      qlogState.isActivelyScrolling = true;
+      updateQlScrollNotice();
+      clearTimeout(qlogState.scrollSettleTimer);
+      qlogState.scrollSettleTimer = setTimeout(() => {
+        qlogState.isActivelyScrolling = false;
+        qlogState.scrolledFromTop = computeScrolledFromTop();
+        updateQlScrollNotice();
+        if (!qlogState.scrolledFromTop && qlogState.pendingRefresh && isQueryLogLiveEligible()) {
+          qlogState.pendingRefresh = false;
+          updateQlScrollNotice();
+          refreshQueryLog();
+        }
+      }, 500);
+    }, { passive: true });
 
     // Blocked Services & Safe Search controls
     $('servicesGrid').addEventListener('change', (ev) => {
@@ -2620,6 +3297,14 @@
 
   // --- Boot ---
   applyTheme(localStorage.getItem('nxdrop_theme'));
+  if (window.matchMedia) {
+    const darkMq = window.matchMedia('(prefers-color-scheme: dark)');
+    if (typeof darkMq.addEventListener === 'function') {
+      darkMq.addEventListener('change', () => {
+        if (!localStorage.getItem('nxdrop_theme')) applyTheme(null);
+      });
+    }
+  }
   $('tokenInput').value = state.token;
   initEvents();
 
@@ -2631,6 +3316,13 @@
     if (document.hidden || state.auth !== 'authenticated') return;
     refreshProtection();
     if (state.tab === 'dashboard') refreshDashboard();
-    else if (state.tab === 'querylog' && !state.qlPaused && state.qlOffset === 0) refreshQueryLog();
+    else if (state.tab === 'querylog' && isQueryLogLiveEligible()) {
+      if (qlogState.isActivelyScrolling || qlogState.scrolledFromTop) {
+        qlogState.pendingRefresh = true;
+        updateQlScrollNotice();
+      } else {
+        refreshQueryLog();
+      }
+    }
   }, 5000);
 })();
