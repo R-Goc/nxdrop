@@ -5,7 +5,7 @@ list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 
 include(cmake/PlatformToolchain.cmake)
 
-project(nxdrop VERSION 0.1.0 LANGUAGES CXX)
+project(nxdrop VERSION 0.1.1 LANGUAGES CXX)
 
 set(NXDROP_VERSION_STRING "" CACHE STRING "Version string baked into the nxdrop binary; empty uses PROJECT_VERSION")
 if(NXDROP_VERSION_STRING STREQUAL "")
