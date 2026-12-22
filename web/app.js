@@ -59,6 +59,8 @@
     cfgAuthTokenSet: false,
     cfgPasswordConfigured: false,
     catalog: [],
+    catalogCategory: 'all',
+    installedLists: [],
     services: [],
     blockedServices: [],
     serviceSchedules: [],
@@ -975,10 +977,37 @@
       '<span>Status: <span class="pill ' + statusCls + '">' + esc(statusText) + '</span></span>';
   }
 
+  function groupCatalogByCategory(items) {
+    const groups = [];
+    const byCategory = new Map();
+    for (const item of items) {
+      const category = item.category || 'General';
+      let group = byCategory.get(category);
+      if (!group) {
+        group = { category, items: [], installedCount: 0 };
+        byCategory.set(category, group);
+        groups.push(group);
+      }
+      group.items.push(item);
+      if (item.installed) group.installedCount++;
+    }
+    return groups;
+  }
+
   function renderCatalog(catalog, installedLists) {
     const listEl = $('catalogList');
     const starterBtn = $('installStarterBtn');
+    const summaryMeta = $('catalogSummaryMeta');
+    const filterBar = $('catalogFilterBar');
     const items = catalog || [];
+    const installed = installedLists || [];
+    state.installedLists = installed;
+
+    const installedTotal = items.filter((c) => c.installed).length;
+    summaryMeta.textContent = items.length
+      ? (installedTotal + ' installed · ' + items.length + ' sources')
+      : '';
+
     const pendingStarter = items.filter((c) => c.recommended && !c.installed);
     if (pendingStarter.length > 0) {
       starterBtn.textContent = 'Install Recommended Starter (' + pendingStarter.length + ')';
@@ -990,33 +1019,67 @@
     }
 
     if (!items.length) {
+      filterBar.innerHTML = '';
+      filterBar.classList.add('hidden');
       listEl.innerHTML = '<div class="empty-state">No trusted filter list sources available.</div>';
       return;
     }
 
-    const installed = installedLists || [];
-    listEl.innerHTML = items.map((item) => {
-      const matchedList = item.installed
-        ? installed.find((l) => (l.url && l.url === item.url) || l.name === item.id || l.name === item.name)
-        : null;
-      const removeName = (matchedList && matchedList.name) ? matchedList.name : item.id;
-      const badges =
-        '<span class="badge b-category">' + esc(item.category || 'general') + '</span>' +
-        (item.recommended ? '<span class="badge b-recommended">Recommended</span>' : '');
-      const actions = item.installed
-        ? '<span class="badge b-installed">Installed</span>' +
-          '<button type="button" class="btn btn-danger btn-sm" data-del-list="' + esc(removeName) + '">Remove</button>'
-        : '<span></span>' +
-          '<button type="button" class="btn btn-pri btn-sm" data-install-catalog="' + esc(item.id) + '">Install</button>';
-      return '<article class="catalog-card">' +
-        '<div class="catalog-head">' +
-          '<div class="catalog-title">' + esc(item.name) + '</div>' +
-          '<div class="catalog-meta">' + badges + '</div>' +
+    const groups = groupCatalogByCategory(items);
+    if (state.catalogCategory !== 'all' && !groups.some((g) => g.category === state.catalogCategory)) {
+      state.catalogCategory = 'all';
+    }
+
+    const pills = [{ category: 'all', label: 'All', count: items.length }]
+      .concat(groups.map((g) => ({ category: g.category, label: g.category, count: g.items.length })));
+    filterBar.innerHTML = pills.map((p) => {
+      const active = state.catalogCategory === p.category;
+      return '<button type="button" class="catalog-pill' + (active ? ' active' : '') + '"' +
+        ' data-catalog-category="' + esc(p.category) + '"' +
+        ' aria-pressed="' + (active ? 'true' : 'false') + '">' +
+        esc(p.label) + '<span class="catalog-pill-count">' + esc(p.count) + '</span>' +
+      '</button>';
+    }).join('');
+    filterBar.classList.remove('hidden');
+
+    const visibleGroups = state.catalogCategory === 'all'
+      ? groups
+      : groups.filter((g) => g.category === state.catalogCategory);
+
+    listEl.innerHTML = visibleGroups.map((group) => {
+      const countText = group.installedCount > 0
+        ? (group.installedCount + ' / ' + group.items.length + ' installed')
+        : (group.items.length + (group.items.length === 1 ? ' source' : ' sources'));
+      const cardsHtml = group.items.map((item) => {
+        const matchedList = item.installed
+          ? installed.find((l) => (l.url && l.url === item.url) || l.name === item.id || l.name === item.name)
+          : null;
+        const removeName = (matchedList && matchedList.name) ? matchedList.name : item.id;
+        const metaHtml = item.recommended
+          ? '<div class="catalog-meta"><span class="badge b-recommended">Recommended</span></div>'
+          : '';
+        const actions = item.installed
+          ? '<span class="badge b-installed">Installed</span>' +
+            '<button type="button" class="btn btn-danger btn-sm" data-del-list="' + esc(removeName) + '">Remove</button>'
+          : '<span></span>' +
+            '<button type="button" class="btn btn-pri btn-sm" data-install-catalog="' + esc(item.id) + '">Install</button>';
+        return '<article class="catalog-card">' +
+          '<div class="catalog-head">' +
+            '<div class="catalog-title">' + esc(item.name) + '</div>' +
+            metaHtml +
+          '</div>' +
+          '<p class="catalog-desc">' + esc(item.description) + '</p>' +
+          '<span class="catalog-url" title="' + esc(item.url) + '">' + esc(item.url) + '</span>' +
+          '<div class="catalog-actions">' + actions + '</div>' +
+        '</article>';
+      }).join('');
+      return '<section class="catalog-category">' +
+        '<div class="catalog-category-head">' +
+          '<h3>' + esc(group.category) + '</h3>' +
+          '<span class="meta-text">' + esc(countText) + '</span>' +
         '</div>' +
-        '<p class="catalog-desc">' + esc(item.description) + '</p>' +
-        '<span class="catalog-url" title="' + esc(item.url) + '">' + esc(item.url) + '</span>' +
-        '<div class="catalog-actions">' + actions + '</div>' +
-      '</article>';
+        '<div class="catalog-grid">' + cardsHtml + '</div>' +
+      '</section>';
     }).join('');
   }
 
@@ -2298,6 +2361,12 @@
       const delBtn = ev.target.closest('[data-del-rule]');
       if (delBtn) {
         deleteCustomRule(delBtn.dataset.delRule);
+        return;
+      }
+      const catBtn = ev.target.closest('[data-catalog-category]');
+      if (catBtn) {
+        state.catalogCategory = catBtn.dataset.catalogCategory || 'all';
+        renderCatalog(state.catalog, state.installedLists);
         return;
       }
       const installBtn = ev.target.closest('[data-install-catalog]');

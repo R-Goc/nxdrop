@@ -418,10 +418,14 @@
 
       <section class="panel">
         <div class="panel-head">
-          <h2>Trusted Filter List Sources</h2>
+          <div>
+            <h2>Trusted Filter List Sources</h2>
+            <span class="meta-text" id="catalogSummaryMeta"></span>
+          </div>
           <button type="button" class="btn btn-pri btn-sm hidden" id="installStarterBtn">Install Recommended Starter</button>
         </div>
-        <div class="catalog-grid" id="catalogList">
+        <div class="catalog-filter-bar hidden" id="catalogFilterBar" role="group" aria-label="Filter list categories"></div>
+        <div class="catalog-groups" id="catalogList">
           <div class="empty-state">Loading trusted sources...</div>
         </div>
       </section>

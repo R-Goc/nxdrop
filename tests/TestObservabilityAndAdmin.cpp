@@ -38,6 +38,8 @@
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #include <zstd.h>
 
@@ -1303,19 +1305,40 @@ lists_dir = "/var/lib/nxdrop/lists"
   CHECK_FALSE(nxdrop::load_config_from_string("[rules]\nupdate_interval_secs = 2592001\n").has_value());
 
   const auto catalog = nxdrop::trusted_filter_list_catalog();
-  REQUIRE(catalog.size() == 8);
+  REQUIRE(catalog.size() == 26);
   std::size_t recommended_count = 0;
+  std::unordered_set<std::string_view> seen_ids;
+  std::unordered_set<std::string_view> seen_urls;
+  std::unordered_set<std::string_view> finished_categories;
+  std::unordered_map<std::string_view, std::size_t> category_counts;
+  std::string_view prev_category;
   for (const nxdrop::TrustedFilterList &item : catalog) {
     CHECK_FALSE(item.id.empty());
+    CHECK(seen_ids.insert(item.id).second);
     CHECK_FALSE(item.name.empty());
     CHECK_FALSE(item.category.empty());
     CHECK_FALSE(item.description.empty());
     CHECK(item.url.starts_with("https://"));
+    CHECK(seen_urls.insert(item.url).second);
+    if (item.category != prev_category) {
+      if (!prev_category.empty()) {
+        finished_categories.insert(prev_category);
+      }
+      CHECK_FALSE(finished_categories.contains(item.category));
+      prev_category = item.category;
+    }
+    ++category_counts[item.category];
     if (item.recommended) {
       ++recommended_count;
     }
   }
   CHECK(recommended_count == 2);
+  CHECK(category_counts.size() == 5);
+  CHECK(category_counts["General"] == 6);
+  CHECK(category_counts["Security"] == 6);
+  CHECK(category_counts["Privacy & Telemetry"] == 6);
+  CHECK(category_counts["Lightweight"] == 4);
+  CHECK(category_counts["Family & Content"] == 4);
 }
 
 TEST_CASE("AdminServer list catalog, add/remove lists, and ETag-aware check-updates", "[admin][lists][e2e]") {
@@ -1469,6 +1492,11 @@ TEST_CASE("AdminServer list catalog, add/remove lists, and ETag-aware check-upda
   REQUIRE(cat_res != nullptr);
   CHECK(cat_res->status == 200);
   CHECK(cat_res->body.contains(R"("id":"hagezi-multi-normal")"));
+  CHECK(cat_res->body.contains(R"("category":"General")"));
+  CHECK(cat_res->body.contains(R"("category":"Security")"));
+  CHECK(cat_res->body.contains(R"("category":"Privacy & Telemetry")"));
+  CHECK(cat_res->body.contains(R"("category":"Lightweight")"));
+  CHECK(cat_res->body.contains(R"("category":"Family & Content")"));
   CHECK(cat_res->body.contains(R"("installed":false)"));
 
   // 2. POST /api/lists with unknown catalog id -> 400.
@@ -4552,14 +4580,15 @@ TEST_CASE("CLI --init-config creates valid config and env password bootstrap is 
 
 TEST_CASE("Embedded web UI removes duplicate config filter list editor and preserves rich rules.lists on save",
           "[admin][webui][config]") {
-  // 1. Embedded Web UI checks.
   CHECK_FALSE(nxdrop::kWebUiHtml.contains("cfgListsWrap"));
   CHECK_FALSE(nxdrop::kWebUiHtml.contains("addListBtn"));
   CHECK_FALSE(nxdrop::kWebUiHtml.contains("addFilterListRow"));
   CHECK(nxdrop::kWebUiHtml.contains("cfg_rules_update_interval"));
   CHECK(nxdrop::kWebUiHtml.contains("cfg_rules_lists_dir"));
+  CHECK(nxdrop::kWebUiHtml.contains("catalogFilterBar"));
+  CHECK(nxdrop::kWebUiHtml.contains("catalogSummaryMeta"));
+  CHECK(nxdrop::kWebUiHtml.contains("groupCatalogByCategory"));
 
-  // 2. Roundtrip GET /api/config -> PUT /api/config changing update_interval_secs preserves rich rules.lists fields.
   const NXDROP_TU::TempFileGuard cfg_file("preserve_lists_roundtrip.toml");
   const std::string initial_toml = R"([server]
 listen_udp = "127.0.0.1:5353"
