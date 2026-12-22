@@ -69,6 +69,7 @@
     cfgServiceSchedules: [],
     cfgSafeSearchEnabled: false,
     cfgSafeSearchEngines: [],
+    cfgFilterLists: [],
     servicesBusy: false,
     clientsData: { clients: [], leases: [] },
     toastTimer: null,
@@ -1160,16 +1161,32 @@
       renderUpdateSchedule(data);
 
       const lists = data.lists || [];
-      $('filterListsBody').innerHTML = lists.length ? lists.map((l) =>
-        '<tr>' +
-          '<td>' + esc(l.name || '-') + '</td>' +
+      $('filterListsBody').innerHTML = lists.length ? lists.map((l) => {
+        const badges = [];
+        if (l.enabled === false) {
+          badges.push('<span class="badge b-degraded">Disabled</span>');
+        }
+        if (l.whitelist === true) {
+          badges.push('<span class="badge b-allow">Allowlist</span>');
+        }
+        (Array.isArray(l.clients) ? l.clients : []).forEach((c) => {
+          if (c) badges.push('<span class="badge b-category">client: ' + esc(c) + '</span>');
+        });
+        (Array.isArray(l.tags) ? l.tags : []).forEach((t) => {
+          if (t) badges.push('<span class="badge b-category">tag: ' + esc(t) + '</span>');
+        });
+        const nameHtml = badges.length
+          ? '<div class="list-name-cell"><span>' + esc(l.name || '-') + '</span><span class="list-meta-badges">' + badges.join('') + '</span></div>'
+          : esc(l.name || '-');
+        return '<tr>' +
+          '<td>' + nameHtml + '</td>' +
           '<td><code>' + esc(l.path) + '</code></td>' +
           '<td>' + (l.url ? '<code>' + esc(l.url) + '</code>' : '<span class="meta-text">-</span>') + '</td>' +
           '<td class="num">' + (l.name
             ? '<button type="button" class="btn btn-danger btn-sm" data-del-list="' + esc(l.name) + '">Remove</button>'
             : '<span class="meta-text">-</span>') + '</td>' +
-        '</tr>'
-      ).join('') : '<tr><td colspan="4" class="empty-cell">No filter lists configured.</td></tr>';
+        '</tr>';
+      }).join('') : '<tr><td colspan="4" class="empty-cell">No filter lists configured.</td></tr>';
 
       renderCatalog(state.catalog, lists);
 
@@ -1725,16 +1742,20 @@
     ]));
   }
 
-  function addFilterListRow(name = '', path = '', url = '', enabled = true, whitelist = false, clients = [], tags = []) {
-    $('cfgListsWrap').appendChild(makeDynRow([
-      { name: 'name', placeholder: 'Name', value: name },
-      { name: 'path', placeholder: 'Local file path', value: path },
-      { name: 'url', placeholder: 'Source URL (optional)', value: url },
-      { name: 'clients', placeholder: 'Clients (comma-sep)', value: (clients || []).join(', ') },
-      { name: 'tags', placeholder: 'Tags (comma-sep)', value: (tags || []).join(', ') },
-      { name: 'enabled', type: 'checkbox', label: 'Enabled', checked: enabled !== false },
-      { name: 'whitelist', type: 'checkbox', label: 'Allowlist', checked: whitelist === true }
-    ]));
+  function cloneFilterLists(lists) {
+    if (!Array.isArray(lists)) return [];
+    return lists
+      .filter((fl) => fl && typeof fl === 'object')
+      .map((fl) => ({
+        name: String(fl.name || '').trim(),
+        path: String(fl.path || '').trim(),
+        url: String(fl.url || '').trim(),
+        enabled: fl.enabled !== false,
+        whitelist: fl.whitelist === true,
+        clients: Array.isArray(fl.clients) ? fl.clients.map((c) => String(c)) : [],
+        tags: Array.isArray(fl.tags) ? fl.tags.map((t) => String(t)) : []
+      }))
+      .filter((fl) => fl.path);
   }
 
   function addClientRow(name = '', ips = [], cidrs = [], tags = [], upstreams = [], filteringEnabled = true) {
@@ -1804,8 +1825,7 @@
     $('cfg_rules_update_interval').value = r.update_interval_secs ?? 3600;
     $('cfg_rules_lists_dir').value = r.lists_dir || '';
     $('cfg_dhcp_leases').value = r.dhcp_leases_path || '';
-    $('cfgListsWrap').innerHTML = '';
-    (r.lists || []).forEach((fl) => addFilterListRow(fl.name, fl.path, fl.url, fl.enabled, fl.whitelist, fl.clients, fl.tags));
+    state.cfgFilterLists = cloneFilterLists(r.lists);
     $('cfg_custom_rules').value = (r.custom_rules || []).join('\n');
     state.cfgBlockedServices = Array.isArray(r.blocked_services) ? r.blocked_services.slice() : [];
     state.cfgServiceSchedules = Array.isArray(r.service_schedules)
@@ -1864,18 +1884,6 @@
         servers: splitCsv(row.querySelector('[data-field="servers"]').value)
       }))
       .filter((c) => c.domain);
-
-    const lists = Array.from($('cfgListsWrap').querySelectorAll('.dyn-row'))
-      .map((row) => ({
-        name: row.querySelector('[data-field="name"]').value.trim(),
-        path: row.querySelector('[data-field="path"]').value.trim(),
-        url: row.querySelector('[data-field="url"]').value.trim(),
-        enabled: row.querySelector('[data-field="enabled"]').checked,
-        whitelist: row.querySelector('[data-field="whitelist"]').checked,
-        clients: splitCsv(row.querySelector('[data-field="clients"]').value),
-        tags: splitCsv(row.querySelector('[data-field="tags"]').value)
-      }))
-      .filter((fl) => fl.path);
 
     const custom_rules = $('cfg_custom_rules').value
       .split(/\r?\n/)
@@ -1953,7 +1961,7 @@
           : Math.max(0, Number($('cfg_rules_update_interval').value)),
         lists_dir: $('cfg_rules_lists_dir').value.trim(),
         dhcp_leases_path: $('cfg_dhcp_leases').value.trim(),
-        lists,
+        lists: cloneFilterLists(state.cfgFilterLists),
         custom_rules,
         blocked_services: state.cfgBlockedServices.slice(),
         service_schedules: state.cfgServiceSchedules.map((sch) => ({
@@ -2598,7 +2606,6 @@
     $('cfgTomlEditor').addEventListener('input', () => { state.cfgRawDirty = true; });
     $('addUpstreamBtn').addEventListener('click', () => addUpstreamRow(''));
     $('addCondBtn').addEventListener('click', () => addCondRow('', []));
-    $('addListBtn').addEventListener('click', () => addFilterListRow('', '', ''));
     $('addClientBtn').addEventListener('click', () => addClientRow('', [], [], []));
     $('cfgValidateBtn').addEventListener('click', validateConfig);
     $('cfgPasswordForm').addEventListener('submit', (ev) => {

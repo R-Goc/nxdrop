@@ -2,6 +2,7 @@
 
 #include <admin/AdminServer.hpp>
 #include <admin/PasswordHash.hpp>
+#include <admin/WebUi.hpp>
 #include <array>
 #include <catch2/catch_test_macros.hpp>
 #include <cerrno>
@@ -4547,4 +4548,145 @@ TEST_CASE("CLI --init-config creates valid config and env password bootstrap is 
   REQUIRE(after_restart.has_value());
   CHECK(after_restart->admin.auth_username == "envadmin");
   CHECK(after_restart->admin.auth_password_hash == saved_hash);
+}
+
+TEST_CASE("Embedded web UI removes duplicate config filter list editor and preserves rich rules.lists on save",
+          "[admin][webui][config]") {
+  // 1. Embedded Web UI checks.
+  CHECK_FALSE(nxdrop::kWebUiHtml.contains("cfgListsWrap"));
+  CHECK_FALSE(nxdrop::kWebUiHtml.contains("addListBtn"));
+  CHECK_FALSE(nxdrop::kWebUiHtml.contains("addFilterListRow"));
+  CHECK(nxdrop::kWebUiHtml.contains("cfg_rules_update_interval"));
+  CHECK(nxdrop::kWebUiHtml.contains("cfg_rules_lists_dir"));
+
+  // 2. Roundtrip GET /api/config -> PUT /api/config changing update_interval_secs preserves rich rules.lists fields.
+  const NXDROP_TU::TempFileGuard cfg_file("preserve_lists_roundtrip.toml");
+  const std::string initial_toml = R"([server]
+listen_udp = "127.0.0.1:5353"
+
+[upstreams]
+servers = ["udp://1.1.1.1:53"]
+
+[rules]
+update_interval_secs = 3600
+lists_dir = "/tmp/nxdrop-lists"
+
+[[rules.lists]]
+name = "kids-allow"
+path = "/tmp/nxdrop-lists/kids-allow.txt"
+url = "https://lists.example.com/kids-allow.txt"
+enabled = false
+whitelist = true
+clients = ["192.168.1.50", "kids-ipad"]
+tags = ["kids", "strict"]
+
+[admin]
+enabled = true
+listen = "127.0.0.1:8080"
+auth_token = "tok-lists-roundtrip"
+)";
+  REQUIRE(nxdrop::save_config_to_file(cfg_file.path.string(), initial_toml).has_value());
+  auto cfg_res = nxdrop::load_config_from_file(cfg_file.path.string());
+  REQUIRE(cfg_res.has_value());
+
+  nxdrop::ConfigManager config_manager(*cfg_res, cfg_file.path.string(), nullptr, nullptr, nullptr, nullptr);
+  auto admin_res = nxdrop::AdminServer::create(nxdrop::AdminServerConfig{
+      .listen_host = "127.0.0.1",
+      .listen_port = 0,
+      .auth_token = "tok-lists-roundtrip",
+      .on_get_config = [&config_manager] { return config_manager.snapshot(); },
+      .on_save_config = [&config_manager](std::string_view toml) { return config_manager.save(toml); },
+  });
+  REQUIRE(admin_res.has_value());
+  auto &admin = **admin_res;
+  REQUIRE(admin.start().has_value());
+
+  httplib::Client cli("127.0.0.1", admin.bound_port());
+  const httplib::Headers auth_hdr = {{"Authorization", "Bearer tok-lists-roundtrip"}};
+
+  const auto get_res = cli.Get("/api/config", auth_hdr);
+  REQUIRE(get_res != nullptr);
+  CHECK(get_res->status == 200);
+  CHECK(get_res->body.contains(R"("name":"kids-allow")"));
+  CHECK(get_res->body.contains(R"("path":"/tmp/nxdrop-lists/kids-allow.txt")"));
+  CHECK(get_res->body.contains(R"("url":"https://lists.example.com/kids-allow.txt")"));
+  CHECK(get_res->body.contains(R"("enabled":false)"));
+  CHECK(get_res->body.contains(R"("whitelist":true)"));
+  CHECK(get_res->body.contains(R"("clients":["192.168.1.50","kids-ipad"])"));
+  CHECK(get_res->body.contains(R"("tags":["kids","strict"])"));
+
+  const auto extract_toml = [](std::string_view json) -> std::string {
+    const std::string_view key = R"("toml":")";
+    const std::size_t start = json.find(key);
+    REQUIRE(start != std::string_view::npos);
+    std::string out;
+    for (std::size_t i = start + key.size(); i < json.size(); ++i) {
+      const char ch = json[i];
+      if (ch == '"') {
+        return out;
+      }
+      if (ch == '\\' && i + 1 < json.size()) {
+        const char esc = json[++i];
+        switch (esc) {
+        case 'n':
+          out.push_back('\n');
+          break;
+        case 'r':
+          out.push_back('\r');
+          break;
+        case 't':
+          out.push_back('\t');
+          break;
+        case '"':
+          out.push_back('"');
+          break;
+        case '\\':
+          out.push_back('\\');
+          break;
+        default:
+          out.push_back(esc);
+          break;
+        }
+      } else {
+        out.push_back(ch);
+      }
+    }
+    FAIL("Unterminated toml JSON string");
+    return {};
+  };
+
+  std::string updated_toml = extract_toml(get_res->body);
+  const std::string_view old_interval = "update_interval_secs = 3600";
+  const std::size_t pos = updated_toml.find(old_interval);
+  REQUIRE(pos != std::string::npos);
+  updated_toml.replace(pos, old_interval.size(), "update_interval_secs = 7200");
+
+  const std::string put_body = std::string(R"({"toml":")") + nxdrop::escape_json_string(updated_toml) + R"("})";
+  const auto put_res = cli.Put("/api/config", auth_hdr, put_body, "application/json");
+  REQUIRE(put_res != nullptr);
+  CHECK(put_res->status == 200);
+
+  const auto get_after = cli.Get("/api/config", auth_hdr);
+  REQUIRE(get_after != nullptr);
+  CHECK(get_after->status == 200);
+  CHECK(get_after->body.contains(R"("update_interval_secs":7200)"));
+  CHECK(get_after->body.contains(R"("enabled":false)"));
+  CHECK(get_after->body.contains(R"("whitelist":true)"));
+  CHECK(get_after->body.contains(R"("clients":["192.168.1.50","kids-ipad"])"));
+  CHECK(get_after->body.contains(R"("tags":["kids","strict"])"));
+
+  const auto persisted = nxdrop::load_config_from_file(cfg_file.path.string());
+  REQUIRE(persisted.has_value());
+  CHECK(persisted->rules.update_interval_secs == 7200);
+  REQUIRE(persisted->rules.lists.size() == 1);
+  const nxdrop::FilterListConfig &fl = persisted->rules.lists[0];
+  CHECK(fl.name == "kids-allow");
+  CHECK(fl.path == "/tmp/nxdrop-lists/kids-allow.txt");
+  CHECK(fl.url == "https://lists.example.com/kids-allow.txt");
+  CHECK_FALSE(fl.enabled);
+  CHECK(fl.whitelist);
+  CHECK(fl.clients == std::vector<std::string>{"192.168.1.50", "kids-ipad"});
+  CHECK(fl.tags == std::vector<std::string>{"kids", "strict"});
+
+  admin.stop();
 }

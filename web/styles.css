@@ -818,6 +818,20 @@ code {
   justify-content: flex-end;
 }
 
+.list-name-cell {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+}
+
+.list-meta-badges {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
 .toml-editor {
   min-height: 420px;
   line-height: 1.5;
