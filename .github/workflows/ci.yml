@@ -215,6 +215,7 @@ jobs:
           docker run --rm nxdrop:ci-alpine --version
           docker run --rm nxdrop:ci-alpine --check-backend
           docker run --rm nxdrop:ci-alpine --config /etc/nxdrop/config.toml.example --validate-config
+          docker run --rm nxdrop:ci-alpine --config /etc/nxdrop/config.toml --init-config --validate-config
 
   fuzz-smoke:
     name: Fuzz smoke

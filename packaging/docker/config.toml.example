@@ -1,0 +1,88 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# nxdrop container configuration (/etc/nxdrop/config.toml)
+#
+# Most settings can be edited directly in the Web UI (http://<host>:8080)
+# under the Configuration tab.
+
+[server]
+listen_udp = "0.0.0.0:53"
+listen_tcp = "0.0.0.0:53"
+workers = 0                # 0 = auto-detect CPU cores
+reuse_port = true
+io_backend = "auto"        # auto | io_uring | epoll
+block_mode = "null_ip"     # null_ip | nxdomain | refused | custom_ip
+blocked_response_ttl = 60  # 0..86400 seconds for synthesized blocked answers
+ratelimit_qps = 0          # 0 = disabled; per-client queries/sec limit
+# allowed_clients = ["192.168.1.0/24", "fd00::/8"]
+# disallowed_clients = ["192.168.1.99"]
+# disallowed_domains = ["internal.invalid"]
+# tls_cert = "/etc/nxdrop/cert.pem"
+# tls_key = "/etc/nxdrop/key.pem"
+# listen_dot = "0.0.0.0:853"
+# listen_doh = "0.0.0.0:443"
+# listen_doq = "0.0.0.0:853"
+# listen_doh3 = "0.0.0.0:443"
+
+[upstreams]
+policy = "fastest"         # fastest | parallel | round_robin
+timeout_ms = 2000
+servers = [
+    "tls://1.1.1.1:853",
+    "https://dns.quad9.net/dns-query",
+    "quic://dns.adguard-dns.com:853",
+]
+fallbacks = [
+    "udp://9.9.9.9:53",
+    "udp://1.1.1.1:53",
+]
+bootstrap = [
+    "1.1.1.1:53",
+    "9.9.9.9:53",
+]
+use_private_rdns = true
+edns_client_subnet = false
+ecs_ipv4_prefix = 24
+ecs_ipv6_prefix = 56
+
+[cache]
+shard_count = 16
+max_entries_per_shard = 1024
+stale_grace_secs = 30
+stale_reply_ttl_secs = 5
+min_ttl_secs = 0
+max_ttl_secs = 86400
+optimistic = false
+optimistic_max_age_secs = 86400
+
+[rules]
+update_interval_secs = 3600
+lists_dir = "/etc/nxdrop/lists"
+custom_rules = []
+safe_search_enabled = false
+
+[[rules.lists]]
+name = "hagezi-multi-normal"
+path = "/etc/nxdrop/lists/hagezi-multi-normal.txt"
+url = "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/multi.txt"
+enabled = true
+
+[[rules.lists]]
+name = "hagezi-tif"
+path = "/etc/nxdrop/lists/hagezi-tif.txt"
+url = "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/tif.txt"
+enabled = true
+
+[admin]
+enabled = true
+listen = "0.0.0.0:8080"
+# Create an admin account in the browser on first visit, or pre-seed via
+# NXDROP_ADMIN_USER / NXDROP_ADMIN_PASSWORD / NXDROP_ADMIN_PASSWORD_FILE env vars.
+# tls_cert = "/etc/nxdrop/admin-cert.pem"
+# tls_key = "/etc/nxdrop/admin-key.pem"
+session_ttl_secs = 86400
+query_log_path = "/var/lib/nxdrop/queries.tsv"
+query_log_flush_secs = 60
+query_log_compress = true
+query_log_max_bytes = 0
+query_log_retention_days = 30
+stats_path = "/var/lib/nxdrop/stats.bin"

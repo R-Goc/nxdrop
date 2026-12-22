@@ -31,18 +31,43 @@ Multi-arch (`amd64` and `arm64`) OCI images are published to GitHub Container Re
 - Alpine 3.23 (musl): `ghcr.io/r-goc/nxdrop:latest`, `ghcr.io/r-goc/nxdrop:alpine`, `ghcr.io/r-goc/nxdrop:<tag>`, `ghcr.io/r-goc/nxdrop:<tag>-alpine`
 - Ubuntu 26.04 (glibc): `ghcr.io/r-goc/nxdrop:ubuntu`, `ghcr.io/r-goc/nxdrop:<tag>-ubuntu`
 
-Before publishing port `8080`, set `admin.listen = "0.0.0.0:8080"` in your mounted `config.toml` and configure admin authentication (`admin.auth_token` or `admin.auth_username` with an Argon2id `admin.auth_password_hash` from `nxdrop --hash-password`). The example config binds `127.0.0.1:8080`, and `nxdrop` rejects non-loopback `admin.listen` addresses without authentication.
+Mount writable persistent directories for `/etc/nxdrop` and `/var/lib/nxdrop` so `nxdrop` can initialize defaults, download filter lists, persist stats and query logs, and save changes made in the Web UI (the recommended configuration workflow):
 
 ```bash
-docker run --rm -d \
+docker run -d \
   --name nxdrop \
-  -p 53:53/udp -p 53:53/tcp -p 127.0.0.1:8080:8080/tcp \
-  -v /path/to/config.toml:/etc/nxdrop/config.toml:ro \
+  --restart unless-stopped \
+  -p 53:53/udp -p 53:53/tcp -p 8080:8080/tcp \
+  -v nxdrop-config:/etc/nxdrop \
   -v nxdrop-data:/var/lib/nxdrop \
   ghcr.io/r-goc/nxdrop:latest
 ```
 
-Images run as the unprivileged `nxdrop` user with `cap_net_bind_service` set on `/usr/local/bin/nxdrop`. An example config is included at `/etc/nxdrop/config.toml.example`.
+On first start:
+
+1. `nxdrop` generates `/etc/nxdrop/config.toml` automatically with encrypted upstreams, recommended HaGeZi filter lists, `admin.listen = "0.0.0.0:8080"`, and persistent paths under `/var/lib/nxdrop`.
+2. Open `http://<host>:8080` and create an admin username and password in the browser. All API endpoints and `/metrics` remain locked (`HTTP 403`) until the initial admin account is created.
+3. Configure upstreams, filter lists, rewrites, clients, and password updates directly from the Web UI.
+
+To pre-seed credentials non-interactively on first boot, pass optional environment variables (ignored once `admin.auth_password_hash` is already configured):
+
+- `NXDROP_ADMIN_USER`: Admin username (defaults to `admin`).
+- `NXDROP_ADMIN_PASSWORD`: Initial admin password (minimum 8 characters).
+- `NXDROP_ADMIN_PASSWORD_FILE`: Path to a file containing the initial admin password (preferred for secrets mounts).
+
+The entrypoint initializes volume ownership and drops to the unprivileged `nxdrop` user via `setpriv` with ambient `CAP_NET_BIND_SERVICE` when possible (and falls back cleanly when started with `--user` or restricted capabilities). A container example config is included at `/etc/nxdrop/config.toml.example`.
+
+### Proxmox VE (OCI LXC)
+
+Proxmox VE 9.1+ can pull and run the GHCR OCI image directly as an unprivileged LXC container:
+
+1. Open your storage in the Proxmox VE Web UI and go to **CT Templates** -> **Pull from OCI Registry**.
+2. Enter `ghcr.io/r-goc/nxdrop` (or a pinned tag such as `ghcr.io/r-goc/nxdrop:latest`) and pull the image.
+3. Click **Create CT**, select the pulled `nxdrop` template, keep **Unprivileged container** enabled, and configure networking (static IP recommended for DNS).
+4. Start the container.
+5. Open `http://<ct-ip>:8080` to create your admin account and configure `nxdrop` from the Web UI.
+
+To pre-seed admin credentials in LXC, set `NXDROP_ADMIN_USER` and `NXDROP_ADMIN_PASSWORD` (or `NXDROP_ADMIN_PASSWORD_FILE`) in the container environment.
 
 ### OpenWrt 25.12+ (`.apk`)
 
@@ -92,36 +117,36 @@ For local `clang-format`, `clang-tidy`, and repo hygiene pre-commit hooks, see [
 
 ## Quick Start
 
-1. Copy the example configuration and adjust listeners, upstreams, and admin settings:
+1. Generate a default configuration (or copy [packaging/docker/config.toml.example](packaging/docker/config.toml.example) / [packaging/openwrt/files/config.toml.example](packaging/openwrt/files/config.toml.example)):
 
    ```bash
-   cp packaging/openwrt/files/config.toml.example config.toml
+   ./build/dev/bin/nxdrop --config config.toml --init-config --validate-config
    ```
 
-2. (Optional) Generate an Argon2id password hash for Web UI login:
+2. (Optional) Pre-seed an Argon2id password hash instead of using the first-run Web UI setup screen:
 
    ```bash
    ./build/dev/bin/nxdrop --hash-password
    ```
 
-   Set `admin.auth_username` and `admin.auth_password_hash` in `config.toml`.
+   Alternatively, pass `NXDROP_ADMIN_USER` and `NXDROP_ADMIN_PASSWORD` (or `NXDROP_ADMIN_PASSWORD_FILE`) on first start.
 
-3. Validate the configuration and start the daemon:
+3. Start the daemon:
 
    ```bash
-   ./build/dev/bin/nxdrop --config config.toml --validate-config
    ./build/dev/bin/nxdrop --config config.toml
    ```
 
-4. Open the embedded Web UI at `http://127.0.0.1:8080` (default `admin.listen`).
+4. Open the embedded Web UI at `http://<host>:8080` to create your admin account (when starting with a generated config) and manage settings, filter lists, rewrites, and clients.
 
 ## CLI Reference
 
 ```text
-nxdrop [--config <path>] [--validate-config] [--check-backend] [--hash-password [password]] [--version] [--help]
+nxdrop [--config <path>] [--init-config] [--validate-config] [--check-backend] [--hash-password [password]] [--version] [--help]
 ```
 
 - `-c`, `--config <path>`: Run the daemon with the given TOML configuration file.
+- `--init-config`: Create a default TOML configuration at `--config <path>` if it does not exist yet.
 - `--validate-config`: Parse and validate `--config <path>`, then exit.
 - `--check-backend`: Probe and print the selected I/O backend (`io_uring` or `epoll`).
 - `--hash-password [password]`: Generate an Argon2id PHC hash (reads from stdin if no argument is given).
