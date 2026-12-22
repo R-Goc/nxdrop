@@ -1059,7 +1059,8 @@
         : (group.items.length + (group.items.length === 1 ? ' source' : ' sources'));
       const cardsHtml = group.items.map((item) => {
         const matchedList = item.installed
-          ? installed.find((l) => (l.url && l.url === item.url) || l.name === item.id || l.name === item.name)
+          ? (installed.find((l) => l.url && l.url === item.url) ||
+             installed.find((l) => l.name === item.id || l.name === item.name))
           : null;
         const removeName = matchedList ? (matchedList.name || '') : item.id;
         const metaHtml = item.recommended
@@ -2651,7 +2652,6 @@
         } else {
           showToast('Installed ' + installedCount + ', ' + failedCount + ' failed (' + lastErr + ')', 'warn');
         }
-        state.starterInstallProgress = '';
         await refreshRules();
       } finally {
         state.starterInstallProgress = '';

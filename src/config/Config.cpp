@@ -1143,7 +1143,7 @@ std::span<const TrustedFilterList> trusted_filter_list_catalog() noexcept {
           .id = "hagezi-doh-vpn-proxy",
           .name = "HaGeZi DoH/VPN/Proxy Bypass",
           .category = "Privacy & Telemetry",
-          .description = "Prevents devices from bypassing local DNS filtering via encrypted DNS or proxies.",
+          .description = "Blocks known DoH, VPN, and proxy endpoint domains to discourage DNS filtering bypass.",
           .url = "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/doh-vpn-proxy-bypass.txt",
           .recommended = false,
       },

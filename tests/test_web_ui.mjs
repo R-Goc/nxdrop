@@ -1003,11 +1003,13 @@ async function testInFlightConcurrencyAndRecovery() {
   ];
 
   let failRulesRefresh = false;
+  let refreshGate = null;
   const installGates = new Map();
   let deleteGate = null;
 
   const { document, requests } = createHarness(defaultFetchRoutes({
-    'GET /api/rules': () => {
+    'GET /api/rules': async () => {
+      if (refreshGate) await refreshGate.promise;
       if (failRulesRefresh) return jsonResponse({ error: 'boom' }, 500);
       return jsonResponse({
         generation: 1,
@@ -1106,7 +1108,15 @@ async function testInFlightConcurrencyAndRecovery() {
   assert.equal(document.querySelector('[data-install-catalog="rec-2"]').disabled, true);
   assert.equal(document.querySelector('[data-install-catalog="rec-2"]').textContent, 'Downloading...');
 
+  refreshGate = deferred();
   installGates.get('rec-2').resolve();
+  await flushPromises();
+  document.querySelector('[data-catalog-category="all"]').click();
+  assert.equal(starterBtn.disabled, true, 'starterBtn must stay disabled during final refreshRules()');
+
+  const settledRefresh = refreshGate;
+  refreshGate = null;
+  settledRefresh.resolve();
   await flushPromises();
   assert.equal(starterBtn.disabled, false, 'starterBtn must recover when refreshRules() fails');
   assert.equal(starterBtn.textContent, 'Install Recommended Starter (2)');
