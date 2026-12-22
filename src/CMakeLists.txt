@@ -17,13 +17,17 @@ add_custom_command(
     OUTPUT "${WEB_UI_GENERATED_HEADER}"
     COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/scripts/embed_web_ui.py"
         --html "${CMAKE_SOURCE_DIR}/web/index.html"
+        --vendor-css "${CMAKE_SOURCE_DIR}/web/vendor/uplot/uPlot.min.css"
         --css "${CMAKE_SOURCE_DIR}/web/styles.css"
+        --vendor-js "${CMAKE_SOURCE_DIR}/web/vendor/uplot/uPlot.iife.min.js"
         --js "${CMAKE_SOURCE_DIR}/web/app.js"
         --out "${WEB_UI_GENERATED_HEADER}"
     DEPENDS
         "${CMAKE_SOURCE_DIR}/scripts/embed_web_ui.py"
         "${CMAKE_SOURCE_DIR}/web/index.html"
+        "${CMAKE_SOURCE_DIR}/web/vendor/uplot/uPlot.min.css"
         "${CMAKE_SOURCE_DIR}/web/styles.css"
+        "${CMAKE_SOURCE_DIR}/web/vendor/uplot/uPlot.iife.min.js"
         "${CMAKE_SOURCE_DIR}/web/app.js"
     COMMENT "Embedding pre-gzipped web UI assets"
     VERBATIM
