@@ -2179,3 +2179,343 @@ TEST_CASE("DnsServer routes per-client custom upstreams with isolated cache entr
   CHECK(custom_srv->hits.load() == 1);
   CHECK(global_srv->hits.load() == 1);
 }
+
+TEST_CASE("UDP responses truncate to client payload limit and never leak OPT or padding to non-EDNS clients",
+          "[dns][truncation][edns][regression]") {
+  const auto read_u16 = [](std::span<const std::byte> b, std::size_t off) -> std::uint16_t {
+    return static_cast<std::uint16_t>((static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(b[off])) << 8U) |
+                                      static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(b[off + 1])));
+  };
+
+  struct WireInspect {
+    bool valid{false};
+    DnsHeader hdr{};
+    std::size_t opt_count{0};
+    bool has_padding{false};
+    std::size_t parsed_end{0};
+  };
+
+  const auto inspect_wire = [&](std::span<const std::byte> wire) -> WireInspect {
+    WireInspect info{};
+    if (!parse_dns_header(wire, info.hdr)) {
+      return info;
+    }
+    const auto skip_name = [&](std::size_t &pos) -> bool {
+      std::size_t jumps = 0;
+      std::size_t cur = pos;
+      bool jumped = false;
+      while (true) {
+        if (cur >= wire.size()) {
+          return false;
+        }
+        const auto len = std::to_integer<std::uint8_t>(wire[cur]);
+        if (len == 0) {
+          if (!jumped) {
+            pos = cur + 1;
+          }
+          return true;
+        }
+        if ((len & 0xC0U) == 0xC0U) {
+          if (cur + 1 >= wire.size()) {
+            return false;
+          }
+          const std::size_t target = ((static_cast<std::size_t>(len & 0x3FU)) << 8U) |
+                                     static_cast<std::size_t>(std::to_integer<std::uint8_t>(wire[cur + 1]));
+          if (target < kDnsHeaderSize || target >= cur || ++jumps > 16) {
+            return false;
+          }
+          if (!jumped) {
+            pos = cur + 2;
+            jumped = true;
+          }
+          cur = target;
+          continue;
+        }
+        if ((len & 0xC0U) != 0 || cur + 1 + len > wire.size()) {
+          return false;
+        }
+        cur += 1 + len;
+      }
+    };
+
+    std::size_t off = kDnsHeaderSize;
+    for (std::uint16_t i = 0; i < info.hdr.qdcount; ++i) {
+      if (!skip_name(off) || off + 4 > wire.size()) {
+        return info;
+      }
+      off += 4;
+    }
+    const auto skip_rr = [&](bool check_opt) -> bool {
+      if (!skip_name(off) || off + 10 > wire.size()) {
+        return false;
+      }
+      const std::uint16_t type = read_u16(wire, off);
+      const std::uint16_t rdlen = read_u16(wire, off + 8);
+      off += 10;
+      if (off + rdlen > wire.size()) {
+        return false;
+      }
+      if (check_opt && type == kDnsTypeOpt) {
+        ++info.opt_count;
+        std::size_t p = 0;
+        while (p + 4 <= rdlen) {
+          const std::uint16_t opt_code = read_u16(wire, off + p);
+          const std::uint16_t opt_len = read_u16(wire, off + p + 2);
+          if (p + 4 + opt_len > rdlen) {
+            return false;
+          }
+          if (opt_code == 12U) {
+            info.has_padding = true;
+          }
+          p += 4 + opt_len;
+        }
+      }
+      off += rdlen;
+      return true;
+    };
+    for (std::uint32_t i = 0; i < static_cast<std::uint32_t>(info.hdr.ancount) + info.hdr.nscount; ++i) {
+      if (!skip_rr(false)) {
+        return info;
+      }
+    }
+    for (std::uint16_t i = 0; i < info.hdr.arcount; ++i) {
+      if (!skip_rr(true)) {
+        return info;
+      }
+    }
+    info.parsed_end = off;
+    info.valid = (off == wire.size());
+    return info;
+  };
+
+  const auto make_txt_response = [](std::uint16_t id, std::string_view qname, std::uint32_t ttl, std::size_t txt_count,
+                                    std::size_t txt_len, bool with_opt, std::size_t pad_len) {
+    std::vector<std::byte> pkt;
+    const auto flags = static_cast<std::uint16_t>(static_cast<std::uint32_t>(kDnsFlagQr) | kDnsFlagRd | kDnsFlagRa);
+    NXDROP_TU::append_u16(pkt, id);
+    NXDROP_TU::append_u16(pkt, flags);
+    NXDROP_TU::append_u16(pkt, 1);
+    NXDROP_TU::append_u16(pkt, static_cast<std::uint16_t>(txt_count));
+    NXDROP_TU::append_u16(pkt, 0);
+    NXDROP_TU::append_u16(pkt, with_opt ? 1 : 0);
+    NXDROP_TU::append_qname(pkt, qname);
+    NXDROP_TU::append_u16(pkt, kDnsTypeTxt);
+    NXDROP_TU::append_u16(pkt, kDnsClassIn);
+    for (std::size_t i = 0; i < txt_count; ++i) {
+      NXDROP_TU::append_u16(pkt, 0xC00CU);
+      NXDROP_TU::append_u16(pkt, kDnsTypeTxt);
+      NXDROP_TU::append_u16(pkt, kDnsClassIn);
+      NXDROP_TU::append_u32(pkt, ttl);
+      NXDROP_TU::append_u16(pkt, static_cast<std::uint16_t>(1U + txt_len));
+      pkt.push_back(static_cast<std::byte>(txt_len));
+      for (std::size_t j = 0; j < txt_len; ++j) {
+        pkt.push_back(static_cast<std::byte>('a' + ((i + j) % 26U)));
+      }
+    }
+    if (with_opt) {
+      pkt.push_back(std::byte{0});
+      NXDROP_TU::append_u16(pkt, kDnsTypeOpt);
+      NXDROP_TU::append_u16(pkt, 1232);
+      NXDROP_TU::append_u32(pkt, 0U);
+      NXDROP_TU::append_u16(pkt, static_cast<std::uint16_t>(4U + pad_len));
+      constexpr std::uint16_t kEdnsPaddingOpt = 12U;
+      NXDROP_TU::append_u16(pkt, kEdnsPaddingOpt);
+      NXDROP_TU::append_u16(pkt, static_cast<std::uint16_t>(pad_len));
+      pkt.insert(pkt.end(), pad_len, std::byte{0});
+    }
+    return pkt;
+  };
+
+  const auto lo_zero = SocketAddr::from_ipv4("127.0.0.1", 0);
+  REQUIRE(lo_zero.has_value());
+  const auto upstream_fd_res = create_udp_socket(*lo_zero, false);
+  REQUIRE(upstream_fd_res.has_value());
+  const int upstream_fd = *upstream_fd_res;
+  const auto upstream_addr_res = get_bound_addr(upstream_fd);
+  REQUIRE(upstream_addr_res.has_value());
+  const SocketAddr upstream_addr = *upstream_addr_res;
+
+  std::atomic<bool> upstream_stop{false};
+  std::thread upstream_thread([&] {
+    std::array<std::byte, 4096> buf{};
+    while (!upstream_stop.load(std::memory_order_relaxed)) {
+      pollfd pfd{};
+      pfd.fd = upstream_fd;
+      pfd.events = POLLIN;
+      if (::poll(&pfd, 1, 20) <= 0) {
+        continue;
+      }
+      SocketAddr client{};
+      client.len = sizeof(client.storage);
+      const ssize_t n = ::recvfrom(upstream_fd, buf.data(), buf.size(), 0, client.raw(), &client.len);
+      if (n <= 0) {
+        continue;
+      }
+      DnsQuestion q{};
+      if (!parse_dns_query(std::span<const std::byte>(buf.data(), static_cast<std::size_t>(n)), q)) {
+        continue;
+      }
+      std::vector<std::byte> reply;
+      if (q.qname() == "big-txt.example") {
+        reply = make_txt_response(q.id, q.qname(), 60, 30, 80, true, 16);
+      } else if (q.qname() == "padded-stale.example") {
+        reply = make_txt_response(q.id, q.qname(), 1, 1, 16, true, 64);
+      } else {
+        reply = make_txt_response(q.id, q.qname(), 60, 1, 16, true, 64);
+      }
+      (void)::sendto(upstream_fd, reply.data(), reply.size(), 0, client.raw(), client.len);
+    }
+  });
+
+  RuleStore rule_store;
+  RuleCompiler compiler;
+  std::string rw_rules;
+  for (int i = 0; i < 10; ++i) {
+    rw_rules += "||big-rw.test^$dnsrewrite=NOERROR;TXT;rec" + std::to_string(i) + "-" + std::string(70, 'x') + "\n";
+  }
+  compiler.add_list(rw_rules, 0);
+  rule_store.publish(compiler.build(1));
+
+  auto resolver_res = create_forwarding_resolver(ForwardingResolverConfig{
+      .upstreams = {upstream_addr},
+      .upstream_timeout_ms = 1000,
+      .cache_config = DnsCacheConfig{.stale_grace_secs = 30, .stale_reply_ttl_secs = 5},
+      .edns_client_subnet = true,
+      .ecs_custom_ip = *IpAddr::parse("198.51.100.42"),
+  });
+  REQUIRE(resolver_res.has_value());
+
+  auto server_res = DnsServer::create(
+      DnsServerConfig{
+          .bind_addr = *lo_zero,
+          .reuse_port = false,
+          .io_config = IoBackendConfig{.sq_entries = 64, .cq_entries = 128, .preference = IoBackendPreference::Epoll},
+      },
+      *resolver_res, &rule_store);
+  REQUIRE(server_res.has_value());
+  auto server = std::move(*server_res);
+  const SocketAddr server_addr = server->bound_addr();
+  std::thread server_thread([&] { server->run(); });
+
+  {
+    const auto r_no_edns =
+        NXDROP_TU::udp_exchange(server_addr, NXDROP_TU::make_query(0x9001, "big-txt.example", kDnsTypeTxt, false));
+    const auto info = inspect_wire(r_no_edns);
+    CHECK(info.valid);
+    CHECK(r_no_edns.size() <= 512U);
+    CHECK((info.hdr.flags & kDnsFlagTc) != 0);
+    CHECK(info.opt_count == 0);
+    CHECK_FALSE(info.has_padding);
+    CHECK(info.hdr.ancount > 0);
+    CHECK(info.hdr.ancount < 30);
+  }
+  {
+    const auto r_512 = NXDROP_TU::udp_exchange(
+        server_addr, NXDROP_TU::make_query(0x9002, "big-txt.example", kDnsTypeTxt, true, false, 512));
+    const auto info = inspect_wire(r_512);
+    CHECK(info.valid);
+    CHECK(r_512.size() <= 512U);
+    CHECK((info.hdr.flags & kDnsFlagTc) != 0);
+    CHECK(info.opt_count == 1);
+    CHECK_FALSE(info.has_padding);
+  }
+  {
+    const auto r_1232 = NXDROP_TU::udp_exchange(
+        server_addr, NXDROP_TU::make_query(0x9003, "big-txt.example", kDnsTypeTxt, true, false, 1232));
+    const auto info = inspect_wire(r_1232);
+    CHECK(info.valid);
+    CHECK(r_1232.size() <= 1232U);
+    CHECK((info.hdr.flags & kDnsFlagTc) != 0);
+    CHECK(info.opt_count == 1);
+    CHECK_FALSE(info.has_padding);
+  }
+  {
+    const auto r_4096 = NXDROP_TU::udp_exchange(
+        server_addr, NXDROP_TU::make_query(0x9004, "big-txt.example", kDnsTypeTxt, true, false, 4096));
+    const auto info = inspect_wire(r_4096);
+    CHECK(info.valid);
+    CHECK(r_4096.size() <= 1232U);
+    CHECK((info.hdr.flags & kDnsFlagTc) != 0);
+    CHECK(info.opt_count == 1);
+    CHECK_FALSE(info.has_padding);
+  }
+
+  std::array<std::byte, 4096> tcp_buf{};
+  {
+    const auto q_tcp_no = NXDROP_TU::make_query(0x9005, "big-txt.example", kDnsTypeTxt, false);
+    const auto len = server->process_query(q_tcp_no, *lo_zero, tcp_buf, true);
+    REQUIRE(len.has_value());
+    const auto info = inspect_wire(std::span<const std::byte>(tcp_buf.data(), *len));
+    CHECK(info.valid);
+    CHECK((info.hdr.flags & kDnsFlagTc) == 0);
+    CHECK(info.hdr.ancount == 30);
+    CHECK(info.opt_count == 0);
+    CHECK_FALSE(info.has_padding);
+  }
+  {
+    const auto q_tcp_edns = NXDROP_TU::make_query(0x9006, "big-txt.example", kDnsTypeTxt, true, false, 1232);
+    const auto len = server->process_query(q_tcp_edns, *lo_zero, tcp_buf, true);
+    REQUIRE(len.has_value());
+    const auto info = inspect_wire(std::span<const std::byte>(tcp_buf.data(), *len));
+    CHECK(info.valid);
+    CHECK((info.hdr.flags & kDnsFlagTc) == 0);
+    CHECK(info.hdr.ancount == 30);
+    CHECK(info.opt_count == 1);
+    CHECK_FALSE(info.has_padding);
+  }
+
+  {
+    const auto r_miss_no_edns =
+        NXDROP_TU::udp_exchange(server_addr, NXDROP_TU::make_query(0x9007, "padded-miss.example", kDnsTypeTxt, false));
+    const auto info = inspect_wire(r_miss_no_edns);
+    CHECK(info.valid);
+    CHECK(info.opt_count == 0);
+    CHECK_FALSE(info.has_padding);
+  }
+  {
+    const auto r_warm = NXDROP_TU::udp_exchange(
+        server_addr, NXDROP_TU::make_query(0x9008, "padded-stale.example", kDnsTypeTxt, true, false, 1232));
+    REQUIRE(inspect_wire(r_warm).valid);
+
+    const auto r_hit_udp =
+        NXDROP_TU::udp_exchange(server_addr, NXDROP_TU::make_query(0x9009, "padded-stale.example", kDnsTypeTxt, false));
+    const auto info_udp = inspect_wire(r_hit_udp);
+    CHECK(info_udp.valid);
+    CHECK(info_udp.opt_count == 0);
+    CHECK_FALSE(info_udp.has_padding);
+
+    const auto q_hit_tcp = NXDROP_TU::make_query(0x900A, "padded-stale.example", kDnsTypeTxt, false);
+    const auto len_tcp = server->process_query(q_hit_tcp, *lo_zero, tcp_buf, true);
+    REQUIRE(len_tcp.has_value());
+    const auto info_tcp = inspect_wire(std::span<const std::byte>(tcp_buf.data(), *len_tcp));
+    CHECK(info_tcp.valid);
+    CHECK(info_tcp.opt_count == 0);
+    CHECK_FALSE(info_tcp.has_padding);
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(1150));
+    const auto r_stale_udp =
+        NXDROP_TU::udp_exchange(server_addr, NXDROP_TU::make_query(0x900B, "padded-stale.example", kDnsTypeTxt, false));
+    const auto info_stale = inspect_wire(r_stale_udp);
+    CHECK(info_stale.valid);
+    CHECK(info_stale.opt_count == 0);
+    CHECK_FALSE(info_stale.has_padding);
+  }
+
+  {
+    const auto r_rw =
+        NXDROP_TU::udp_exchange(server_addr, NXDROP_TU::make_query(0x900C, "big-rw.test", kDnsTypeTxt, false));
+    const auto info = inspect_wire(r_rw);
+    CHECK(info.valid);
+    CHECK(r_rw.size() <= 512U);
+    CHECK((info.hdr.flags & kDnsFlagTc) != 0);
+    CHECK(info.opt_count == 0);
+    CHECK(info.hdr.ancount > 0);
+    CHECK(info.hdr.ancount < 10);
+  }
+
+  server->stop();
+  server_thread.join();
+  upstream_stop.store(true, std::memory_order_relaxed);
+  upstream_thread.join();
+  ::close(upstream_fd);
+}
