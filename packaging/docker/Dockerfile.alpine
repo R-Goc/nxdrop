@@ -71,6 +71,7 @@ RUN ctest --test-dir build/Release --output-on-failure && \
     ./build/Release/bin/nxdrop --version && \
     ./build/Release/bin/nxdrop --check-backend && \
     ./build/Release/bin/nxdrop --config packaging/openwrt/files/config.toml.example --validate-config && \
+    ./build/Release/bin/nxdrop --config packaging/docker/config.toml.example --validate-config && \
     bin="build/Release/bin/nxdrop" && \
     readelf -h "$bin" | grep -qE "Type:[[:space:]]+DYN" && \
     readelf -lW "$bin" | grep -q "GNU_RELRO" && \
@@ -104,20 +105,25 @@ RUN apk add --no-cache \
     liburing \
     ca-certificates \
     tzdata \
-    libcap && \
+    libcap \
+    setpriv && \
     addgroup -S nxdrop && \
     adduser -S -G nxdrop -H -D -h /var/lib/nxdrop nxdrop && \
     mkdir -p /etc/nxdrop/lists /var/lib/nxdrop && \
     chown -R nxdrop:nxdrop /etc/nxdrop /var/lib/nxdrop
 
 COPY --from=builder /out/nxdrop /usr/local/bin/nxdrop
-COPY packaging/openwrt/files/config.toml.example /etc/nxdrop/config.toml.example
+COPY packaging/docker/config.toml.example /etc/nxdrop/config.toml.example
+COPY packaging/docker/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 
-RUN setcap 'cap_net_bind_service=+eip' /usr/local/bin/nxdrop
+RUN chmod 0755 /usr/local/bin/docker-entrypoint.sh && \
+    setcap 'cap_net_bind_service=+eip' /usr/local/bin/nxdrop
+
+ENV NXDROP_DATA_DIR=/var/lib/nxdrop
+
+VOLUME ["/etc/nxdrop", "/var/lib/nxdrop"]
 
 EXPOSE 53/udp 53/tcp 443/tcp 443/udp 853/tcp 853/udp 8080/tcp
 
-USER nxdrop
-
-ENTRYPOINT ["/usr/local/bin/nxdrop"]
-CMD ["--config", "/etc/nxdrop/config.toml"]
+ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
+CMD ["--config", "/etc/nxdrop/config.toml", "--init-config"]

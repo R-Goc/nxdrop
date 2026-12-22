@@ -81,6 +81,9 @@ struct AdminServerConfig {
   std::string tls_cert{};           // NOLINT(readability-redundant-member-init)
   std::string tls_key{};            // NOLINT(readability-redundant-member-init)
   std::uint32_t session_ttl_secs{86400};
+  bool allow_initial_setup{false};
+  std::function<Status(std::string_view username, std::string_view password_hash)>
+      on_set_credentials{}; // NOLINT(readability-redundant-member-init)
 
   Metrics *metrics{nullptr};
   QueryLog *query_log{nullptr};
@@ -130,6 +133,7 @@ public:
 
   [[nodiscard]] std::uint16_t bound_port() const noexcept;
   [[nodiscard]] bool running() const noexcept;
+  [[nodiscard]] bool requires_initial_setup() const noexcept;
 
 private:
   explicit AdminServer(std::unique_ptr<Impl> impl) noexcept;

@@ -10,10 +10,13 @@
 #include <common/Version.hpp>
 #include <config/Config.hpp>
 #include <config/ConfigManager.hpp>
+#include <csignal>
 #include <cstddef>
 #include <cstdint>
+#include <daemon/Daemon.hpp>
 #include <dns/DnsMessage.hpp>
 #include <dns/DnsServer.hpp>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <httplib.h>
@@ -31,6 +34,7 @@
 #include <string>
 #include <string_view>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -4160,4 +4164,387 @@ TEST_CASE("write_file_atomic enforces mode under restrictive umask and retries E
   struct stat collision_st{};
   REQUIRE(::stat(collision_target.c_str(), &collision_st) == 0);
   CHECK((collision_st.st_mode & 0777U) == 0600U);
+}
+
+TEST_CASE("AdminServer initial setup mode locks endpoints, completes setup once, and supports password rotation",
+          "[admin][auth][setup][e2e]") {
+  // Non-loopback without auth and allow_initial_setup=false must still fail.
+  CHECK_FALSE(nxdrop::AdminServer::create(nxdrop::AdminServerConfig{
+                                              .listen_host = "0.0.0.0",
+                                              .listen_port = 0,
+                                              .allow_initial_setup = false,
+                                          })
+                  .has_value());
+  // Non-loopback with allow_initial_setup=true but missing callback must still fail.
+  CHECK_FALSE(nxdrop::AdminServer::create(nxdrop::AdminServerConfig{
+                                              .listen_host = "0.0.0.0",
+                                              .listen_port = 0,
+                                              .allow_initial_setup = true,
+                                          })
+                  .has_value());
+
+  const NXDROP_TU::TempFileGuard cfg_file("admin_setup_mode.toml");
+  const std::string initial_toml =
+      nxdrop::serialize_config_to_toml(nxdrop::make_default_config(cfg_file.path.string()));
+  REQUIRE(nxdrop::save_config_to_file(cfg_file.path.string(), initial_toml).has_value());
+  auto cfg_res = nxdrop::load_config_from_file(cfg_file.path.string());
+  REQUIRE(cfg_res.has_value());
+
+  nxdrop::ConfigManager config_manager(*cfg_res, cfg_file.path.string(), nullptr, nullptr, nullptr, nullptr);
+  nxdrop::Metrics metrics(1);
+
+  auto admin_res = nxdrop::AdminServer::create(nxdrop::AdminServerConfig{
+      .listen_host = "0.0.0.0",
+      .listen_port = 0,
+      .session_ttl_secs = 3600,
+      .allow_initial_setup = true,
+      .on_set_credentials =
+          [&config_manager](std::string_view u, std::string_view h) {
+            return config_manager.set_admin_credentials(std::string(u), std::string(h));
+          },
+      .metrics = &metrics,
+  });
+  REQUIRE(admin_res.has_value());
+  auto &admin = **admin_res;
+  CHECK(admin.requires_initial_setup());
+  REQUIRE(admin.start().has_value());
+
+  httplib::Client cli("127.0.0.1", admin.bound_port());
+
+  // 1. Setup mode status and locked endpoints.
+  const auto status_setup = cli.Get("/api/auth/status");
+  REQUIRE(status_setup != nullptr);
+  CHECK(status_setup->status == 200);
+  CHECK(status_setup->body.contains(R"("auth_required":true)"));
+  CHECK(status_setup->body.contains(R"("setup_required":true)"));
+  CHECK(status_setup->body.contains(R"("password_auth":false)"));
+  CHECK(status_setup->body.contains(R"("token_auth":false)"));
+  CHECK(status_setup->body.contains(R"("authenticated":false)"));
+  CHECK(status_setup->body.contains(R"("username":"")"));
+
+  const auto stats_locked = cli.Get("/api/stats");
+  REQUIRE(stats_locked != nullptr);
+  CHECK(stats_locked->status == 403);
+  CHECK(stats_locked->body.contains(R"("setup_required":true)"));
+
+  const auto metrics_locked = cli.Get("/metrics");
+  REQUIRE(metrics_locked != nullptr);
+  CHECK(metrics_locked->status == 403);
+  CHECK(metrics_locked->body.contains(R"("setup_required":true)"));
+
+  // 2. Weak password and invalid username rejected with 400 while staying in setup mode.
+  CHECK(cli.Post("/api/auth/setup", R"({"username":"owner","password":"short"})", "application/json")->status == 400);
+  CHECK(cli.Post("/api/auth/setup", R"({"username":"bad\nuser","password":"strong-password-1"})", "application/json")
+            ->status == 400);
+  CHECK(admin.requires_initial_setup());
+
+  // 3. Valid initial setup persists Argon2id hash, unlocks API, and issues session cookie.
+  const auto setup_ok =
+      cli.Post("/api/auth/setup", R"({"username":" owner ","password":"first-strong-password"})", "application/json");
+  REQUIRE(setup_ok != nullptr);
+  CHECK(setup_ok->status == 200);
+  CHECK(setup_ok->body.contains(R"("ok":true)"));
+  CHECK(setup_ok->body.contains(R"("username":"owner")"));
+  REQUIRE(setup_ok->has_header("Set-Cookie"));
+  CHECK_FALSE(admin.requires_initial_setup());
+
+  const std::string cookie_1_raw = setup_ok->get_header_value("Set-Cookie");
+  const std::string cookie_1 = cookie_1_raw.substr(0, cookie_1_raw.find(';'));
+  const httplib::Headers hdr_1{{"Cookie", cookie_1}};
+
+  const auto persisted_1 = nxdrop::load_config_from_file(cfg_file.path.string());
+  REQUIRE(persisted_1.has_value());
+  CHECK(persisted_1->admin.auth_username == "owner");
+  CHECK(nxdrop::verify_password_argon2id("first-strong-password", persisted_1->admin.auth_password_hash));
+
+  CHECK(cli.Get("/api/stats")->status == 401);
+  CHECK(cli.Get("/api/stats", hdr_1)->status == 200);
+
+  // 4. Repeat setup rejected with 409.
+  CHECK(
+      cli.Post("/api/auth/setup", R"({"username":"attacker","password":"another-strong-password"})", "application/json")
+          ->status == 409);
+
+  // 5. Password rotation validates current_password, rotates creds, invalidates old cookie, and persists hash.
+  CHECK(cli.Post("/api/auth/password", hdr_1,
+                 R"({"current_password":"wrong-password","username":"owner2","password":"second-strong-password"})",
+                 "application/json")
+            ->status == 401);
+  CHECK(cli.Post("/api/auth/password", hdr_1,
+                 R"({"current_password":"first-strong-password","username":"owner2","password":"tiny"})",
+                 "application/json")
+            ->status == 400);
+
+  const auto rotate_ok = cli.Post(
+      "/api/auth/password", hdr_1,
+      R"({"current_password":"first-strong-password","username":"owner2","password":"second-strong-password"})",
+      "application/json");
+  REQUIRE(rotate_ok != nullptr);
+  CHECK(rotate_ok->status == 200);
+  CHECK(rotate_ok->body.contains(R"("ok":true)"));
+  CHECK(rotate_ok->body.contains(R"("username":"owner2")"));
+  REQUIRE(rotate_ok->has_header("Set-Cookie"));
+
+  const std::string cookie_2_raw = rotate_ok->get_header_value("Set-Cookie");
+  const std::string cookie_2 = cookie_2_raw.substr(0, cookie_2_raw.find(';'));
+  const httplib::Headers hdr_2{{"Cookie", cookie_2}};
+
+  CHECK(cli.Get("/api/stats", hdr_1)->status == 401);
+  CHECK(cli.Get("/api/stats", hdr_2)->status == 200);
+
+  const auto persisted_2 = nxdrop::load_config_from_file(cfg_file.path.string());
+  REQUIRE(persisted_2.has_value());
+  CHECK(persisted_2->admin.auth_username == "owner2");
+  CHECK(nxdrop::verify_password_argon2id("second-strong-password", persisted_2->admin.auth_password_hash));
+
+  CHECK(cli.Post("/api/auth/login", R"({"username":"owner","password":"first-strong-password"})", "application/json")
+            ->status == 401);
+  CHECK(cli.Post("/api/auth/login", R"({"username":"owner2","password":"second-strong-password"})", "application/json")
+            ->status == 200);
+
+  // 6. Raw ConfigManager::save must not overwrite configured password credentials.
+  const auto stale_save = config_manager.save(nxdrop::serialize_config_to_toml(*persisted_1));
+  CHECK_FALSE(stale_save.has_value());
+  CHECK(stale_save.error().code == nxdrop::ErrorCode::InvalidArgument);
+
+  admin.stop();
+}
+
+TEST_CASE("make_default_config generates valid container-ready defaults without OpenWrt assumptions",
+          "[config][defaults]") {
+  const auto cfg = nxdrop::make_default_config("/etc/nxdrop/config.toml", "/var/lib/nxdrop");
+  REQUIRE(nxdrop::validate_daemon_config(cfg).has_value());
+
+  CHECK(cfg.server.listen_udp == "0.0.0.0:53");
+  CHECK(cfg.server.listen_tcp == "0.0.0.0:53");
+  CHECK(cfg.upstreams.conditional.empty());
+  CHECK(cfg.rules.dhcp_leases_path.empty());
+  CHECK(cfg.clients.empty());
+  CHECK(cfg.admin.enabled);
+  CHECK(cfg.admin.listen == "0.0.0.0:8080");
+  CHECK(cfg.admin.stats_path == "/var/lib/nxdrop/stats.bin");
+  CHECK(cfg.admin.query_log_path == "/var/lib/nxdrop/queries.tsv");
+  CHECK(cfg.rules.lists_dir == "/etc/nxdrop/lists");
+
+  bool has_normal = false;
+  bool has_tif = false;
+  for (const auto &fl : cfg.rules.lists) {
+    CHECK(fl.enabled);
+    CHECK_FALSE(fl.url.empty());
+    if (fl.name == "hagezi-multi-normal") {
+      has_normal = true;
+    } else if (fl.name == "hagezi-tif") {
+      has_tif = true;
+    }
+  }
+  CHECK(has_normal);
+  CHECK(has_tif);
+
+  const auto reparsed = nxdrop::load_config_from_string(nxdrop::serialize_config_to_toml(cfg));
+  REQUIRE(reparsed.has_value());
+  CHECK(nxdrop::validate_daemon_config(*reparsed).has_value());
+  CHECK(reparsed->admin.listen == "0.0.0.0:8080");
+}
+
+namespace {
+namespace NXDROP_TU {
+
+[[nodiscard]] std::vector<std::string> build_child_env_storage(const std::vector<std::string> &overrides) {
+  std::vector<std::string> storage;
+  if (::environ != nullptr) {
+    for (char *const *p = ::environ; *p != nullptr; ++p) {
+      const std::string_view entry(*p);
+      const std::size_t eq = entry.find('=');
+      const std::string_view key = (eq == std::string_view::npos) ? entry : entry.substr(0, eq);
+      const bool overridden = std::ranges::any_of(overrides, [&](const std::string &ov) {
+        const std::size_t oeq = ov.find('=');
+        return oeq != std::string::npos && std::string_view(ov).substr(0, oeq) == key;
+      });
+      if (!overridden) {
+        storage.emplace_back(entry);
+      }
+    }
+  }
+  for (const std::string &ov : overrides) {
+    storage.push_back(ov);
+  }
+  return storage;
+}
+
+[[nodiscard]] std::vector<char *> build_envp(std::vector<std::string> &storage) {
+  std::vector<char *> envp;
+  envp.reserve(storage.size() + 1U);
+  for (std::string &s : storage) {
+    envp.push_back(s.data());
+  }
+  envp.push_back(nullptr);
+  return envp;
+}
+
+[[nodiscard]] int run_cli_capture(const std::filesystem::path &exe, const std::vector<std::string> &args,
+                                  const std::vector<std::string> &env_overrides = {}) {
+  std::vector<std::string> env_storage = build_child_env_storage(env_overrides);
+  std::vector<char *> envp = build_envp(env_storage);
+  std::string exe_str = exe.string();
+  std::vector<std::string> arg_storage = args;
+  std::vector<char *> argv;
+  argv.reserve(arg_storage.size() + 2U);
+  argv.push_back(exe_str.data());
+  for (std::string &a : arg_storage) {
+    argv.push_back(a.data());
+  }
+  argv.push_back(nullptr);
+
+  const pid_t pid = ::fork();
+  if (pid < 0) {
+    return -1;
+  }
+  if (pid == 0) {
+    const int devnull = ::open("/dev/null", O_WRONLY | O_CLOEXEC);
+    if (devnull >= 0) {
+      (void)::dup2(devnull, STDOUT_FILENO);
+      (void)::dup2(devnull, STDERR_FILENO);
+      (void)::close(devnull);
+    }
+    ::execve(exe_str.c_str(), argv.data(), envp.data());
+    ::_exit(127);
+  }
+  int status = 0;
+  (void)::waitpid(pid, &status, 0);
+  return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+[[nodiscard]] bool run_daemon_briefly_with_env(const std::filesystem::path &exe,
+                                               const std::filesystem::path &config_path,
+                                               const std::vector<std::string> &env_overrides) {
+  std::vector<std::string> env_storage = build_child_env_storage(env_overrides);
+  std::vector<char *> envp = build_envp(env_storage);
+  std::string exe_str = exe.string();
+  std::string flag_str = "--config";
+  std::string cfg_str = config_path.string();
+  std::array<char *, 4> argv{exe_str.data(), flag_str.data(), cfg_str.data(), nullptr};
+
+  std::array<int, 2> pipe_fds{-1, -1};
+  if (::pipe2(pipe_fds.data(), O_CLOEXEC) != 0) {
+    return false;
+  }
+  const pid_t pid = ::fork();
+  if (pid < 0) {
+    (void)::close(pipe_fds[0]);
+    (void)::close(pipe_fds[1]);
+    return false;
+  }
+  if (pid == 0) {
+    (void)::close(pipe_fds[0]);
+    (void)::dup2(pipe_fds[1], STDOUT_FILENO);
+    (void)::close(pipe_fds[1]);
+    const int devnull = ::open("/dev/null", O_WRONLY | O_CLOEXEC);
+    if (devnull >= 0) {
+      (void)::dup2(devnull, STDERR_FILENO);
+      (void)::close(devnull);
+    }
+    ::execve(exe_str.c_str(), argv.data(), envp.data());
+    ::_exit(127);
+  }
+  (void)::close(pipe_fds[1]);
+  (void)::fcntl(pipe_fds[0], F_SETFL, O_NONBLOCK);
+
+  std::string output;
+  std::array<char, 512> buf{};
+  bool ready = false;
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+  while (std::chrono::steady_clock::now() < deadline) {
+    const ssize_t n = ::read(pipe_fds[0], buf.data(), buf.size());
+    if (n > 0) {
+      output.append(buf.data(), static_cast<std::size_t>(n));
+      if (output.contains("running (")) {
+        ready = true;
+        break;
+      }
+    } else if (n == 0) {
+      break;
+    } else {
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+  }
+  (void)::close(pipe_fds[0]);
+
+  (void)::kill(pid, SIGTERM);
+  int status = 0;
+  for (int i = 0; i < 100; ++i) {
+    if (::waitpid(pid, &status, WNOHANG) == pid) {
+      return ready && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  }
+  (void)::kill(pid, SIGKILL);
+  (void)::waitpid(pid, &status, 0);
+  return false;
+}
+
+} // namespace NXDROP_TU
+} // namespace
+
+TEST_CASE("CLI --init-config creates valid config and env password bootstrap is idempotent",
+          "[cli][config][auth][e2e]") {
+  const std::filesystem::path exe = std::filesystem::read_symlink("/proc/self/exe").parent_path() / "nxdrop";
+  REQUIRE(std::filesystem::exists(exe));
+
+  const std::filesystem::path dir =
+      std::filesystem::temp_directory_path() / ("nxdrop_cli_init_test_" + std::to_string(::getpid()));
+  std::filesystem::remove_all(dir);
+  struct DirGuard {
+    std::filesystem::path path;
+    ~DirGuard() {
+      std::error_code ec;
+      std::filesystem::remove_all(path, ec);
+    }
+  };
+  const DirGuard dir_guard{.path = dir};
+
+  const std::filesystem::path cfg_path = dir / "cfg" / "config.toml";
+  const std::filesystem::path data_dir = dir / "data";
+  REQUIRE(NXDROP_TU::run_cli_capture(exe, {"--config", cfg_path.string(), "--init-config", "--validate-config"},
+                                     {"NXDROP_DATA_DIR=" + data_dir.string()}) == 0);
+  REQUIRE(std::filesystem::exists(cfg_path));
+
+  auto init_cfg = nxdrop::load_config_from_file(cfg_path.string());
+  REQUIRE(init_cfg.has_value());
+  CHECK(init_cfg->admin.listen == "0.0.0.0:8080");
+  CHECK(init_cfg->admin.stats_path == (data_dir / "stats.bin").string());
+  CHECK(init_cfg->admin.query_log_path == (data_dir / "queries.tsv").string());
+  CHECK(init_cfg->upstreams.conditional.empty());
+
+  // Strip remote lists and bind loopback ephemeral ports so daemon boots offline without root.
+  init_cfg->server.listen_udp = "127.0.0.1:0";
+  init_cfg->server.listen_tcp.clear();
+  init_cfg->server.workers = 1;
+  init_cfg->rules.lists.clear();
+  init_cfg->rules.update_interval_secs = 0;
+  init_cfg->admin.enabled = false;
+  init_cfg->admin.stats_path.clear();
+  init_cfg->admin.query_log_path.clear();
+  REQUIRE(nxdrop::save_config_to_file(cfg_path.string(), nxdrop::serialize_config_to_toml(*init_cfg)).has_value());
+
+  REQUIRE(NXDROP_TU::run_daemon_briefly_with_env(
+      exe, cfg_path,
+      {"NXDROP_ADMIN_USER=envadmin", "NXDROP_ADMIN_PASSWORD=bootstrap-secret-123", "NXDROP_ADMIN_PASSWORD_FILE="}));
+
+  const auto bootstrapped = nxdrop::load_config_from_file(cfg_path.string());
+  REQUIRE(bootstrapped.has_value());
+  CHECK(bootstrapped->admin.auth_username == "envadmin");
+  CHECK(nxdrop::verify_password_argon2id("bootstrap-secret-123", bootstrapped->admin.auth_password_hash));
+
+  const std::string saved_hash = bootstrapped->admin.auth_password_hash;
+
+  // Second boot with different env vars (and a missing password file) must leave existing credentials untouched.
+  REQUIRE(NXDROP_TU::run_daemon_briefly_with_env(exe, cfg_path,
+                                                 {"NXDROP_ADMIN_USER=otheradmin",
+                                                  "NXDROP_ADMIN_PASSWORD=should-not-overwrite-999",
+                                                  "NXDROP_ADMIN_PASSWORD_FILE=" + (dir / "removed-secret").string()}));
+
+  const auto after_restart = nxdrop::load_config_from_file(cfg_path.string());
+  REQUIRE(after_restart.has_value());
+  CHECK(after_restart->admin.auth_username == "envadmin");
+  CHECK(after_restart->admin.auth_password_hash == saved_hash);
 }

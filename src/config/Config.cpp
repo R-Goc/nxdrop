@@ -8,6 +8,7 @@
 #include <charconv>
 #include <common/FileUtil.hpp>
 #include <cstdio>
+#include <filesystem>
 #include <format>
 #include <limits>
 #include <obs/QueryLog.hpp>
@@ -1176,6 +1177,69 @@ Result<SocketAddr> parse_host_port(std::string_view spec, std::uint16_t default_
   return SocketAddr::parse(hp->first, hp->second);
 }
 
+NxdropConfig make_default_config(std::string_view config_path, std::string_view data_dir) {
+  NxdropConfig cfg{};
+  cfg.server.listen_udp = "0.0.0.0:53";
+  cfg.server.listen_tcp = "0.0.0.0:53";
+  cfg.server.workers = 0;
+  cfg.server.reuse_port = true;
+  cfg.server.io_backend = IoBackendPreference::Auto;
+  cfg.server.block_mode = BlockMode::NullIp;
+  cfg.server.blocked_response_ttl = kDefaultBlockedTtl;
+
+  cfg.upstreams.policy = UpstreamPolicy::Fastest;
+  cfg.upstreams.timeout_ms = 2000;
+  for (const std::string_view url :
+       {"tls://1.1.1.1:853", "https://dns.quad9.net/dns-query", "quic://dns.adguard-dns.com:853"}) {
+    if (auto ep = parse_upstream_url(url); ep) {
+      cfg.upstreams.servers.push_back(std::move(*ep));
+    }
+  }
+  for (const std::string_view url : {"udp://9.9.9.9:53", "udp://1.1.1.1:53"}) {
+    if (auto ep = parse_upstream_url(url); ep) {
+      cfg.upstreams.fallbacks.push_back(std::move(*ep));
+    }
+  }
+  cfg.upstreams.bootstrap = {"1.1.1.1:53", "9.9.9.9:53"};
+  cfg.upstreams.use_private_rdns = true;
+
+  std::filesystem::path lists_dir = "/etc/nxdrop/lists";
+  if (!config_path.empty()) {
+    const std::filesystem::path parent = std::filesystem::path(config_path).parent_path();
+    lists_dir = parent.empty() ? std::filesystem::path("lists") : (parent / "lists");
+  }
+  cfg.rules.update_interval_secs = 3600;
+  cfg.rules.lists_dir = lists_dir.string();
+  for (const TrustedFilterList &item : trusted_filter_list_catalog()) {
+    if (!item.recommended) {
+      continue;
+    }
+    const std::string id(item.id);
+    cfg.rules.lists.push_back(FilterListConfig{
+        .name = id,
+        .path = (lists_dir / (id + ".txt")).string(),
+        .url = std::string(item.url),
+        .enabled = true,
+        .whitelist = false,
+        .clients = {},
+        .tags = {},
+    });
+  }
+
+  cfg.admin.enabled = true;
+  cfg.admin.listen = "0.0.0.0:8080";
+  cfg.admin.session_ttl_secs = 86400;
+  cfg.admin.query_log_flush_secs = 60;
+  cfg.admin.query_log_compress = true;
+  cfg.admin.query_log_retention_days = 30;
+  if (!data_dir.empty()) {
+    const std::filesystem::path ddir(data_dir);
+    cfg.admin.stats_path = (ddir / "stats.bin").string();
+    cfg.admin.query_log_path = (ddir / "queries.tsv").string();
+  }
+  return cfg;
+}
+
 Result<NxdropConfig> load_config_from_string(std::string_view toml_text) {
   toml::table tbl;
   try {
@@ -1338,6 +1402,16 @@ Status save_config_to_file(const std::string &path, std::string_view toml_text) 
   if (path.empty()) {
     return std::unexpected(
         Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "config path must not be empty"});
+  }
+  const std::filesystem::path parent = std::filesystem::path(path).parent_path();
+  if (!parent.empty()) {
+    std::error_code ec;
+    std::filesystem::create_directories(parent, ec);
+    if (ec) {
+      return std::unexpected(Error{.code = ErrorCode::IoError,
+                                   .sys_errno = ec.value(),
+                                   .message = "failed to create parent directory for config file"});
+    }
   }
   return write_file_atomic(path, toml_text, 0600U);
 }
