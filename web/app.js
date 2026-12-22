@@ -60,6 +60,9 @@
     cfgPasswordConfigured: false,
     catalog: [],
     catalogCategory: 'all',
+    catalogPendingIds: new Set(),
+    listRemovingNames: new Set(),
+    starterInstallProgress: '',
     installedLists: [],
     services: [],
     blockedServices: [],
@@ -1009,7 +1012,11 @@
       : '';
 
     const pendingStarter = items.filter((c) => c.recommended && !c.installed);
-    if (pendingStarter.length > 0) {
+    if (state.starterInstallProgress) {
+      starterBtn.textContent = state.starterInstallProgress;
+      starterBtn.disabled = true;
+      starterBtn.classList.remove('hidden');
+    } else if (pendingStarter.length > 0) {
       starterBtn.textContent = 'Install Recommended Starter (' + pendingStarter.length + ')';
       starterBtn.disabled = false;
       starterBtn.classList.remove('hidden');
@@ -1054,15 +1061,24 @@
         const matchedList = item.installed
           ? installed.find((l) => (l.url && l.url === item.url) || l.name === item.id || l.name === item.name)
           : null;
-        const removeName = (matchedList && matchedList.name) ? matchedList.name : item.id;
+        const removeName = matchedList ? (matchedList.name || '') : item.id;
         const metaHtml = item.recommended
           ? '<div class="catalog-meta"><span class="badge b-recommended">Recommended</span></div>'
           : '';
-        const actions = item.installed
-          ? '<span class="badge b-installed">Installed</span>' +
-            '<button type="button" class="btn btn-danger btn-sm" data-del-list="' + esc(removeName) + '">Remove</button>'
-          : '<span></span>' +
-            '<button type="button" class="btn btn-pri btn-sm" data-install-catalog="' + esc(item.id) + '">Install</button>';
+        let actions;
+        if (item.installed) {
+          actions = '<span class="badge b-installed">Installed</span>';
+          if (removeName) {
+            const removing = state.listRemovingNames.has(removeName);
+            actions += '<button type="button" class="btn btn-danger btn-sm" data-del-list="' + esc(removeName) + '"' +
+              (removing ? ' disabled' : '') + '>' + (removing ? 'Removing...' : 'Remove') + '</button>';
+          }
+        } else {
+          const installing = state.catalogPendingIds.has(item.id);
+          actions = '<span></span>' +
+            '<button type="button" class="btn btn-pri btn-sm" data-install-catalog="' + esc(item.id) + '"' +
+            (installing ? ' disabled' : '') + '>' + (installing ? 'Downloading...' : 'Install') + '</button>';
+        }
         return '<article class="catalog-card">' +
           '<div class="catalog-head">' +
             '<div class="catalog-title">' + esc(item.name) + '</div>' +
@@ -1227,16 +1243,16 @@
       $('filterListsBody').innerHTML = lists.length ? lists.map((l) => {
         const badges = [];
         if (l.enabled === false) {
-          badges.push('<span class="badge b-degraded">Disabled</span>');
+          badges.push('<span class="badge b-idle">Disabled</span>');
         }
         if (l.whitelist === true) {
           badges.push('<span class="badge b-allow">Allowlist</span>');
         }
         (Array.isArray(l.clients) ? l.clients : []).forEach((c) => {
-          if (c) badges.push('<span class="badge b-category">client: ' + esc(c) + '</span>');
+          if (c) badges.push('<span class="badge b-category badge-scope">client: ' + esc(c) + '</span>');
         });
         (Array.isArray(l.tags) ? l.tags : []).forEach((t) => {
-          if (t) badges.push('<span class="badge b-category">tag: ' + esc(t) + '</span>');
+          if (t) badges.push('<span class="badge b-category badge-scope">tag: ' + esc(t) + '</span>');
         });
         const nameHtml = badges.length
           ? '<div class="list-name-cell"><span>' + esc(l.name || '-') + '</span><span class="list-meta-badges">' + badges.join('') + '</span></div>'
@@ -1267,43 +1283,46 @@
     }
   }
 
-  async function installCatalogList(id, btn) {
-    const origText = btn ? btn.textContent : '';
-    if (btn) {
-      btn.disabled = true;
-      btn.textContent = 'Downloading...';
-    }
+  async function installCatalogList(id) {
+    if (state.catalogPendingIds.has(id)) return;
+    state.catalogPendingIds.add(id);
+    renderCatalog(state.catalog, state.installedLists);
     try {
       const r = await apiJson('/api/lists', 'POST', { id });
       state.cfgLoaded = false;
       showToast('Installed ' + id + ' (gen #' + r.generation + ', ' + fmtNum(r.rule_count) + ' rules)', 'ok');
       await refreshRules();
     } catch (err) {
-      if (btn) {
-        btn.disabled = false;
-        btn.textContent = origText;
-      }
       if (err.status !== 401) showToast('Install failed: ' + err.message, 'err');
+    } finally {
+      state.catalogPendingIds.delete(id);
+      renderCatalog(state.catalog, state.installedLists);
     }
   }
 
   async function removeFilterList(name, btn) {
+    if (state.listRemovingNames.has(name)) return;
+    state.listRemovingNames.add(name);
     const origText = btn ? btn.textContent : '';
     if (btn) {
       btn.disabled = true;
       btn.textContent = 'Removing...';
     }
+    renderCatalog(state.catalog, state.installedLists);
     try {
       const r = await apiJson('/api/lists', 'DELETE', { name });
       state.cfgLoaded = false;
       showToast('Removed list ' + name + ' (gen #' + r.generation + ', ' + fmtNum(r.rule_count) + ' rules)', 'ok');
       await refreshRules();
     } catch (err) {
-      if (btn) {
+      if (err.status !== 401) showToast('Remove list failed: ' + err.message, 'err');
+    } finally {
+      state.listRemovingNames.delete(name);
+      renderCatalog(state.catalog, state.installedLists);
+      if (btn && btn.isConnected) {
         btn.disabled = false;
         btn.textContent = origText;
       }
-      if (err.status !== 401) showToast('Remove list failed: ' + err.message, 'err');
     }
   }
 
@@ -2371,7 +2390,7 @@
       }
       const installBtn = ev.target.closest('[data-install-catalog]');
       if (installBtn) {
-        installCatalogList(installBtn.dataset.installCatalog, installBtn);
+        installCatalogList(installBtn.dataset.installCatalog);
         return;
       }
       const delListBtn = ev.target.closest('[data-del-list]');
@@ -2602,31 +2621,42 @@
     });
 
     $('installStarterBtn').addEventListener('click', async () => {
-      const pending = (state.catalog || []).filter((c) => c.recommended && !c.installed);
+      if (state.starterInstallProgress) return;
+      const pending = (state.catalog || []).filter((c) => c.recommended && !c.installed && !state.catalogPendingIds.has(c.id));
       if (!pending.length) return;
-      const btn = $('installStarterBtn');
-      btn.disabled = true;
       let installedCount = 0;
       let failedCount = 0;
       let lastErr = '';
-      for (let i = 0; i < pending.length; i++) {
-        btn.textContent = 'Installing ' + (i + 1) + '/' + pending.length + '...';
-        try {
-          await apiJson('/api/lists', 'POST', { id: pending[i].id });
-          installedCount++;
-        } catch (err) {
-          if (err.status === 401) return;
-          failedCount++;
-          lastErr = err.message;
+      try {
+        for (let i = 0; i < pending.length; i++) {
+          const itemId = pending[i].id;
+          if (state.catalogPendingIds.has(itemId)) continue;
+          state.starterInstallProgress = 'Installing ' + (i + 1) + '/' + pending.length + '...';
+          state.catalogPendingIds.add(itemId);
+          renderCatalog(state.catalog, state.installedLists);
+          try {
+            await apiJson('/api/lists', 'POST', { id: itemId });
+            installedCount++;
+          } catch (err) {
+            if (err.status === 401) return;
+            failedCount++;
+            lastErr = err.message;
+          } finally {
+            state.catalogPendingIds.delete(itemId);
+          }
         }
+        state.cfgLoaded = false;
+        if (failedCount === 0) {
+          showToast('Installed ' + installedCount + ' recommended list' + (installedCount === 1 ? '' : 's'), 'ok');
+        } else {
+          showToast('Installed ' + installedCount + ', ' + failedCount + ' failed (' + lastErr + ')', 'warn');
+        }
+        state.starterInstallProgress = '';
+        await refreshRules();
+      } finally {
+        state.starterInstallProgress = '';
+        renderCatalog(state.catalog, state.installedLists);
       }
-      state.cfgLoaded = false;
-      if (failedCount === 0) {
-        showToast('Installed ' + installedCount + ' recommended list' + (installedCount === 1 ? '' : 's'), 'ok');
-      } else {
-        showToast('Installed ' + installedCount + ', ' + failedCount + ' failed (' + lastErr + ')', 'warn');
-      }
-      await refreshRules();
     });
 
     $('addRuleForm').addEventListener('submit', async (ev) => {

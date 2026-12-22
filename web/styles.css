@@ -530,6 +530,7 @@ textarea {
 .pill-warn, .b-rewrite, .b-stale { background: var(--warn-bg); color: var(--warn); }
 .pill-info, .b-proto, .b-recommended { background: var(--info-bg); color: var(--info); }
 .pill-muted, .b-miss, .b-idle, .b-category { background: var(--code-bg); color: var(--muted); }
+.badge-scope { text-transform: none; }
 
 /* Schedule bar & Trusted Filter List catalog */
 .schedule-bar {
@@ -575,6 +576,11 @@ textarea {
 
 .catalog-pill:hover {
   border-color: var(--accent);
+}
+
+.catalog-pill:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
 .catalog-pill.active {
