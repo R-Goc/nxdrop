@@ -236,6 +236,13 @@ Result<ConfigSaveResult> ConfigManager::save(std::string_view toml_text) {
 
   const std::scoped_lock lock(mu_);
   const bool preserved_secrets = preserve_admin_secrets(current_.admin, next_cfg.admin);
+  if (!current_.admin.auth_password_hash.empty() &&
+      (next_cfg.admin.auth_username != current_.admin.auth_username ||
+       next_cfg.admin.auth_password_hash != current_.admin.auth_password_hash)) {
+    return std::unexpected(Error{.code = ErrorCode::InvalidArgument,
+                                 .sys_errno = 0,
+                                 .message = "use /api/auth/password to change configured admin password credentials"});
+  }
 
   if (!config_path_.empty()) {
     const std::string to_write = preserved_secrets ? serialize_config_to_toml(next_cfg) : std::string(toml_text);

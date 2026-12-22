@@ -323,6 +323,15 @@
       try { data = await res.json(); } catch (_) { data = null; }
       if (!res.ok) {
         const msg = (data && data.error) ? data.error : ('Setup failed (HTTP ' + res.status + ')');
+        if (res.status === 409) {
+          await checkAuthStatus();
+          if (!state.setupRequired) {
+            showToast('Initial setup was already completed. Please sign in.', 'warn');
+          } else {
+            showSetupGate(msg);
+          }
+          return false;
+        }
         showSetupGate(msg);
         return false;
       }
@@ -341,8 +350,10 @@
       setTab(initialTab, false);
       return true;
     } catch (err) {
-      setConnState('err', 'Offline', 'Cannot reach admin server');
-      showSetupGate('Cannot reach nxdrop admin server: ' + err.message);
+      await checkAuthStatus();
+      if (state.setupRequired) {
+        showSetupGate('Cannot reach nxdrop admin server: ' + err.message);
+      }
       return false;
     } finally {
       submitBtn.disabled = false;
@@ -412,14 +423,15 @@
     const headers = trimmed ? { Authorization: 'Bearer ' + trimmed } : {};
     try {
       const res = await fetch('/api/stats', { headers, credentials: 'same-origin' });
-      if (res.status === 403 && data && data.setup_required) {
-      showSetupGate('');
-      const err = new Error('Initial admin setup required');
-      err.status = 403;
-      err.data = data;
-      throw err;
-    }
-    if (res.status === 401) {
+      if (res.status === 403) {
+        let data = null;
+        try { data = await res.json(); } catch (_) { data = null; }
+        if (data && data.setup_required) {
+          showSetupGate('');
+          return false;
+        }
+      }
+      if (res.status === 401) {
         state.token = trimmed;
         const msg = userSubmitted
           ? (trimmed

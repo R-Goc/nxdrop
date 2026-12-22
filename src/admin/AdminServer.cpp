@@ -1236,6 +1236,7 @@ struct AdminServer::Impl {
   struct SessionEntry {
     std::string username;
     std::chrono::steady_clock::time_point expires_at;
+    std::uint64_t credential_version{0};
   };
 
   static constexpr std::size_t kMaxSessions = 64U;
@@ -1249,6 +1250,7 @@ struct AdminServer::Impl {
   mutable std::mutex setup_mu;
   mutable std::mutex auth_mu;
   AdminAuthMode auth_mode{AdminAuthMode::Open};
+  std::uint64_t credential_version{0};
   mutable std::mutex session_mu;
   mutable std::unordered_map<std::string, SessionEntry> sessions;
   mutable std::mutex rate_mu;
@@ -1299,38 +1301,35 @@ struct AdminServer::Impl {
   }
 
   [[nodiscard]] std::optional<std::string> validate_session_cookie(const httplib::Request &req) const {
-    if (!has_password_auth()) {
-      return std::nullopt;
-    }
     const std::string cookie_hdr = req.get_header_value("Cookie");
     const std::string_view token = NXDROP_TU::extract_cookie_value(cookie_hdr, "nxdrop_session");
     if (token.empty()) {
       return std::nullopt;
     }
     const auto now = std::chrono::steady_clock::now();
-    const std::scoped_lock lock(session_mu);
+    const std::scoped_lock lock(auth_mu, session_mu);
+    if (!has_password_auth_locked()) {
+      return std::nullopt;
+    }
     const auto it = sessions.find(std::string(token));
     if (it == sessions.end()) {
       return std::nullopt;
     }
-    if (now >= it->second.expires_at) {
+    if (now >= it->second.expires_at || it->second.credential_version != credential_version) {
       sessions.erase(it);
       return std::nullopt;
     }
     return it->second.username;
   }
 
-  [[nodiscard]] std::optional<std::string> create_session(std::string_view username) const {
-    auto token = NXDROP_TU::generate_session_token();
-    if (!token.has_value()) {
-      return std::nullopt;
-    }
+  void insert_session_locked(const std::string &token, std::string_view username, std::uint64_t cred_ver) const {
     const auto now = std::chrono::steady_clock::now();
     const std::uint32_t ttl = (config.session_ttl_secs > 0U) ? config.session_ttl_secs : 86400U;
     const auto expires_at = now + std::chrono::seconds(ttl);
 
-    const std::scoped_lock lock(session_mu);
-    std::erase_if(sessions, [&](const auto &kv) { return now >= kv.second.expires_at; });
+    std::erase_if(sessions, [&](const auto &kv) {
+      return now >= kv.second.expires_at || kv.second.credential_version != cred_ver;
+    });
     while (sessions.size() >= kMaxSessions) {
       auto oldest = sessions.begin();
       for (auto it = sessions.begin(); it != sessions.end(); ++it) {
@@ -1340,8 +1339,19 @@ struct AdminServer::Impl {
       }
       sessions.erase(oldest);
     }
-    sessions.emplace(*token, SessionEntry{.username = std::string(username), .expires_at = expires_at});
-    return token;
+    sessions.emplace(
+        token,
+        SessionEntry{.username = std::string(username), .expires_at = expires_at, .credential_version = cred_ver});
+  }
+
+  [[nodiscard]] bool try_insert_session_for_version(const std::string &token, std::string_view username,
+                                                    std::uint64_t expected_version) const {
+    const std::scoped_lock lock(auth_mu, session_mu);
+    if (!has_password_auth_locked() || credential_version != expected_version) {
+      return false;
+    }
+    insert_session_locked(token, username, expected_version);
+    return true;
   }
 
   void remove_session_cookie(const httplib::Request &req) const {
@@ -1493,6 +1503,13 @@ struct AdminServer::Impl {
       return;
     }
 
+    const auto token = NXDROP_TU::generate_session_token();
+    if (!token.has_value()) {
+      res.status = 500;
+      res.set_content(R"({"error":"failed to create session"})", "application/json");
+      return;
+    }
+
     const auto hash = hash_password_argon2id(*password_opt);
     if (!hash) {
       res.status = 500;
@@ -1507,17 +1524,13 @@ struct AdminServer::Impl {
     }
 
     {
-      const std::scoped_lock auth_lock(auth_mu);
+      const std::scoped_lock lock(auth_mu, session_mu);
       config.auth_username = *trimmed_user;
       config.auth_password_hash = *hash;
       auth_mode = AdminAuthMode::Enforced;
-    }
-
-    const auto token = create_session(*trimmed_user);
-    if (!token.has_value()) {
-      res.status = 500;
-      res.set_content(R"({"error":"failed to create session"})", "application/json");
-      return;
+      ++credential_version;
+      sessions.clear();
+      insert_session_locked(*token, *trimmed_user, credential_version);
     }
 
     const std::uint32_t ttl = (config.session_ttl_secs > 0U) ? config.session_ttl_secs : 86400U;
@@ -1576,6 +1589,13 @@ struct AdminServer::Impl {
       return;
     }
 
+    const auto token = NXDROP_TU::generate_session_token();
+    if (!token.has_value()) {
+      res.status = 500;
+      res.set_content(R"({"error":"failed to create session"})", "application/json");
+      return;
+    }
+
     const auto hash = hash_password_argon2id(*password_opt);
     if (!hash) {
       res.status = 500;
@@ -1589,23 +1609,15 @@ struct AdminServer::Impl {
     }
 
     {
-      const std::scoped_lock auth_lock(auth_mu);
+      const std::scoped_lock lock(auth_mu, session_mu);
       config.auth_username = *trimmed_user;
       config.auth_password_hash = *hash;
       auth_mode = AdminAuthMode::Enforced;
-    }
-    {
-      const std::scoped_lock session_lock(session_mu);
+      ++credential_version;
       sessions.clear();
+      insert_session_locked(*token, *trimmed_user, credential_version);
     }
     clear_login_failures(req.remote_addr);
-
-    const auto token = create_session(*trimmed_user);
-    if (!token.has_value()) {
-      res.status = 500;
-      res.set_content(R"({"error":"failed to create session"})", "application/json");
-      return;
-    }
 
     const std::uint32_t ttl = (config.session_ttl_secs > 0U) ? config.session_ttl_secs : 86400U;
     res.set_header("Set-Cookie", build_session_cookie_header(*token, ttl));
@@ -1620,11 +1632,13 @@ struct AdminServer::Impl {
     }
     std::string expected_user;
     std::string expected_hash;
+    std::uint64_t expected_version = 0;
     {
       const std::scoped_lock lock(auth_mu);
       if (has_password_auth_locked()) {
         expected_user = config.auth_username;
         expected_hash = config.auth_password_hash;
+        expected_version = credential_version;
       }
     }
     if (expected_hash.empty()) {
@@ -1656,14 +1670,19 @@ struct AdminServer::Impl {
       return;
     }
 
-    clear_login_failures(req.remote_addr);
-    const auto token = create_session(expected_user);
+    const auto token = NXDROP_TU::generate_session_token();
     if (!token.has_value()) {
       res.status = 500;
       res.set_content(R"({"error":"failed to create session"})", "application/json");
       return;
     }
+    if (!try_insert_session_for_version(*token, expected_user, expected_version)) {
+      res.status = 401;
+      res.set_content(R"({"error":"invalid username or password"})", "application/json");
+      return;
+    }
 
+    clear_login_failures(req.remote_addr);
     const std::uint32_t ttl = (config.session_ttl_secs > 0U) ? config.session_ttl_secs : 86400U;
     res.set_header("Set-Cookie", build_session_cookie_header(*token, ttl));
     res.status = 200;

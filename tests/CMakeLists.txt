@@ -10,6 +10,7 @@ add_executable(nxdrop_tests
 
 target_link_libraries(nxdrop_tests PRIVATE nxdrop_core Catch2::Catch2WithMain)
 target_precompile_headers(nxdrop_tests PRIVATE ${CMAKE_SOURCE_DIR}/src/Pch.hpp)
+add_dependencies(nxdrop_tests nxdrop)
 
 set_target_properties(nxdrop_tests PROPERTIES
     UNITY_BUILD ON

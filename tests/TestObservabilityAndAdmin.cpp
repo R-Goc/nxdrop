@@ -4302,6 +4302,11 @@ TEST_CASE("AdminServer initial setup mode locks endpoints, completes setup once,
   CHECK(cli.Post("/api/auth/login", R"({"username":"owner2","password":"second-strong-password"})", "application/json")
             ->status == 200);
 
+  // 6. Raw ConfigManager::save must not overwrite configured password credentials.
+  const auto stale_save = config_manager.save(nxdrop::serialize_config_to_toml(*persisted_1));
+  CHECK_FALSE(stale_save.has_value());
+  CHECK(stale_save.error().code == nxdrop::ErrorCode::InvalidArgument);
+
   admin.stop();
 }
 
@@ -4522,7 +4527,8 @@ TEST_CASE("CLI --init-config creates valid config and env password bootstrap is 
   REQUIRE(nxdrop::save_config_to_file(cfg_path.string(), nxdrop::serialize_config_to_toml(*init_cfg)).has_value());
 
   REQUIRE(NXDROP_TU::run_daemon_briefly_with_env(
-      exe, cfg_path, {"NXDROP_ADMIN_USER=envadmin", "NXDROP_ADMIN_PASSWORD=bootstrap-secret-123"}));
+      exe, cfg_path,
+      {"NXDROP_ADMIN_USER=envadmin", "NXDROP_ADMIN_PASSWORD=bootstrap-secret-123", "NXDROP_ADMIN_PASSWORD_FILE="}));
 
   const auto bootstrapped = nxdrop::load_config_from_file(cfg_path.string());
   REQUIRE(bootstrapped.has_value());

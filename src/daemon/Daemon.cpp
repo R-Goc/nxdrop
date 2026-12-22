@@ -174,9 +174,10 @@ start_admin_server(const AdminConfig &admin_cfg, const std::string &config_path,
     return std::unexpected(st.error());
   }
   if ((*admin_res)->requires_initial_setup()) {
-    std::println("nxdrop: admin Web UI running in initial setup mode on http://{}:{} "
+    const std::string_view scheme = (!admin_cfg.tls_cert.empty() && !admin_cfg.tls_key.empty()) ? "https" : "http";
+    std::println("nxdrop: admin Web UI running in initial setup mode on {}://{}:{} "
                  "(create an admin account in the browser)",
-                 hp->first, (*admin_res)->bound_port());
+                 scheme, hp->first, (*admin_res)->bound_port());
   }
   return std::move(*admin_res);
 }

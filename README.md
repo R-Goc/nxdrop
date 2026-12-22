@@ -37,11 +37,13 @@ Mount writable persistent directories for `/etc/nxdrop` and `/var/lib/nxdrop` so
 docker run -d \
   --name nxdrop \
   --restart unless-stopped \
-  -p 53:53/udp -p 53:53/tcp -p 8080:8080/tcp \
+  -p 53:53/udp -p 53:53/tcp -p 127.0.0.1:8080:8080/tcp \
   -v nxdrop-config:/etc/nxdrop \
   -v nxdrop-data:/var/lib/nxdrop \
   ghcr.io/r-goc/nxdrop:latest
 ```
+
+To reach the Web UI from other devices on a trusted private LAN, publish `-p 8080:8080/tcp` instead (or place a TLS reverse proxy / configure `admin.tls_cert` and `admin.tls_key` when exposing administration beyond localhost or a trusted LAN).
 
 On first start:
 
@@ -55,7 +57,7 @@ To pre-seed credentials non-interactively on first boot, pass optional environme
 - `NXDROP_ADMIN_PASSWORD`: Initial admin password (minimum 8 characters).
 - `NXDROP_ADMIN_PASSWORD_FILE`: Path to a file containing the initial admin password (preferred for secrets mounts).
 
-The entrypoint initializes volume ownership and drops to the unprivileged `nxdrop` user via `setpriv` with ambient `CAP_NET_BIND_SERVICE` when possible (and falls back cleanly when started with `--user` or restricted capabilities). A container example config is included at `/etc/nxdrop/config.toml.example`.
+The entrypoint initializes volume ownership and drops to the unprivileged `nxdrop` user via `setpriv` with ambient `CAP_NET_BIND_SERVICE` (refusing to silently fall back to root unless `NXDROP_ALLOW_ROOT=1` is set; non-root `--user` runs execute directly). A container example config is included at `/etc/nxdrop/config.toml.example`.
 
 ### Proxmox VE (OCI LXC)
 
@@ -65,7 +67,7 @@ Proxmox VE 9.1+ can pull and run the GHCR OCI image directly as an unprivileged 
 2. Enter `ghcr.io/r-goc/nxdrop` (or a pinned tag such as `ghcr.io/r-goc/nxdrop:latest`) and pull the image.
 3. Click **Create CT**, select the pulled `nxdrop` template, keep **Unprivileged container** enabled, and configure networking (static IP recommended for DNS).
 4. Start the container.
-5. Open `http://<ct-ip>:8080` to create your admin account and configure `nxdrop` from the Web UI.
+5. Open `http://<ct-ip>:8080` on your private LAN to create your admin account and configure `nxdrop` from the Web UI (configure `admin.tls_cert` / `admin.tls_key` or a TLS reverse proxy if administering over an untrusted network).
 
 To pre-seed admin credentials in LXC, set `NXDROP_ADMIN_USER` and `NXDROP_ADMIN_PASSWORD` (or `NXDROP_ADMIN_PASSWORD_FILE`) in the container environment.
 
@@ -129,7 +131,7 @@ For local `clang-format`, `clang-tidy`, and repo hygiene pre-commit hooks, see [
    ./build/dev/bin/nxdrop --hash-password
    ```
 
-   Alternatively, pass `NXDROP_ADMIN_USER` and `NXDROP_ADMIN_PASSWORD` (or `NXDROP_ADMIN_PASSWORD_FILE`) on first start.
+   Set both `admin.auth_username` and `admin.auth_password_hash` in `config.toml` before starting the daemon. Alternatively, pass `NXDROP_ADMIN_USER` and `NXDROP_ADMIN_PASSWORD` (or `NXDROP_ADMIN_PASSWORD_FILE`) on first start so `nxdrop` hashes and writes them automatically.
 
 3. Start the daemon:
 

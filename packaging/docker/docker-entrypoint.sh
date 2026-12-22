@@ -17,10 +17,15 @@ if [ "$(id -u)" = "0" ]; then
     uid="$(id -u nxdrop)"
     gid="$(id -g nxdrop)"
     if setpriv --reuid="$uid" --regid="$gid" --clear-groups \
-      --inh-caps=+net_bind_service --ambient-caps=+net_bind_service true 2>/dev/null; then
+      --inh-caps=+net_bind_service --ambient-caps=+net_bind_service \
+      sh -c 'test -w /etc/nxdrop && test -w /var/lib/nxdrop' 2>/dev/null; then
       exec setpriv --reuid="$uid" --regid="$gid" --clear-groups \
         --inh-caps=+net_bind_service --ambient-caps=+net_bind_service /usr/local/bin/nxdrop "$@"
     fi
+  fi
+  if [ "${NXDROP_ALLOW_ROOT:-0}" != "1" ]; then
+    echo "nxdrop: unable to drop privileges to 'nxdrop' with writable /etc/nxdrop and /var/lib/nxdrop; run with --user and writable volumes, allow CAP_SETUID/CAP_SETGID/CAP_CHOWN, or set NXDROP_ALLOW_ROOT=1" >&2
+    exit 1
   fi
 fi
 
