@@ -1378,6 +1378,8 @@ TEST_CASE("RuleEngine evaluates separated multi-star wildcards without backtrack
       check_single("a*b*c|\n", "xxayybyyc", "xxayybyycd");
       check_single("||*ads^\n", "cdn.myads/path", "cdn.myadserver/path");
       check_single("a^*b\n", "foo.a/xyz-b.com", "foo.ab.com");
+      check_single("|*a^*b\n", "a/a/b", "a/a/c");
+      check_single("|*a^*b\n", "a/a\nb", "a/a\nc");
       check_single("*a*b*\n", "zzza111b222", "zzzb111a222");
     }
   }

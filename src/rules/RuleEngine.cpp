@@ -418,7 +418,7 @@ std::string pattern_to_regex(std::string_view pattern) {
     if (prefix.empty() && !has_seg0 && !emitted_any) {
       rx += seg;
     } else {
-      rx += "(?>.*?";
+      rx += "(?>(?s:.*?)";
       rx += seg;
       rx.push_back(')');
     }
@@ -426,7 +426,7 @@ std::string pattern_to_regex(std::string_view pattern) {
   }
 
   if (!emitted_any) {
-    rx += ".*";
+    rx += "(?s:.*)";
   }
   return rx;
 }

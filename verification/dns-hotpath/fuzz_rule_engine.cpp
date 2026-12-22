@@ -111,7 +111,7 @@ std::string ref_pattern_to_regex(std::string_view pattern) {
     if (prefix.empty() && !has_seg0 && !emitted_any) {
       rx += seg;
     } else {
-      rx += "(?>.*?";
+      rx += "(?>(?s:.*?)";
       rx += seg;
       rx.push_back(')');
     }
@@ -119,30 +119,9 @@ std::string ref_pattern_to_regex(std::string_view pattern) {
   }
 
   if (!emitted_any) {
-    rx += ".*";
+    rx += "(?s:.*)";
   }
   return rx;
-}
-
-bool has_raw_regex_limit_or_error(const std::vector<nxdrop::ParsedRule> &rules, std::string_view norm_qname) {
-  if (norm_qname.empty()) {
-    return false;
-  }
-  for (const auto &r : rules) {
-    if (r.kind != nxdrop::RuleKind::Regex) {
-      continue;
-    }
-    for (const bool jit : {false, true}) {
-      auto compiled = nxdrop::Pcre2Pattern::compile(r.pattern, true, jit);
-      if (!compiled.has_value()) {
-        break;
-      }
-      if (compiled->match_outcome(norm_qname) == nxdrop::Pcre2MatchOutcome::LimitOrError) {
-        return true;
-      }
-    }
-  }
-  return false;
 }
 
 std::string ref_canonical_key(const nxdrop::ParsedRule &r) {
@@ -232,12 +211,14 @@ bool ref_modifiers_match(const nxdrop::RuleModifiers &m, const nxdrop::MatchQuer
 struct OracleResult {
   nxdrop::MatchAction action{nxdrop::MatchAction::Allow};
   std::vector<nxdrop::DnsRewriteSpec> rewrites;
+  bool hit_raw_regex_limit{false};
 };
 
 // Naive O(N) linear reference evaluator that bypasses SimpleDomainIndex, BinaryFuseFilter,
-// ShortcutIndex, Tier-3 combined prefilters, PCRE2 JIT, and the 64-bit ListScope bitmask.
+// ShortcutIndex, Tier-3 combined prefilters, and the 64-bit ListScope bitmask (and PCRE2 JIT when enable_jit=false).
 OracleResult evaluate_reference(const std::vector<nxdrop::ParsedRule> &rules,
-                                const std::vector<nxdrop::ListScope> &scopes, const nxdrop::MatchQuery &query) {
+                                const std::vector<nxdrop::ListScope> &scopes, const nxdrop::MatchQuery &query,
+                                bool enable_jit = false) {
   const std::string norm_qname = normalize_qname(query.qname);
   if (norm_qname.empty()) {
     return {};
@@ -257,6 +238,7 @@ OracleResult evaluate_reference(const std::vector<nxdrop::ParsedRule> &rules,
     }
   }
 
+  bool hit_raw_regex_limit = false;
   int best_prio = 0; // 0=None, 1=NormalBlock, 2=NormalAllow, 3=ImportantBlock, 4=ImportantAllow
   struct RefRewrite {
     bool important{false};
@@ -287,11 +269,16 @@ OracleResult evaluate_reference(const std::vector<nxdrop::ParsedRule> &rules,
       name_matched = suffix_matches(norm_qname, r.pattern);
     } else {
       const std::string rx = (r.kind == nxdrop::RuleKind::Pattern) ? ref_pattern_to_regex(r.pattern) : r.pattern;
-      auto compiled = nxdrop::Pcre2Pattern::compile(rx, true, false);
+      auto compiled = nxdrop::Pcre2Pattern::compile(rx, true, enable_jit);
       if (!compiled.has_value()) {
         continue;
       }
-      name_matched = compiled->matches(norm_qname);
+      const nxdrop::Pcre2MatchOutcome outcome = compiled->match_outcome(norm_qname);
+      if (outcome == nxdrop::Pcre2MatchOutcome::LimitOrError && r.kind == nxdrop::RuleKind::Regex &&
+          (r.modifiers.empty() || ref_modifiers_match(r.modifiers, query, norm_qname))) {
+        hit_raw_regex_limit = true;
+      }
+      name_matched = (outcome == nxdrop::Pcre2MatchOutcome::Matched);
     }
     if (!name_matched) {
       continue;
@@ -337,7 +324,11 @@ OracleResult evaluate_reference(const std::vector<nxdrop::ParsedRule> &rules,
       }
     }
     if (!surviving.empty()) {
-      OracleResult out{.action = nxdrop::MatchAction::Rewrite, .rewrites = {}};
+      OracleResult out{
+          .action = nxdrop::MatchAction::Rewrite,
+          .rewrites = {},
+          .hit_raw_regex_limit = hit_raw_regex_limit,
+      };
       for (const auto &c : surviving) {
         if (has_imp_surviving && !c.important) {
           continue;
@@ -352,6 +343,7 @@ OracleResult evaluate_reference(const std::vector<nxdrop::ParsedRule> &rules,
 
   OracleResult out{};
   out.action = (best_prio == 1 || best_prio == 3) ? nxdrop::MatchAction::Block : nxdrop::MatchAction::Allow;
+  out.hit_raw_regex_limit = hit_raw_regex_limit;
   return out;
 }
 
@@ -456,18 +448,20 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t *data, std::size_t size
   }
 
   // Differential oracle check: 3-tier RuleSnapshot must match naive linear evaluation on action and rewrite set.
-  const OracleResult oracle = evaluate_reference(all_parsed, scopes, q);
-  if (res.action != oracle.action) {
-    if (has_raw_regex_limit_or_error(all_parsed, normalize_qname(query_text))) {
-      return 0;
+  const OracleResult oracle = evaluate_reference(all_parsed, scopes, q, false);
+  const bool action_mismatch = (res.action != oracle.action);
+  const bool rewrite_mismatch = (res.action == nxdrop::MatchAction::Rewrite && !rewrite_sets_equal(res, oracle));
+  if (action_mismatch || rewrite_mismatch) {
+    const OracleResult oracle_jit = evaluate_reference(all_parsed, scopes, q, true);
+    const bool explained_by_raw_regex_limit =
+        (oracle.hit_raw_regex_limit || oracle_jit.hit_raw_regex_limit) && (res.action == oracle_jit.action) &&
+        (res.action != nxdrop::MatchAction::Rewrite || rewrite_sets_equal(res, oracle_jit));
+    if (!explained_by_raw_regex_limit) {
+      if (action_mismatch) {
+        fail_invariant("differential_action", "RuleSnapshot::match action diverged from linear reference oracle");
+      }
+      fail_invariant("differential_rewrites", "RuleSnapshot::match rewrite set diverged from linear reference oracle");
     }
-    fail_invariant("differential_action", "RuleSnapshot::match action diverged from linear reference oracle");
-  }
-  if (res.action == nxdrop::MatchAction::Rewrite && !rewrite_sets_equal(res, oracle)) {
-    if (has_raw_regex_limit_or_error(all_parsed, normalize_qname(query_text))) {
-      return 0;
-    }
-    fail_invariant("differential_rewrites", "RuleSnapshot::match rewrite set diverged from linear reference oracle");
   }
 
   // Soundness check for RuleSnapshot::has_ip_rules fast path used by DnsServer::find_blocked_answer_ip.
