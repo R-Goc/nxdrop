@@ -22,12 +22,14 @@ namespace NXDROP_TU {
 }
 
 [[nodiscard]] std::size_t hash_key_parts(std::string_view qname, std::uint16_t qtype, std::uint16_t qclass,
-                                         bool dnssec_ok, std::uint64_t ecs_hash,
+                                         bool dnssec_ok, bool checking_disabled, std::uint64_t ecs_hash,
                                          std::uint64_t upstream_group_hash) noexcept {
   std::size_t h = fnv1a_hash(qname);
-  const std::size_t meta = (static_cast<std::size_t>(qtype) << 17U) | (static_cast<std::size_t>(qclass) << 1U) |
-                           static_cast<std::size_t>(dnssec_ok ? 1U : 0U);
-  h ^= meta + 0x9e3779b97f4a7c15ULL + (h << 6U) + (h >> 2U);
+  const std::uint64_t meta = (static_cast<std::uint64_t>(qtype) << 18U) | (static_cast<std::uint64_t>(qclass) << 2U) |
+                             (static_cast<std::uint64_t>(dnssec_ok ? 1U : 0U) << 1U) |
+                             static_cast<std::uint64_t>(checking_disabled ? 1U : 0U);
+  const std::size_t folded_meta = static_cast<std::size_t>(meta ^ (meta >> 32U));
+  h ^= folded_meta + 0x9e3779b97f4a7c15ULL + (h << 6U) + (h >> 2U);
   if (ecs_hash != 0) {
     h ^= static_cast<std::size_t>(ecs_hash) + 0x9e3779b97f4a7c15ULL + (h << 6U) + (h >> 2U);
   }
@@ -48,11 +50,13 @@ namespace NXDROP_TU {
 } // namespace
 
 std::size_t DnsCache::KeyHash::operator()(const DnsCacheKeyView &k) const noexcept {
-  return NXDROP_TU::hash_key_parts(k.qname, k.qtype, k.qclass, k.dnssec_ok, k.ecs_hash, k.upstream_group_hash);
+  return NXDROP_TU::hash_key_parts(k.qname, k.qtype, k.qclass, k.dnssec_ok, k.checking_disabled, k.ecs_hash,
+                                   k.upstream_group_hash);
 }
 
 std::size_t DnsCache::KeyHash::operator()(const DnsCacheKey &k) const noexcept {
-  return NXDROP_TU::hash_key_parts(k.qname, k.qtype, k.qclass, k.dnssec_ok, k.ecs_hash, k.upstream_group_hash);
+  return NXDROP_TU::hash_key_parts(k.qname, k.qtype, k.qclass, k.dnssec_ok, k.checking_disabled, k.ecs_hash,
+                                   k.upstream_group_hash);
 }
 
 DnsCache::DnsCache(const DnsCacheConfig &config)
@@ -158,11 +162,21 @@ void DnsCache::insert(const DnsCacheKeyView &key, std::span<const std::byte> res
   }
   clamped_ttl = std::min(clamped_ttl, config_.max_ttl_secs);
 
-  std::vector<std::byte> stored_wire(response_wire.begin(), response_wire.end());
+  DnsHeader hdr{};
+  if (!parse_dns_header(response_wire, hdr).has_value() || (hdr.flags & kDnsFlagTc) != 0U) {
+    return;
+  }
+
+  std::vector<std::byte> stored_wire(response_wire.size());
+  std::uint8_t ext_rcode = 0;
+  const auto stripped_len = strip_dns_opt_records(response_wire, stored_wire, &ext_rcode);
+  if (!stripped_len.has_value() || ext_rcode != 0U) {
+    return;
+  }
+  stored_wire.resize(*stripped_len);
+
   if (clamped_ttl != ttl_secs) {
-    DnsHeader hdr{};
-    if (parse_dns_header(stored_wire, hdr).has_value() &&
-        !rewrite_response_id_and_ttl(stored_wire, hdr.id, 0, clamped_ttl).has_value()) {
+    if (!rewrite_response_id_and_ttl(stored_wire, hdr.id, 0, clamped_ttl).has_value()) {
       return;
     }
   }
@@ -200,6 +214,7 @@ void DnsCache::insert(const DnsCacheKeyView &key, std::span<const std::byte> res
       .qtype = key.qtype,
       .qclass = key.qclass,
       .dnssec_ok = key.dnssec_ok,
+      .checking_disabled = key.checking_disabled,
       .ecs_hash = key.ecs_hash,
       .upstream_group_hash = key.upstream_group_hash,
   };

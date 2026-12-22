@@ -244,6 +244,33 @@ TEST_CASE("DnsMessage rejects malformed and looping compression pointers", "[dns
     DnsQuestion q{};
     REQUIRE_FALSE(parse_dns_query(bad, q).has_value());
   }
+
+  SECTION("backward compression pointer reading label past pointer offset") {
+    std::vector<std::byte> bad;
+    NXDROP_TU::append_u16(bad, 0xABCD);
+    NXDROP_TU::append_u16(bad, static_cast<std::uint16_t>(kDnsFlagQr | kDnsFlagRd));
+    NXDROP_TU::append_u16(bad, 0);
+    NXDROP_TU::append_u16(bad, 1);
+    NXDROP_TU::append_u16(bad, 0);
+    NXDROP_TU::append_u16(bad, 1);
+    NXDROP_TU::append_qname(bad, "example.com");
+    NXDROP_TU::append_u16(bad, kDnsTypeA);
+    NXDROP_TU::append_u16(bad, kDnsClassIn);
+    NXDROP_TU::append_u32(bad, 0x00000020U);
+    NXDROP_TU::append_u16(bad, 0);
+    const std::size_t ttl_low_byte = bad.size() - 3U;
+    bad.push_back(std::byte{1});
+    bad.push_back(std::byte{'a'});
+    NXDROP_TU::append_u16(bad, static_cast<std::uint16_t>(0xC000U | ttl_low_byte));
+    NXDROP_TU::append_u16(bad, kDnsTypeA);
+    NXDROP_TU::append_u16(bad, kDnsClassIn);
+    NXDROP_TU::append_u32(bad, 60);
+    NXDROP_TU::append_u16(bad, 0);
+    bad.insert(bad.end(), 64, std::byte{0});
+
+    std::vector<std::byte> out(bad.size());
+    REQUIRE_FALSE(strip_dns_opt_records(bad, out).has_value());
+  }
 }
 
 TEST_CASE("DnsMessage synthesizes NullIp, NxDomain, and Refused responses with AD=0", "[dns][codec]") {
@@ -2318,8 +2345,7 @@ TEST_CASE("UDP responses truncate to client payload limit and never leak OPT or 
       NXDROP_TU::append_u16(pkt, 1232);
       NXDROP_TU::append_u32(pkt, 0U);
       NXDROP_TU::append_u16(pkt, static_cast<std::uint16_t>(4U + pad_len));
-      constexpr std::uint16_t kEdnsPaddingOpt = 12U;
-      NXDROP_TU::append_u16(pkt, kEdnsPaddingOpt);
+      NXDROP_TU::append_u16(pkt, kEdnsOptionPadding);
       NXDROP_TU::append_u16(pkt, static_cast<std::uint16_t>(pad_len));
       pkt.insert(pkt.end(), pad_len, std::byte{0});
     }
@@ -2518,4 +2544,514 @@ TEST_CASE("UDP responses truncate to client payload limit and never leak OPT or 
   upstream_stop.store(true, std::memory_order_relaxed);
   upstream_thread.join();
   ::close(upstream_fd);
+}
+
+TEST_CASE("strip_dns_opt_records removes OPT and trailing RRs while preserving compression pointers and ext_rcode",
+          "[dns][edns][strip]") {
+  const auto read_u16 = [](std::span<const std::byte> b, std::size_t off) -> std::uint16_t {
+    return static_cast<std::uint16_t>((static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(b[off])) << 8U) |
+                                      static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(b[off + 1])));
+  };
+
+  auto build_pkt = [](bool non_trailing_opt, std::uint8_t ext_rcode, std::size_t trailing_garbage) {
+    std::vector<std::byte> pkt;
+    const auto flags = static_cast<std::uint16_t>(static_cast<std::uint32_t>(kDnsFlagQr) | kDnsFlagRd | kDnsFlagRa);
+    NXDROP_TU::append_u16(pkt, 0x4242);
+    NXDROP_TU::append_u16(pkt, flags);
+    NXDROP_TU::append_u16(pkt, 1);
+    NXDROP_TU::append_u16(pkt, 1);
+    NXDROP_TU::append_u16(pkt, 0);
+    NXDROP_TU::append_u16(pkt, non_trailing_opt ? 3 : 2);
+    NXDROP_TU::append_qname(pkt, "strip.example");
+    NXDROP_TU::append_u16(pkt, kDnsTypeA);
+    NXDROP_TU::append_u16(pkt, kDnsClassIn);
+
+    NXDROP_TU::append_u16(pkt, 0xC00CU);
+    NXDROP_TU::append_u16(pkt, kDnsTypeA);
+    NXDROP_TU::append_u16(pkt, kDnsClassIn);
+    NXDROP_TU::append_u32(pkt, 60);
+    NXDROP_TU::append_u16(pkt, 4);
+    for (const std::uint8_t b : {192, 0, 2, 10}) {
+      pkt.push_back(static_cast<std::byte>(b));
+    }
+
+    NXDROP_TU::append_u16(pkt, 0xC00CU);
+    NXDROP_TU::append_u16(pkt, kDnsTypeA);
+    NXDROP_TU::append_u16(pkt, kDnsClassIn);
+    NXDROP_TU::append_u32(pkt, 60);
+    NXDROP_TU::append_u16(pkt, 4);
+    for (const std::uint8_t b : {192, 0, 2, 20}) {
+      pkt.push_back(static_cast<std::byte>(b));
+    }
+
+    pkt.push_back(std::byte{0});
+    NXDROP_TU::append_u16(pkt, kDnsTypeOpt);
+    NXDROP_TU::append_u16(pkt, kServerEdnsUdpSize);
+    NXDROP_TU::append_u32(pkt, (static_cast<std::uint32_t>(ext_rcode) << 24U) | kEdnsDoBit);
+    NXDROP_TU::append_u16(pkt, 8);
+    NXDROP_TU::append_u16(pkt, kEdnsOptionPadding);
+    NXDROP_TU::append_u16(pkt, 4);
+    pkt.insert(pkt.end(), 4, std::byte{0});
+
+    if (non_trailing_opt) {
+      NXDROP_TU::append_u16(pkt, 0xC00CU);
+      NXDROP_TU::append_u16(pkt, kDnsTypeA);
+      NXDROP_TU::append_u16(pkt, kDnsClassIn);
+      NXDROP_TU::append_u32(pkt, 60);
+      NXDROP_TU::append_u16(pkt, 4);
+      for (const std::uint8_t b : {192, 0, 2, 30}) {
+        pkt.push_back(static_cast<std::byte>(b));
+      }
+    }
+
+    pkt.insert(pkt.end(), trailing_garbage, std::byte{0xEE});
+    return pkt;
+  };
+
+  SECTION("disjoint copy strips OPT, preserves preceding Additional RR, and trims trailing garbage") {
+    const auto wire = build_pkt(false, 0, 7);
+    std::vector<std::byte> out(wire.size());
+    std::uint8_t ext_rcode = 99;
+    const auto stripped = strip_dns_opt_records(wire, out, &ext_rcode);
+    REQUIRE(stripped.has_value());
+    CHECK(ext_rcode == 0);
+    CHECK(*stripped < wire.size() - 7);
+    CHECK(read_u16(out, 10) == 1);
+    std::vector<std::string> ips;
+    REQUIRE(extract_answer_ips(std::span<const std::byte>(out.data(), *stripped), ips).has_value());
+    CHECK(ips == std::vector<std::string>{"192.0.2.10"});
+  }
+
+  SECTION("in-place strips non-trailing OPT and records ext_rcode") {
+    auto wire = build_pkt(true, 1, 0);
+    std::uint8_t ext_rcode = 0;
+    const auto stripped = strip_dns_opt_records(wire, wire, &ext_rcode);
+    REQUIRE(stripped.has_value());
+    CHECK(ext_rcode == 1);
+    wire.resize(*stripped);
+    CHECK(read_u16(wire, 10) == 1);
+  }
+
+  SECTION("rejects malformed RR after OPT and undersized output buffer") {
+    auto bad = build_pkt(true, 0, 0);
+    bad.resize(bad.size() - 3);
+    std::vector<std::byte> out(512);
+    CHECK_FALSE(strip_dns_opt_records(bad, out).has_value());
+
+    const auto good = build_pkt(false, 0, 0);
+    std::array<std::byte, 16> tiny{};
+    const auto res = strip_dns_opt_records(good, tiny);
+    REQUIRE_FALSE(res.has_value());
+    CHECK(res.error().code == ErrorCode::ResourceExhausted);
+  }
+}
+
+TEST_CASE("shape_dns_response enforces payload bounds, AD clearing, OPT rules, and TCP non-truncation",
+          "[dns][truncation][shape]") {
+  const auto make_txt_wire = [](std::uint16_t id, std::string_view qname, std::size_t txt_count, std::size_t txt_len,
+                                bool ad_bit, bool with_opt, std::uint8_t ext_rcode, std::size_t extra_ar = 0) {
+    std::vector<std::byte> pkt;
+    const auto flags = static_cast<std::uint16_t>(static_cast<std::uint32_t>(kDnsFlagQr) | kDnsFlagRd | kDnsFlagRa |
+                                                  (ad_bit ? static_cast<std::uint32_t>(kDnsFlagAd) : 0U));
+    NXDROP_TU::append_u16(pkt, id);
+    NXDROP_TU::append_u16(pkt, flags);
+    NXDROP_TU::append_u16(pkt, 1);
+    NXDROP_TU::append_u16(pkt, static_cast<std::uint16_t>(txt_count));
+    NXDROP_TU::append_u16(pkt, 0);
+    NXDROP_TU::append_u16(pkt, static_cast<std::uint16_t>(extra_ar + (with_opt ? 1U : 0U)));
+    NXDROP_TU::append_qname(pkt, qname);
+    NXDROP_TU::append_u16(pkt, kDnsTypeTxt);
+    NXDROP_TU::append_u16(pkt, kDnsClassIn);
+    for (std::size_t i = 0; i < txt_count; ++i) {
+      NXDROP_TU::append_u16(pkt, 0xC00CU);
+      NXDROP_TU::append_u16(pkt, kDnsTypeTxt);
+      NXDROP_TU::append_u16(pkt, kDnsClassIn);
+      NXDROP_TU::append_u32(pkt, 60);
+      NXDROP_TU::append_u16(pkt, static_cast<std::uint16_t>(1U + txt_len));
+      pkt.push_back(static_cast<std::byte>(txt_len));
+      pkt.insert(pkt.end(), txt_len, static_cast<std::byte>('z'));
+    }
+    for (std::size_t i = 0; i < extra_ar; ++i) {
+      NXDROP_TU::append_u16(pkt, 0xC00CU);
+      NXDROP_TU::append_u16(pkt, kDnsTypeTxt);
+      NXDROP_TU::append_u16(pkt, kDnsClassIn);
+      NXDROP_TU::append_u32(pkt, 60);
+      NXDROP_TU::append_u16(pkt, 101);
+      pkt.push_back(std::byte{100});
+      pkt.insert(pkt.end(), 100, std::byte{'a'});
+    }
+    if (with_opt) {
+      pkt.push_back(std::byte{0});
+      NXDROP_TU::append_u16(pkt, kDnsTypeOpt);
+      NXDROP_TU::append_u16(pkt, 4096);
+      NXDROP_TU::append_u32(pkt, (static_cast<std::uint32_t>(ext_rcode) << 24U) | kEdnsDoBit);
+      NXDROP_TU::append_u16(pkt, 8);
+      NXDROP_TU::append_u16(pkt, kEdnsOptionPadding);
+      NXDROP_TU::append_u16(pkt, 4);
+      pkt.insert(pkt.end(), 4, std::byte{0});
+    }
+    return pkt;
+  };
+
+  SECTION("parse_dns_query uses first OPT RR when duplicates appear") {
+    auto qwire = NXDROP_TU::make_query(0x5501, "dup-opt.example", kDnsTypeA, true, true, 1400);
+    qwire[11] = std::byte{2};
+    qwire.push_back(std::byte{0});
+    NXDROP_TU::append_u16(qwire, kDnsTypeOpt);
+    NXDROP_TU::append_u16(qwire, 512);
+    NXDROP_TU::append_u32(qwire, 0U);
+    NXDROP_TU::append_u16(qwire, 0);
+
+    DnsQuestion q{};
+    REQUIRE(parse_dns_query(qwire, q).has_value());
+    CHECK(q.has_edns);
+    CHECK(q.edns_udp_size == 1400);
+    CHECK(q.dnssec_ok);
+  }
+
+  SECTION("edns_udp_size < 512 clamps up to 512 and single RR > 512 yields ANCOUNT=0 TC=1") {
+    const auto qwire = NXDROP_TU::make_query(0x5502, "huge-rr.example", kDnsTypeTxt, true, false, 256);
+    DnsQuestion q{};
+    REQUIRE(parse_dns_query(qwire, q).has_value());
+    CHECK(q.effective_udp_payload_size() == kMinUdpDnsPacketSize);
+
+    auto resp2 = make_txt_wire(0x9999, "huge-rr.example", 3, 200, false, true, 1);
+    std::array<std::byte, 4096> out{};
+    const auto shaped = shape_dns_response(resp2, q, out, ResponseShapeOptions{.is_tcp = false, .emit_edns_opt = true});
+    REQUIRE(shaped.has_value());
+    CHECK(*shaped <= kMinUdpDnsPacketSize);
+    DnsHeader hdr{};
+    REQUIRE(parse_dns_header(std::span<const std::byte>(out.data(), *shaped), hdr).has_value());
+    CHECK(hdr.id == 0x5502);
+    CHECK((hdr.flags & kDnsFlagTc) != 0);
+    CHECK(hdr.ancount == 2);
+
+    std::vector<std::byte> single_big;
+    NXDROP_TU::append_u16(single_big, 0x1111);
+    NXDROP_TU::append_u16(single_big, static_cast<std::uint16_t>(kDnsFlagQr | kDnsFlagRa));
+    NXDROP_TU::append_u16(single_big, 1);
+    NXDROP_TU::append_u16(single_big, 1);
+    NXDROP_TU::append_u16(single_big, 0);
+    NXDROP_TU::append_u16(single_big, 0);
+    NXDROP_TU::append_qname(single_big, "single.example");
+    NXDROP_TU::append_u16(single_big, kDnsTypeTxt);
+    NXDROP_TU::append_u16(single_big, kDnsClassIn);
+    NXDROP_TU::append_u16(single_big, 0xC00CU);
+    NXDROP_TU::append_u16(single_big, kDnsTypeTxt);
+    NXDROP_TU::append_u16(single_big, kDnsClassIn);
+    NXDROP_TU::append_u32(single_big, 60);
+    NXDROP_TU::append_u16(single_big, 512);
+    single_big.push_back(std::byte{255});
+    single_big.insert(single_big.end(), 255, std::byte{'a'});
+    single_big.push_back(std::byte{255});
+    single_big.insert(single_big.end(), 255, std::byte{'b'});
+
+    const auto big_res = shape_dns_response(single_big, q, single_big);
+    REQUIRE(big_res.has_value());
+    CHECK(*big_res <= kMinUdpDnsPacketSize);
+    REQUIRE(parse_dns_header(std::span<const std::byte>(single_big.data(), *big_res), hdr).has_value());
+    CHECK((hdr.flags & kDnsFlagTc) != 0);
+    CHECK(hdr.ancount == 0);
+    CHECK(hdr.arcount == 1);
+  }
+
+  SECTION("AD bit cleared per RFC 6840 §5.8 when !DO and query AD=0, preserved otherwise") {
+    const auto resp = make_txt_wire(0x0001, "ad.example", 1, 10, true, false, 0);
+    std::array<std::byte, 512> out{};
+
+    const auto q_no_do_no_ad = NXDROP_TU::make_query(0x5601, "ad.example", kDnsTypeTxt, false, false);
+    DnsQuestion q1{};
+    REQUIRE(parse_dns_query(q_no_do_no_ad, q1).has_value());
+    const auto n1 = shape_dns_response(resp, q1, out);
+    REQUIRE(n1.has_value());
+    DnsHeader h1{};
+    REQUIRE(parse_dns_header(std::span<const std::byte>(out.data(), *n1), h1).has_value());
+    CHECK((h1.flags & kDnsFlagAd) == 0);
+
+    const auto q_do = NXDROP_TU::make_query(0x5602, "ad.example", kDnsTypeTxt, true, true);
+    DnsQuestion q2{};
+    REQUIRE(parse_dns_query(q_do, q2).has_value());
+    const auto n2 = shape_dns_response(resp, q2, out);
+    REQUIRE(n2.has_value());
+    DnsHeader h2{};
+    REQUIRE(parse_dns_header(std::span<const std::byte>(out.data(), *n2), h2).has_value());
+    CHECK((h2.flags & kDnsFlagAd) != 0);
+
+    auto q_ad = NXDROP_TU::make_query(0x5603, "ad.example", kDnsTypeTxt, false, false);
+    q_ad[3] = static_cast<std::byte>(std::to_integer<std::uint8_t>(q_ad[3]) | kDnsFlagAd);
+    DnsQuestion q3{};
+    REQUIRE(parse_dns_query(q_ad, q3).has_value());
+    const auto n3 = shape_dns_response(resp, q3, out);
+    REQUIRE(n3.has_value());
+    DnsHeader h3{};
+    REQUIRE(parse_dns_header(std::span<const std::byte>(out.data(), *n3), h3).has_value());
+    CHECK((h3.flags & kDnsFlagAd) != 0);
+  }
+
+  SECTION("Additional RR overflow does not set TC=1 on UDP and fails ResourceExhausted on TCP") {
+    const auto qwire = NXDROP_TU::make_query(0x5701, "ar.example", kDnsTypeTxt, false, false);
+    DnsQuestion q{};
+    REQUIRE(parse_dns_query(qwire, q).has_value());
+    const auto resp = make_txt_wire(0x0001, "ar.example", 1, 20, false, false, 0, 6);
+    std::array<std::byte, 512> out{};
+    const auto n_udp = shape_dns_response(resp, q, out, ResponseShapeOptions{.is_tcp = false});
+    REQUIRE(n_udp.has_value());
+    CHECK(*n_udp <= 512U);
+    DnsHeader h{};
+    REQUIRE(parse_dns_header(std::span<const std::byte>(out.data(), *n_udp), h).has_value());
+    CHECK((h.flags & kDnsFlagTc) == 0);
+    CHECK(h.ancount == 1);
+    CHECK(h.arcount < 6);
+
+    const auto n_tcp = shape_dns_response(resp, q, out, ResponseShapeOptions{.is_tcp = true});
+    REQUIRE_FALSE(n_tcp.has_value());
+    CHECK(n_tcp.error().code == ErrorCode::ResourceExhausted);
+  }
+}
+
+TEST_CASE("DnsCache never caches TC=1 or ext_rcode!=0, strips OPT, and isolates CD=1 entries", "[dns][cache][edns]") {
+  DnsCache cache(DnsCacheConfig{.shard_count = 1, .max_entries_per_shard = 16});
+  const auto t0 = DnsCache::Clock::now();
+  std::array<std::byte, 512> out{};
+
+  auto tc_resp = NXDROP_TU::make_a_response(0x0001, "tc.example", 60, {1, 2, 3, 4}, false, false);
+  tc_resp[2] = static_cast<std::byte>(std::to_integer<std::uint8_t>(tc_resp[2]) | 0x02U);
+  const DnsCacheKeyView k_tc{.qname = "tc.example", .qtype = kDnsTypeA, .qclass = kDnsClassIn};
+  cache.insert(k_tc, tc_resp, 60, t0);
+  CHECK(cache.size() == 0);
+
+  auto ext_resp = NXDROP_TU::make_a_response(0x0002, "ext.example", 60, {1, 2, 3, 4}, false, true);
+  ext_resp[ext_resp.size() - 6] = std::byte{1};
+  const DnsCacheKeyView k_ext{.qname = "ext.example", .qtype = kDnsTypeA, .qclass = kDnsClassIn};
+  cache.insert(k_ext, ext_resp, 60, t0);
+  CHECK(cache.size() == 0);
+
+  const auto opt_resp = NXDROP_TU::make_a_response(0x0003, "clean.example", 60, {1, 2, 3, 4}, false, true);
+  const DnsCacheKeyView k_clean{.qname = "clean.example", .qtype = kDnsTypeA, .qclass = kDnsClassIn};
+  cache.insert(k_clean, opt_resp, 60, t0);
+  REQUIRE(cache.size() == 1);
+  const auto hit = cache.lookup(k_clean, t0, out, 0x1234);
+  REQUIRE(hit.has_value());
+  REQUIRE(hit->status == CacheLookupStatus::Hit);
+  DnsHeader h{};
+  REQUIRE(parse_dns_header(std::span<const std::byte>(out.data(), hit->bytes_written), h).has_value());
+  CHECK(h.arcount == 0);
+
+  const auto r_cd0 = NXDROP_TU::make_a_response(0x0010, "cd.example", 60, {10, 0, 0, 1}, false, false);
+  const auto r_cd1 = NXDROP_TU::make_a_response(0x0011, "cd.example", 60, {10, 0, 0, 2}, false, false);
+  const DnsCacheKeyView k_cd0{
+      .qname = "cd.example", .qtype = kDnsTypeA, .qclass = kDnsClassIn, .checking_disabled = false};
+  const DnsCacheKeyView k_cd1{
+      .qname = "cd.example", .qtype = kDnsTypeA, .qclass = kDnsClassIn, .checking_disabled = true};
+  cache.insert(k_cd0, r_cd0, 60, t0);
+  cache.insert(k_cd1, r_cd1, 60, t0);
+  const auto hit0 = cache.lookup(k_cd0, t0, out, 0x20);
+  REQUIRE(hit0->status == CacheLookupStatus::Hit);
+  CHECK(out[hit0->bytes_written - 1] == std::byte{1});
+  const auto hit1 = cache.lookup(k_cd1, t0, out, 0x21);
+  REQUIRE(hit1->status == CacheLookupStatus::Hit);
+  CHECK(out[hit1->bytes_written - 1] == std::byte{2});
+}
+
+TEST_CASE("Cached response larger than 4096 bytes serves full to TCP and truncates on UDP slow path",
+          "[dns][cache][truncation][e2e]") {
+  const auto lo_zero = SocketAddr::from_ipv4("127.0.0.1", 0);
+  REQUIRE(lo_zero.has_value());
+  const int listen_fd = ::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+  REQUIRE(listen_fd >= 0);
+  REQUIRE(::bind(listen_fd, lo_zero->raw(), lo_zero->len) == 0);
+  REQUIRE(::listen(listen_fd, 4) == 0);
+  const auto upstream_addr_res = get_bound_addr(listen_fd);
+  REQUIRE(upstream_addr_res.has_value());
+  const auto upstream_ep = parse_upstream_url("tcp://127.0.0.1:" + std::to_string(upstream_addr_res->port()));
+  REQUIRE(upstream_ep.has_value());
+
+  std::atomic<bool> upstream_stop{false};
+  std::atomic<int> upstream_hits{0};
+  std::thread upstream_thread([&] {
+    while (!upstream_stop.load(std::memory_order_relaxed)) {
+      pollfd pfd{};
+      pfd.fd = listen_fd;
+      pfd.events = POLLIN;
+      if (::poll(&pfd, 1, 20) <= 0) {
+        continue;
+      }
+      const int cfd = ::accept(listen_fd, nullptr, nullptr);
+      if (cfd < 0) {
+        continue;
+      }
+      std::array<std::byte, 2> len_hdr{};
+      if (::recv(cfd, len_hdr.data(), len_hdr.size(), MSG_WAITALL) != 2) {
+        ::close(cfd);
+        continue;
+      }
+      const std::size_t qlen = (static_cast<std::size_t>(std::to_integer<std::uint8_t>(len_hdr[0])) << 8U) |
+                               static_cast<std::size_t>(std::to_integer<std::uint8_t>(len_hdr[1]));
+      std::vector<std::byte> qbuf(qlen);
+      if (qlen == 0 || ::recv(cfd, qbuf.data(), qlen, MSG_WAITALL) != static_cast<ssize_t>(qlen)) {
+        ::close(cfd);
+        continue;
+      }
+      DnsQuestion q{};
+      if (!parse_dns_query(qbuf, q)) {
+        ::close(cfd);
+        continue;
+      }
+      upstream_hits.fetch_add(1, std::memory_order_relaxed);
+      std::vector<std::byte> pkt;
+      NXDROP_TU::append_u16(pkt, q.id);
+      NXDROP_TU::append_u16(
+          pkt, static_cast<std::uint16_t>(static_cast<std::uint32_t>(kDnsFlagQr) | kDnsFlagRd | kDnsFlagRa));
+      NXDROP_TU::append_u16(pkt, 1);
+      NXDROP_TU::append_u16(pkt, 50);
+      NXDROP_TU::append_u16(pkt, 0);
+      NXDROP_TU::append_u16(pkt, 0);
+      NXDROP_TU::append_qname(pkt, q.qname());
+      NXDROP_TU::append_u16(pkt, kDnsTypeTxt);
+      NXDROP_TU::append_u16(pkt, kDnsClassIn);
+      for (std::size_t i = 0; i < 50; ++i) {
+        NXDROP_TU::append_u16(pkt, 0xC00CU);
+        NXDROP_TU::append_u16(pkt, kDnsTypeTxt);
+        NXDROP_TU::append_u16(pkt, kDnsClassIn);
+        NXDROP_TU::append_u32(pkt, 120);
+        NXDROP_TU::append_u16(pkt, 86);
+        pkt.push_back(std::byte{85});
+        pkt.insert(pkt.end(), 85, static_cast<std::byte>('a' + (i % 26U)));
+      }
+      std::vector<std::byte> frame;
+      frame.reserve(2 + pkt.size());
+      NXDROP_TU::append_u16(frame, static_cast<std::uint16_t>(pkt.size()));
+      frame.insert(frame.end(), pkt.begin(), pkt.end());
+      std::size_t sent_total = 0;
+      while (sent_total < frame.size()) {
+        const ssize_t s = ::send(cfd, frame.data() + sent_total, frame.size() - sent_total, MSG_NOSIGNAL);
+        if (s <= 0) {
+          break;
+        }
+        sent_total += static_cast<std::size_t>(s);
+      }
+      ::close(cfd);
+    }
+  });
+
+  auto resolver_res = create_forwarding_resolver(ForwardingResolverConfig{
+      .upstreams = {*upstream_ep},
+      .upstream_timeout_ms = 1000,
+      .cache_config = DnsCacheConfig{},
+  });
+  REQUIRE(resolver_res.has_value());
+
+  auto server_res = DnsServer::create(
+      DnsServerConfig{
+          .bind_addr = *lo_zero,
+          .reuse_port = false,
+          .io_config = IoBackendConfig{.sq_entries = 64, .cq_entries = 128, .preference = IoBackendPreference::Epoll},
+      },
+      *resolver_res, nullptr);
+  REQUIRE(server_res.has_value());
+  auto server = std::move(*server_res);
+  const SocketAddr server_addr = server->bound_addr();
+  std::thread server_thread([&] { server->run(); });
+
+  std::vector<std::byte> tcp_buf(65535);
+  const auto q_tcp1 = NXDROP_TU::make_query(0xA101, "mega.example", kDnsTypeTxt, false);
+  const auto len1 = server->process_query(q_tcp1, *lo_zero, tcp_buf, true);
+  REQUIRE(len1.has_value());
+  CHECK(*len1 > 4096U);
+  DnsHeader h1{};
+  REQUIRE(parse_dns_header(std::span<const std::byte>(tcp_buf.data(), *len1), h1).has_value());
+  CHECK(h1.ancount == 50);
+  CHECK((h1.flags & kDnsFlagTc) == 0);
+  CHECK(upstream_hits.load() == 1);
+
+  const auto q_tcp2 = NXDROP_TU::make_query(0xA102, "mega.example", kDnsTypeTxt, false);
+  const auto len2 = server->process_query(q_tcp2, *lo_zero, tcp_buf, true);
+  REQUIRE(len2.has_value());
+  CHECK(*len2 == *len1);
+  CHECK(upstream_hits.load() == 1);
+
+  const auto udp_resp = NXDROP_TU::udp_exchange(
+      server_addr, NXDROP_TU::make_query(0xA103, "mega.example", kDnsTypeTxt, true, false, 1232));
+  CHECK(udp_resp.size() <= kServerEdnsUdpSize);
+  DnsHeader hu{};
+  REQUIRE(parse_dns_header(udp_resp, hu).has_value());
+  CHECK((hu.flags & kDnsFlagTc) != 0);
+  CHECK(hu.ancount > 0);
+  CHECK(hu.ancount < 50);
+  CHECK(hu.arcount == 1);
+  CHECK(extract_min_ttl(udp_resp).has_value());
+  CHECK(upstream_hits.load() == 1);
+
+  server->stop();
+  server_thread.join();
+  upstream_stop.store(true, std::memory_order_relaxed);
+  upstream_thread.join();
+  ::close(listen_fd);
+}
+
+TEST_CASE("shape_dns_response maps non-zero extended RCODE to SERVFAIL when OPT is suppressed", "[dns][edns]") {
+  auto resp = NXDROP_TU::make_a_response(0x4242, "badvers.example", 0, {1, 2, 3, 4}, false, true);
+  resp[resp.size() - 6] = std::byte{1};
+
+  const auto q_no_edns_wire = NXDROP_TU::make_query(0x4242, "badvers.example", kDnsTypeA, false);
+  DnsQuestion q_no_edns{};
+  REQUIRE(parse_dns_query(q_no_edns_wire, q_no_edns).has_value());
+
+  std::array<std::byte, 512> out{};
+  const auto len =
+      shape_dns_response(resp, q_no_edns, out, ResponseShapeOptions{.is_tcp = false, .emit_edns_opt = true});
+  REQUIRE(len.has_value());
+  DnsHeader hdr{};
+  REQUIRE(parse_dns_header(std::span<const std::byte>(out.data(), *len), hdr).has_value());
+  CHECK((hdr.flags & kDnsRcodeMask) == kDnsRcodeServFail);
+  CHECK(hdr.arcount == 0);
+}
+
+TEST_CASE("Oversized >4096B UDP $dnsrewrite reply truncates with TC=1 instead of dropping",
+          "[dns][rewrite][truncation]") {
+  RuleStore rule_store;
+  RuleCompiler compiler;
+  std::string rules;
+  for (int i = 0; i < 20; ++i) {
+    rules += "||huge-rw.example^$dnsrewrite=NOERROR;TXT;";
+    rules += std::string(240, static_cast<char>('a' + (i % 26)));
+    rules += "\n";
+  }
+  compiler.add_list(rules, 0);
+  rule_store.publish(compiler.build(1));
+
+  const auto lo_zero = SocketAddr::from_ipv4("127.0.0.1", 0);
+  REQUIRE(lo_zero.has_value());
+  auto resolver_res = create_forwarding_resolver(ForwardingResolverConfig{
+      .upstreams = {*lo_zero},
+      .upstream_timeout_ms = 500,
+      .cache_config = DnsCacheConfig{},
+  });
+  REQUIRE(resolver_res.has_value());
+
+  auto server_res = DnsServer::create(
+      DnsServerConfig{
+          .bind_addr = *lo_zero,
+          .reuse_port = false,
+          .io_config = IoBackendConfig{.sq_entries = 64, .cq_entries = 128, .preference = IoBackendPreference::Epoll},
+      },
+      *resolver_res, &rule_store);
+  REQUIRE(server_res.has_value());
+  auto server = std::move(*server_res);
+  const SocketAddr server_addr = server->bound_addr();
+  std::thread server_thread([&] { server->run(); });
+
+  const auto udp_resp =
+      NXDROP_TU::udp_exchange(server_addr, NXDROP_TU::make_query(0x7101, "huge-rw.example", kDnsTypeTxt, false));
+  CHECK(udp_resp.size() <= kMinUdpDnsPacketSize);
+  DnsHeader hdr{};
+  REQUIRE(parse_dns_header(udp_resp, hdr).has_value());
+  CHECK((hdr.flags & kDnsFlagTc) != 0);
+  CHECK(hdr.ancount > 0);
+  CHECK(hdr.ancount < 20);
+  CHECK(hdr.arcount == 0);
+  CHECK(extract_min_ttl(udp_resp).has_value());
+
+  server->stop();
+  server_thread.join();
 }

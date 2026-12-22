@@ -21,6 +21,7 @@ struct DnsCacheKey {
   std::uint16_t qtype{0};
   std::uint16_t qclass{0};
   bool dnssec_ok{false};
+  bool checking_disabled{false};
   std::uint64_t ecs_hash{0};
   std::uint64_t upstream_group_hash{0};
 
@@ -32,6 +33,7 @@ struct DnsCacheKeyView {
   std::uint16_t qtype{0};
   std::uint16_t qclass{0};
   bool dnssec_ok{false};
+  bool checking_disabled{false};
   std::uint64_t ecs_hash{0};
   std::uint64_t upstream_group_hash{0};
 };
@@ -109,7 +111,8 @@ private:
 
     [[nodiscard]] bool operator()(const DnsCacheKey &a, const DnsCacheKey &b) const noexcept { return a == b; }
     [[nodiscard]] bool operator()(const DnsCacheKey &a, const DnsCacheKeyView &b) const noexcept {
-      return a.qtype == b.qtype && a.qclass == b.qclass && a.dnssec_ok == b.dnssec_ok && a.ecs_hash == b.ecs_hash &&
+      return a.qtype == b.qtype && a.qclass == b.qclass && a.dnssec_ok == b.dnssec_ok &&
+             a.checking_disabled == b.checking_disabled && a.ecs_hash == b.ecs_hash &&
              a.upstream_group_hash == b.upstream_group_hash && a.qname == b.qname;
     }
     [[nodiscard]] bool operator()(const DnsCacheKeyView &a, const DnsCacheKey &b) const noexcept {

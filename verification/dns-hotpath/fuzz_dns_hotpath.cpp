@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstddef>
@@ -134,6 +135,79 @@ void verify_query_and_synthesis(std::span<const std::byte> wire) {
       fail_invariant("ecs_roundtrip", "extract_edns_client_subnet did not match attached ECS subnet");
     }
   }
+
+  std::vector<std::byte> stripped_buf(wire.size());
+  std::uint8_t ext_rcode = 0;
+  if (const auto stripped = nxdrop::strip_dns_opt_records(wire, stripped_buf, &ext_rcode); stripped.has_value()) {
+    if (*stripped > wire.size()) {
+      fail_invariant("strip_opt_bounds", "strip_dns_opt_records grew packet");
+    }
+    std::vector<std::byte> inplace_buf(wire.begin(), wire.end());
+    std::uint8_t inplace_ext = 0;
+    const auto inplace_len = nxdrop::strip_dns_opt_records(inplace_buf, inplace_buf, &inplace_ext);
+    if (!inplace_len.has_value() || *inplace_len != *stripped || inplace_ext != ext_rcode) {
+      fail_invariant("strip_opt_inplace", "in-place strip_dns_opt_records diverged from disjoint copy");
+    }
+    if (std::memcmp(stripped_buf.data(), inplace_buf.data(), *stripped) != 0) {
+      fail_invariant("strip_opt_inplace_bytes", "in-place strip_dns_opt_records bytes diverged");
+    }
+  }
+
+  const auto check_shaped = [&](std::span<const std::byte> shaped, bool is_tcp, const nxdrop::DnsQuestion &sq,
+                                const nxdrop::DnsHeader &orig_hdr) {
+    nxdrop::DnsHeader sh{};
+    if (!nxdrop::parse_dns_header(shaped, sh).has_value()) {
+      fail_invariant("shape_header", "shape_dns_response produced unparseable header");
+    }
+    if (sh.id != sq.id) {
+      fail_invariant("shape_txid", "shape_dns_response did not set query TXID");
+    }
+    if (!nxdrop::extract_min_ttl(shaped).has_value()) {
+      fail_invariant("shape_valid_wire", "shape_dns_response produced invalid RR structure or compression pointer");
+    }
+    if (!is_tcp && shaped.size() > sq.effective_udp_payload_size(nxdrop::kServerEdnsUdpSize)) {
+      fail_invariant("shape_udp_limit", "shape_dns_response exceeded effective UDP payload limit");
+    }
+    if (is_tcp && (orig_hdr.flags & nxdrop::kDnsFlagTc) == 0U && (sh.flags & nxdrop::kDnsFlagTc) != 0U) {
+      fail_invariant("shape_tcp_tc", "shape_dns_response set TC=1 on TCP response");
+    }
+    if (!sq.dnssec_ok && (sq.flags & nxdrop::kDnsFlagAd) == 0U && (sh.flags & nxdrop::kDnsFlagAd) != 0U) {
+      fail_invariant("shape_ad_clear", "shape_dns_response leaked AD=1 without DO or query AD");
+    }
+    if (!sq.has_edns) {
+      std::vector<std::byte> opt_check(shaped.size());
+      const auto opt_stripped = nxdrop::strip_dns_opt_records(shaped, opt_check);
+      if (!opt_stripped.has_value() || *opt_stripped != shaped.size()) {
+        fail_invariant("shape_non_edns_opt", "shape_dns_response emitted OPT RR to non-EDNS client");
+      }
+    } else if (shaped.size() >= nxdrop::kEdnsOptHeaderSize) {
+      std::vector<std::byte> opt_check(shaped.size());
+      const auto opt_stripped = nxdrop::strip_dns_opt_records(shaped, opt_check);
+      if (opt_stripped.has_value() && *opt_stripped < shaped.size()) {
+        if (shaped.size() - *opt_stripped != nxdrop::kEdnsOptHeaderSize) {
+          fail_invariant("shape_edns_opt_len", "shape_dns_response emitted OPT RR with non-empty RDATA");
+        }
+      }
+    }
+  };
+
+  nxdrop::DnsHeader orig_hdr{};
+  if (nxdrop::parse_dns_header(wire, orig_hdr).has_value()) {
+    std::array<std::byte, 4096> shape_out{};
+    for (const bool is_tcp : {false, true}) {
+      const nxdrop::ResponseShapeOptions opts{.is_tcp = is_tcp, .emit_edns_opt = true};
+      if (const auto slen = nxdrop::shape_dns_response(wire, q, shape_out, opts); slen.has_value()) {
+        check_shaped(std::span<const std::byte>(shape_out.data(), *slen), is_tcp, q, orig_hdr);
+        std::vector<std::byte> inplace_shape(std::max<std::size_t>(wire.size(), 4096U));
+        std::memcpy(inplace_shape.data(), wire.data(), wire.size());
+        const auto ilen = nxdrop::shape_dns_response(std::span<const std::byte>(inplace_shape.data(), wire.size()), q,
+                                                     inplace_shape, opts);
+        if (!ilen.has_value() || *ilen != *slen || std::memcmp(shape_out.data(), inplace_shape.data(), *slen) != 0) {
+          fail_invariant("shape_inplace", "in-place shape_dns_response diverged from disjoint copy");
+        }
+      }
+    }
+  }
 }
 
 void verify_response_ttl_and_cache(std::span<const std::byte> wire, std::uint16_t new_id, std::uint32_t elapsed_secs) {
@@ -144,6 +218,48 @@ void verify_response_ttl_and_cache(std::span<const std::byte> wire, std::uint16_
   std::vector<std::string> answer_ips;
   (void)nxdrop::extract_answer_ips(wire, answer_ips);
   (void)nxdrop::extract_edns_client_subnet(wire);
+
+  std::vector<std::byte> stripped_resp(wire.size());
+  std::uint8_t resp_ext_rcode = 0;
+  if (const auto slen = nxdrop::strip_dns_opt_records(wire, stripped_resp, &resp_ext_rcode); slen.has_value()) {
+    if (*slen > wire.size()) {
+      fail_invariant("resp_strip_bounds", "strip_dns_opt_records grew response packet");
+    }
+    const auto stripped_view = std::span<const std::byte>(stripped_resp.data(), *slen);
+    if (!nxdrop::extract_min_ttl(stripped_view).has_value()) {
+      fail_invariant("resp_strip_valid", "strip_dns_opt_records produced invalid response wire");
+    }
+  }
+
+  nxdrop::DnsHeader raw_resp_hdr{};
+  if (nxdrop::parse_dns_header(wire, raw_resp_hdr).has_value()) {
+    std::array<std::byte, 4096> shaped_buf{};
+    for (const bool has_edns : {false, true}) {
+      nxdrop::DnsQuestion synth_q{};
+      synth_q.id = new_id;
+      synth_q.has_edns = has_edns;
+      synth_q.edns_udp_size = has_edns ? static_cast<std::uint16_t>((elapsed_secs & 1U) != 0U ? 1232U : 512U) : 512U;
+      synth_q.dnssec_ok = has_edns && ((elapsed_secs & 2U) != 0U);
+      const auto slen = nxdrop::shape_dns_response(
+          wire, synth_q, shaped_buf, nxdrop::ResponseShapeOptions{.is_tcp = false, .emit_edns_opt = true});
+      if (slen.has_value()) {
+        const auto shaped = std::span<const std::byte>(shaped_buf.data(), *slen);
+        if (shaped.size() > synth_q.effective_udp_payload_size(nxdrop::kServerEdnsUdpSize)) {
+          fail_invariant("resp_shape_udp_limit", "shaped QR=1 response exceeded client UDP limit");
+        }
+        if (!nxdrop::extract_min_ttl(shaped).has_value()) {
+          fail_invariant("resp_shape_valid", "shaped QR=1 response has invalid RR/compression structure");
+        }
+        if (!has_edns) {
+          std::vector<std::byte> opt_check(shaped.size());
+          const auto check_len = nxdrop::strip_dns_opt_records(shaped, opt_check);
+          if (!check_len.has_value() || *check_len != shaped.size()) {
+            fail_invariant("resp_shape_no_opt", "shaped QR=1 response leaked OPT to non-EDNS client");
+          }
+        }
+      }
+    }
+  }
 
   const auto min_ttl = nxdrop::extract_min_ttl(wire);
   if (!min_ttl.has_value()) {
@@ -185,6 +301,7 @@ void verify_response_ttl_and_cache(std::span<const std::byte> wire, std::uint16_
         .qtype = q.qtype,
         .qclass = q.qclass,
         .dnssec_ok = q.dnssec_ok,
+        .checking_disabled = (q.flags & nxdrop::kDnsFlagCd) != 0U,
         .ecs_hash = static_cast<std::uint64_t>(new_id & 3U),
         .upstream_group_hash = static_cast<std::uint64_t>(elapsed_secs & 3U),
     };
@@ -195,11 +312,19 @@ void verify_response_ttl_and_cache(std::span<const std::byte> wire, std::uint16_
     std::array<std::byte, 4096> hit_buf{};
     const auto hit = cache.lookup(key, now + std::chrono::seconds(1), hit_buf, new_id);
     if (hit.has_value() && hit->status != nxdrop::CacheLookupStatus::Miss) {
+      const auto hit_wire = std::span<const std::byte>(hit_buf.data(), hit->bytes_written);
       nxdrop::DnsHeader hit_hdr{};
-      if (!nxdrop::parse_dns_header(std::span<const std::byte>(hit_buf.data(), hit->bytes_written), hit_hdr)
-               .has_value() ||
-          hit_hdr.id != new_id) {
+      if (!nxdrop::parse_dns_header(hit_wire, hit_hdr).has_value() || hit_hdr.id != new_id) {
         fail_invariant("cache_txid", "DnsCache lookup did not rewrite TXID");
+      }
+      if ((hit_hdr.flags & nxdrop::kDnsFlagTc) != 0U) {
+        fail_invariant("cache_no_tc", "DnsCache cached a truncated (TC=1) response");
+      }
+      std::vector<std::byte> check_strip(hit_wire.size());
+      std::uint8_t check_ext = 0;
+      const auto check_len = nxdrop::strip_dns_opt_records(hit_wire, check_strip, &check_ext);
+      if (!check_len.has_value() || *check_len != hit_wire.size() || check_ext != 0U) {
+        fail_invariant("cache_no_opt", "DnsCache stored OPT RR or ext_rcode != 0");
       }
     }
   }

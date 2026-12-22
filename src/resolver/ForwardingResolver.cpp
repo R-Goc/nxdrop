@@ -627,11 +627,15 @@ Result<CachedResolveResult> ForwardingResolver::try_resolve_cached(const DnsQues
       .qtype = question.qtype,
       .qclass = question.qclass,
       .dnssec_ok = question.dnssec_ok,
+      .checking_disabled = (question.flags & kDnsFlagCd) != 0U,
       .ecs_hash = ecs.has_value() ? ecs->cache_key_hash() : 0U,
       .upstream_group_hash = upstream_group_hash,
   };
 
   const auto lookup_res = impl_->cache.lookup(cache_key, DnsCache::Clock::now(), out_buf, question.id);
+  if (!lookup_res && lookup_res.error().code == ErrorCode::ResourceExhausted) {
+    return std::unexpected(lookup_res.error());
+  }
   if (lookup_res && lookup_res->status != CacheLookupStatus::Miss) {
     return CachedResolveResult{
         .bytes_written = lookup_res->bytes_written,
@@ -667,6 +671,7 @@ Task<Result<DnsResponse>> ForwardingResolver::resolve(DnsQueryView query) {
       .qtype = question.qtype,
       .qclass = question.qclass,
       .dnssec_ok = question.dnssec_ok,
+      .checking_disabled = (question.flags & kDnsFlagCd) != 0U,
       .ecs_hash = ecs.has_value() ? ecs->cache_key_hash() : 0U,
       .upstream_group_hash = effective_group_hash,
   };
@@ -674,7 +679,7 @@ Task<Result<DnsResponse>> ForwardingResolver::resolve(DnsQueryView query) {
   if (!query.bypass_cache && !query.skip_cache_lookup) {
     std::array<std::byte, NXDROP_TU::kMaxCachedDnsPacketSize> cached_buf{};
     const auto now = DnsCache::Clock::now();
-    const auto lookup_res = impl_->cache.lookup(cache_key, now, cached_buf, question.id);
+    auto lookup_res = impl_->cache.lookup(cache_key, now, cached_buf, question.id);
     if (lookup_res && lookup_res->status != CacheLookupStatus::Miss) {
       std::vector<std::byte> wire(cached_buf.begin(),
                                   cached_buf.begin() + static_cast<std::ptrdiff_t>(lookup_res->bytes_written));
@@ -685,6 +690,20 @@ Task<Result<DnsResponse>> ForwardingResolver::resolve(DnsQueryView query) {
           .stale_hit = (lookup_res->status == CacheLookupStatus::StaleHit),
           .needs_refresh = lookup_res->needs_refresh,
       };
+    }
+    if (!lookup_res && lookup_res.error().code == ErrorCode::ResourceExhausted) {
+      std::vector<std::byte> large_buf(65535);
+      lookup_res = impl_->cache.lookup(cache_key, now, large_buf, question.id);
+      if (lookup_res && lookup_res->status != CacheLookupStatus::Miss) {
+        large_buf.resize(lookup_res->bytes_written);
+        co_return DnsResponse{
+            .wire = std::move(large_buf),
+            .ttl = lookup_res->remaining_ttl,
+            .from_cache = true,
+            .stale_hit = (lookup_res->status == CacheLookupStatus::StaleHit),
+            .needs_refresh = lookup_res->needs_refresh,
+        };
+      }
     }
   }
 
@@ -719,12 +738,33 @@ Task<Result<DnsResponse>> ForwardingResolver::resolve(DnsQueryView query) {
     co_return std::unexpected(upstream_res.error());
   }
 
+  DnsHeader upstream_hdr{};
+  const bool has_hdr = parse_dns_header(*upstream_res, upstream_hdr).has_value();
+  const bool is_truncated = has_hdr && (upstream_hdr.flags & kDnsFlagTc) != 0U;
+
   std::uint32_t ttl = 0;
-  if (const auto min_ttl = extract_min_ttl(*upstream_res); min_ttl.has_value()) {
-    ttl = *min_ttl;
+  if (!is_truncated) {
+    if (const auto min_ttl = extract_min_ttl(*upstream_res); min_ttl.has_value()) {
+      ttl = *min_ttl;
+    }
+    if (ttl > 0) {
+      impl_->cache.insert(cache_key, *upstream_res, ttl, DnsCache::Clock::now());
+    }
   }
-  if (ttl > 0) {
-    impl_->cache.insert(cache_key, *upstream_res, ttl, DnsCache::Clock::now());
+
+  if (!question.has_edns) {
+    std::uint8_t ext_rcode = 0;
+    const auto stripped = strip_dns_opt_records(*upstream_res, *upstream_res, &ext_rcode);
+    if (!stripped) {
+      co_return std::unexpected(stripped.error());
+    }
+    upstream_res->resize(*stripped);
+    if (ext_rcode != 0U && has_hdr && (upstream_hdr.flags & kDnsRcodeMask) == kDnsRcodeNoError) {
+      const auto flags = static_cast<std::uint16_t>((upstream_hdr.flags & static_cast<std::uint16_t>(~kDnsRcodeMask)) |
+                                                    kDnsRcodeServFail);
+      (*upstream_res)[2] = static_cast<std::byte>((static_cast<std::uint32_t>(flags) >> 8U) & 0xFFU);
+      (*upstream_res)[3] = static_cast<std::byte>(static_cast<std::uint32_t>(flags) & 0xFFU);
+    }
   }
 
   co_return DnsResponse{

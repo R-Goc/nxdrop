@@ -139,6 +139,7 @@ private:
     ClientContext client_ctx{};
     std::shared_ptr<const RuleSnapshot> snapshot;
     bool background_refresh{false};
+    bool skip_cache_lookup{true};
   };
 
   struct CompletedUdpReply {
@@ -178,7 +179,7 @@ private:
   finalize_resolved_response(std::span<const std::byte> query_wire, const DnsQuestion &question,
                              const ClientContext &client_ctx, const std::shared_ptr<const RuleSnapshot> &snapshot,
                              std::chrono::steady_clock::time_point started_at, const Result<DnsResponse> &resp_res,
-                             std::span<std::byte> response_buf) const;
+                             std::span<std::byte> response_buf, bool is_tcp) const;
   void handle_query(std::span<const std::byte> query_wire, const SocketAddr &peer);
   void send_reply(std::span<const std::byte> reply_wire, const SocketAddr &peer);
 
