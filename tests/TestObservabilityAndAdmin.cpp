@@ -2042,24 +2042,32 @@ TEST_CASE("RuleAnnotator closes old FileTable fds on swap and resolves concurren
   REQUIRE(ann_res.has_value());
   auto &ann = **ann_res;
 
-  const auto count_open_fds = [] -> std::size_t {
+  struct stat st0{};
+  struct stat st1{};
+  REQUIRE(::stat(f0.path.c_str(), &st0) == 0);
+  REQUIRE(::stat(f1.path.c_str(), &st1) == 0);
+
+  const auto count_list_fds = [&] -> std::size_t {
     std::size_t n = 0;
     std::error_code ec;
     for (const auto &entry : std::filesystem::directory_iterator("/proc/self/fd", ec)) {
-      (void)entry;
-      ++n;
+      struct stat fd_st{};
+      if (::stat(entry.path().c_str(), &fd_st) == 0 && ((fd_st.st_dev == st0.st_dev && fd_st.st_ino == st0.st_ino) ||
+                                                        (fd_st.st_dev == st1.st_dev && fd_st.st_ino == st1.st_ino))) {
+        ++n;
+      }
     }
     return n;
   };
 
   REQUIRE(ann.set_list_files({f0.path.string(), f1.path.string()}).has_value());
-  const std::size_t baseline_fds = count_open_fds();
+  CHECK(count_list_fds() == 2U);
 
   // Repeated swaps must close old FileTable descriptors with no fd leak.
   for (int i = 0; i < 20; ++i) {
     REQUIRE(ann.set_list_files({f0.path.string(), f1.path.string()}).has_value());
   }
-  CHECK(count_open_fds() == baseline_fds);
+  CHECK(count_list_fds() == 2U);
 
   // Concurrent resolve_batch across multiple threads + simultaneous swaps must succeed cleanly.
   std::atomic<bool> stop{false};
@@ -2089,7 +2097,10 @@ TEST_CASE("RuleAnnotator closes old FileTable fds on swap and resolves concurren
     th.join();
   }
   CHECK(resolved_ok.load() > 0);
-  CHECK(count_open_fds() == baseline_fds);
+  CHECK(count_list_fds() == 2U);
+
+  ann_res->reset();
+  CHECK(count_list_fds() == 0U);
 }
 
 TEST_CASE("QueryLog::search filters in-memory entries by domain, client, action, cache, time, and paginates",

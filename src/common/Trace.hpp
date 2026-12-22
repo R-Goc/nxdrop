@@ -3,7 +3,10 @@
 #pragma once
 
 #ifdef NXDROP_ENABLE_TRACY
+#pragma push_macro("BLOCK_SIZE")
+#undef BLOCK_SIZE
 #include <tracy/Tracy.hpp>
+#pragma pop_macro("BLOCK_SIZE")
 
 #define NXDROP_TRACE_SCOPE() ZoneScoped
 #define NXDROP_TRACE_SCOPE_N(name) ZoneScopedN(name)

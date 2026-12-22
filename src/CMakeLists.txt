@@ -115,6 +115,7 @@ set_target_properties(nxdrop_core PROPERTIES
     UNITY_BUILD_BATCH_SIZE 4
     UNITY_BUILD_UNIQUE_ID "NXDROP_TU"
 )
+set_source_files_properties(io/IoUringBackend.cpp PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
 target_compile_definitions(nxdrop_core PRIVATE
     $<$<NOT:$<BOOL:$<TARGET_PROPERTY:UNITY_BUILD>>>:NXDROP_TU=nxdrop_local_detail>
 )
