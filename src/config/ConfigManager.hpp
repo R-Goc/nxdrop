@@ -43,6 +43,7 @@ public:
   [[nodiscard]] Result<ConfigSaveResult> save(std::string_view toml_text);
   [[nodiscard]] Result<std::vector<StaticClientConfig>> upsert_client(const StaticClientConfig &client);
   [[nodiscard]] Result<std::vector<StaticClientConfig>> remove_client(std::string_view name);
+  [[nodiscard]] Status set_admin_credentials(std::string username, std::string password_hash);
 
 private:
   mutable std::mutex mu_;

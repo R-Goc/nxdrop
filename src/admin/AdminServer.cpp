@@ -1227,6 +1227,12 @@ void append_domain_counts_json(std::string &out, std::span<const std::pair<std::
 } // namespace
 
 struct AdminServer::Impl {
+  enum class AdminAuthMode : std::uint8_t {
+    Open,          // Loopback bind, no credentials configured
+    SetupRequired, // Non-loopback bind, no credentials yet, allow_initial_setup && on_set_credentials
+    Enforced,      // auth_token and/or (auth_username + auth_password_hash) configured
+  };
+
   struct SessionEntry {
     std::string username;
     std::chrono::steady_clock::time_point expires_at;
@@ -1240,6 +1246,9 @@ struct AdminServer::Impl {
   AdminServerConfig config;
   bool tls_enabled{false};
   std::unique_ptr<httplib::Server> server;
+  mutable std::mutex setup_mu;
+  mutable std::mutex auth_mu;
+  AdminAuthMode auth_mode{AdminAuthMode::Open};
   mutable std::mutex session_mu;
   mutable std::unordered_map<std::string, SessionEntry> sessions;
   mutable std::mutex rate_mu;
@@ -1253,6 +1262,16 @@ struct AdminServer::Impl {
         server(tls_enabled ? std::unique_ptr<httplib::Server>(
                                  std::make_unique<httplib::SSLServer>(config.tls_cert.c_str(), config.tls_key.c_str()))
                            : std::make_unique<httplib::Server>()) {
+    const bool has_tok = !config.auth_token.empty();
+    const bool has_pw = !config.auth_username.empty() && !config.auth_password_hash.empty();
+    if (has_tok || has_pw) {
+      auth_mode = AdminAuthMode::Enforced;
+    } else if (!NXDROP_TU::is_loopback_host(config.listen_host) && config.allow_initial_setup &&
+               config.on_set_credentials) {
+      auth_mode = AdminAuthMode::SetupRequired;
+    } else {
+      auth_mode = AdminAuthMode::Open;
+    }
     server->set_payload_max_length(NXDROP_TU::kMaxAdminPayloadBytes);
     register_routes();
   }
@@ -1261,8 +1280,13 @@ struct AdminServer::Impl {
 
   [[nodiscard]] bool has_token_auth() const noexcept { return !config.auth_token.empty(); }
 
-  [[nodiscard]] bool has_password_auth() const noexcept {
+  [[nodiscard]] bool has_password_auth_locked() const noexcept {
     return !config.auth_username.empty() && !config.auth_password_hash.empty();
+  }
+
+  [[nodiscard]] bool has_password_auth() const {
+    const std::scoped_lock lock(auth_mu);
+    return has_password_auth_locked();
   }
 
   [[nodiscard]] bool check_bearer_token(const httplib::Request &req) const {
@@ -1378,8 +1402,18 @@ struct AdminServer::Impl {
   }
 
   [[nodiscard]] bool check_auth(const httplib::Request &req, httplib::Response &res) const {
-    if (!has_token_auth() && !has_password_auth()) {
+    AdminAuthMode mode{};
+    {
+      const std::scoped_lock lock(auth_mu);
+      mode = auth_mode;
+    }
+    if (mode == AdminAuthMode::Open) {
       return true;
+    }
+    if (mode == AdminAuthMode::SetupRequired) {
+      res.status = 403;
+      res.set_content(R"({"error":"initial admin setup required","setup_required":true})", "application/json");
+      return false;
     }
     if (check_bearer_token(req)) {
       return true;
@@ -1393,7 +1427,20 @@ struct AdminServer::Impl {
   }
 
   void handle_auth_status(const httplib::Request &req, httplib::Response &res) const {
-    const bool password_auth = has_password_auth();
+    AdminAuthMode mode{};
+    bool password_auth = false;
+    {
+      const std::scoped_lock lock(auth_mu);
+      mode = auth_mode;
+      password_auth = has_password_auth_locked();
+    }
+    if (mode == AdminAuthMode::SetupRequired) {
+      res.status = 200;
+      res.set_content(
+          R"({"auth_required":true,"setup_required":true,"password_auth":false,"token_auth":false,"authenticated":false,"username":""})",
+          "application/json");
+      return;
+    }
     const bool token_auth = has_token_auth();
     const bool auth_required = password_auth || token_auth;
     bool authenticated = !auth_required;
@@ -1410,17 +1457,177 @@ struct AdminServer::Impl {
 
     res.status = 200;
     res.set_content(
-        std::format(R"({{"auth_required":{},"password_auth":{},"token_auth":{},"authenticated":{},"username":"{}"}})",
-                    auth_required ? "true" : "false", password_auth ? "true" : "false", token_auth ? "true" : "false",
-                    authenticated ? "true" : "false", escape_json_string(username)),
+        std::format(
+            R"({{"auth_required":{},"setup_required":false,"password_auth":{},"token_auth":{},"authenticated":{},"username":"{}"}})",
+            auth_required ? "true" : "false", password_auth ? "true" : "false", token_auth ? "true" : "false",
+            authenticated ? "true" : "false", escape_json_string(username)),
         "application/json");
+  }
+
+  void handle_auth_setup(const httplib::Request &req, httplib::Response &res) {
+    if (!check_json_content_type(req, res)) {
+      return;
+    }
+    const std::scoped_lock setup_lock(setup_mu);
+    {
+      const std::scoped_lock auth_lock(auth_mu);
+      if (auth_mode != AdminAuthMode::SetupRequired) {
+        res.status = 409;
+        res.set_content(R"({"error":"initial setup already completed"})", "application/json");
+        return;
+      }
+    }
+
+    const auto username_opt = NXDROP_TU::extract_json_string_field(req.body, "username");
+    const auto password_opt = NXDROP_TU::extract_json_string_field(req.body, "password");
+    if (!username_opt.has_value() || !password_opt.has_value()) {
+      res.status = 400;
+      res.set_content(R"({"error":"username and password are required"})", "application/json");
+      return;
+    }
+    const auto trimmed_user = validate_admin_credentials(*username_opt, *password_opt);
+    if (!trimmed_user) {
+      res.status = 400;
+      res.set_content(std::format(R"({{"error":"{}"}})", escape_json_string(trimmed_user.error().message)),
+                      "application/json");
+      return;
+    }
+
+    const auto hash = hash_password_argon2id(*password_opt);
+    if (!hash) {
+      res.status = 500;
+      res.set_content(std::format(R"({{"error":"{}"}})", escape_json_string(hash.error().message)), "application/json");
+      return;
+    }
+
+    if (const auto st = config.on_set_credentials(*trimmed_user, *hash); !st) {
+      res.status = 500;
+      res.set_content(std::format(R"({{"error":"{}"}})", escape_json_string(st.error().message)), "application/json");
+      return;
+    }
+
+    {
+      const std::scoped_lock auth_lock(auth_mu);
+      config.auth_username = *trimmed_user;
+      config.auth_password_hash = *hash;
+      auth_mode = AdminAuthMode::Enforced;
+    }
+
+    const auto token = create_session(*trimmed_user);
+    if (!token.has_value()) {
+      res.status = 500;
+      res.set_content(R"({"error":"failed to create session"})", "application/json");
+      return;
+    }
+
+    const std::uint32_t ttl = (config.session_ttl_secs > 0U) ? config.session_ttl_secs : 86400U;
+    res.set_header("Set-Cookie", build_session_cookie_header(*token, ttl));
+    res.status = 200;
+    res.set_content(std::format(R"({{"ok":true,"username":"{}"}})", escape_json_string(*trimmed_user)),
+                    "application/json");
+  }
+
+  void handle_auth_password(const httplib::Request &req, httplib::Response &res) {
+    if (!check_auth(req, res) || !check_json_content_type(req, res)) {
+      return;
+    }
+    const std::scoped_lock setup_lock(setup_mu);
+    std::string current_hash;
+    {
+      const std::scoped_lock auth_lock(auth_mu);
+      if (has_password_auth_locked()) {
+        current_hash = config.auth_password_hash;
+      }
+    }
+
+    const bool via_bearer = check_bearer_token(req);
+    if (!current_hash.empty() && !via_bearer) {
+      if (is_rate_limited(req.remote_addr)) {
+        res.status = 429;
+        res.set_content(R"({"error":"too many failed login attempts, please try again later"})", "application/json");
+        return;
+      }
+      const auto current_password_opt = NXDROP_TU::extract_json_string_field(req.body, "current_password");
+      if (!current_password_opt.has_value() || !verify_password_argon2id(*current_password_opt, current_hash)) {
+        record_login_failure(req.remote_addr);
+        res.status = 401;
+        res.set_content(R"({"error":"current password is incorrect"})", "application/json");
+        return;
+      }
+    }
+
+    const auto username_opt = NXDROP_TU::extract_json_string_field(req.body, "username");
+    const auto password_opt = NXDROP_TU::extract_json_string_field(req.body, "password");
+    if (!username_opt.has_value() || !password_opt.has_value()) {
+      res.status = 400;
+      res.set_content(R"({"error":"username and password are required"})", "application/json");
+      return;
+    }
+    const auto trimmed_user = validate_admin_credentials(*username_opt, *password_opt);
+    if (!trimmed_user) {
+      res.status = 400;
+      res.set_content(std::format(R"({{"error":"{}"}})", escape_json_string(trimmed_user.error().message)),
+                      "application/json");
+      return;
+    }
+    if (!config.on_set_credentials) {
+      res.status = 501;
+      res.set_content(R"({"error":"password update handler not configured"})", "application/json");
+      return;
+    }
+
+    const auto hash = hash_password_argon2id(*password_opt);
+    if (!hash) {
+      res.status = 500;
+      res.set_content(std::format(R"({{"error":"{}"}})", escape_json_string(hash.error().message)), "application/json");
+      return;
+    }
+    if (const auto st = config.on_set_credentials(*trimmed_user, *hash); !st) {
+      res.status = 500;
+      res.set_content(std::format(R"({{"error":"{}"}})", escape_json_string(st.error().message)), "application/json");
+      return;
+    }
+
+    {
+      const std::scoped_lock auth_lock(auth_mu);
+      config.auth_username = *trimmed_user;
+      config.auth_password_hash = *hash;
+      auth_mode = AdminAuthMode::Enforced;
+    }
+    {
+      const std::scoped_lock session_lock(session_mu);
+      sessions.clear();
+    }
+    clear_login_failures(req.remote_addr);
+
+    const auto token = create_session(*trimmed_user);
+    if (!token.has_value()) {
+      res.status = 500;
+      res.set_content(R"({"error":"failed to create session"})", "application/json");
+      return;
+    }
+
+    const std::uint32_t ttl = (config.session_ttl_secs > 0U) ? config.session_ttl_secs : 86400U;
+    res.set_header("Set-Cookie", build_session_cookie_header(*token, ttl));
+    res.status = 200;
+    res.set_content(std::format(R"({{"ok":true,"username":"{}"}})", escape_json_string(*trimmed_user)),
+                    "application/json");
   }
 
   void handle_auth_login(const httplib::Request &req, httplib::Response &res) const {
     if (!check_json_content_type(req, res)) {
       return;
     }
-    if (!has_password_auth()) {
+    std::string expected_user;
+    std::string expected_hash;
+    {
+      const std::scoped_lock lock(auth_mu);
+      if (has_password_auth_locked()) {
+        expected_user = config.auth_username;
+        expected_hash = config.auth_password_hash;
+      }
+    }
+    if (expected_hash.empty()) {
       res.status = 400;
       res.set_content(R"({"error":"password authentication is not configured"})", "application/json");
       return;
@@ -1440,8 +1647,8 @@ struct AdminServer::Impl {
       return;
     }
 
-    const bool user_ok = NXDROP_TU::constant_time_equals(*username_opt, config.auth_username);
-    const bool pass_ok = verify_password_argon2id(*password_opt, config.auth_password_hash);
+    const bool user_ok = NXDROP_TU::constant_time_equals(*username_opt, expected_user);
+    const bool pass_ok = verify_password_argon2id(*password_opt, expected_hash);
     if (!user_ok || !pass_ok) {
       record_login_failure(req.remote_addr);
       res.status = 401;
@@ -1450,7 +1657,7 @@ struct AdminServer::Impl {
     }
 
     clear_login_failures(req.remote_addr);
-    const auto token = create_session(config.auth_username);
+    const auto token = create_session(expected_user);
     if (!token.has_value()) {
       res.status = 500;
       res.set_content(R"({"error":"failed to create session"})", "application/json");
@@ -1460,9 +1667,8 @@ struct AdminServer::Impl {
     const std::uint32_t ttl = (config.session_ttl_secs > 0U) ? config.session_ttl_secs : 86400U;
     res.set_header("Set-Cookie", build_session_cookie_header(*token, ttl));
     res.status = 200;
-    res.set_content(
-        std::format(R"({{"authenticated":true,"username":"{}"}})", escape_json_string(config.auth_username)),
-        "application/json");
+    res.set_content(std::format(R"({{"authenticated":true,"username":"{}"}})", escape_json_string(expected_user)),
+                    "application/json");
   }
 
   void handle_auth_logout(const httplib::Request &req, httplib::Response &res) const {
@@ -2457,6 +2663,10 @@ struct AdminServer::Impl {
     });
     server->Get("/api/auth/status",
                 [this](const httplib::Request &req, httplib::Response &res) { handle_auth_status(req, res); });
+    server->Post("/api/auth/setup",
+                 [this](const httplib::Request &req, httplib::Response &res) { handle_auth_setup(req, res); });
+    server->Post("/api/auth/password",
+                 [this](const httplib::Request &req, httplib::Response &res) { handle_auth_password(req, res); });
     server->Post("/api/auth/login",
                  [this](const httplib::Request &req, httplib::Response &res) { handle_auth_login(req, res); });
     server->Post("/api/auth/logout",
@@ -2577,7 +2787,8 @@ Result<std::unique_ptr<AdminServer>> AdminServer::create(AdminServerConfig confi
                                  .message = "admin auth_password_hash must be a valid Argon2id PHC string"});
   }
   const bool has_token_auth = !config.auth_token.empty();
-  if (!NXDROP_TU::is_loopback_host(config.listen_host) && !has_token_auth && !has_password_auth) {
+  if (!NXDROP_TU::is_loopback_host(config.listen_host) && !has_token_auth && !has_password_auth &&
+      !(config.allow_initial_setup && config.on_set_credentials)) {
     return std::unexpected(Error{
         .code = ErrorCode::InvalidArgument,
         .sys_errno = 0,
@@ -2600,5 +2811,10 @@ void AdminServer::stop() { impl_->stop(); }
 std::uint16_t AdminServer::bound_port() const noexcept { return impl_->bound_port.load(std::memory_order_acquire); }
 
 bool AdminServer::running() const noexcept { return impl_->running.load(std::memory_order_acquire); }
+
+bool AdminServer::requires_initial_setup() const noexcept {
+  const std::scoped_lock lock(impl_->auth_mu);
+  return impl_->auth_mode == Impl::AdminAuthMode::SetupRequired;
+}
 
 } // namespace nxdrop

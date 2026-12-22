@@ -2,6 +2,7 @@
 
 #include <config/ConfigManager.hpp>
 
+#include <admin/PasswordHash.hpp>
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
@@ -361,6 +362,32 @@ Result<std::vector<StaticClientConfig>> ConfigManager::remove_client(std::string
     client_registry_->replace_static_clients(std::move(*defs));
   }
   return current_.clients;
+}
+
+Status ConfigManager::set_admin_credentials(std::string username, std::string password_hash) {
+  if (username.empty()) {
+    return std::unexpected(
+        Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "admin username must not be empty"});
+  }
+  if (!is_valid_argon2id_phc(password_hash)) {
+    return std::unexpected(Error{.code = ErrorCode::InvalidArgument,
+                                 .sys_errno = 0,
+                                 .message = "admin password hash must be a valid Argon2id PHC string"});
+  }
+
+  const std::scoped_lock lock(mu_);
+  NxdropConfig next_cfg = current_;
+  next_cfg.admin.auth_username = std::move(username);
+  next_cfg.admin.auth_password_hash = std::move(password_hash);
+  if (!config_path_.empty()) {
+    const std::string toml_text = serialize_config_to_toml(next_cfg);
+    if (const auto st = save_config_to_file(config_path_, toml_text); !st) {
+      return std::unexpected(st.error());
+    }
+  }
+  current_.admin.auth_username = std::move(next_cfg.admin.auth_username);
+  current_.admin.auth_password_hash = std::move(next_cfg.admin.auth_password_hash);
+  return {};
 }
 
 } // namespace nxdrop

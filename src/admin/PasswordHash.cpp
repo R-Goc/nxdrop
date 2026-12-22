@@ -3,6 +3,7 @@
 #include <admin/PasswordHash.hpp>
 
 #include <array>
+#include <cctype>
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
@@ -281,6 +282,38 @@ struct ParsedPhc {
 
 } // namespace NXDROP_TU
 } // namespace
+
+Result<std::string> validate_admin_credentials(std::string_view username, std::string_view password) {
+  while (!username.empty() && std::isspace(static_cast<unsigned char>(username.front())) != 0) {
+    username.remove_prefix(1);
+  }
+  while (!username.empty() && std::isspace(static_cast<unsigned char>(username.back())) != 0) {
+    username.remove_suffix(1);
+  }
+  if (username.empty() || username.size() > 64U) {
+    return std::unexpected(Error{.code = ErrorCode::InvalidArgument,
+                                 .sys_errno = 0,
+                                 .message = "admin username must be between 1 and 64 characters"});
+  }
+  for (const char ch : username) {
+    const auto c = static_cast<unsigned char>(ch);
+    if (c < 0x20U || c == 0x7FU) {
+      return std::unexpected(Error{.code = ErrorCode::InvalidArgument,
+                                   .sys_errno = 0,
+                                   .message = "admin username must not contain control characters"});
+    }
+  }
+  if (password.size() < 8U || password.size() > 1024U) {
+    return std::unexpected(Error{.code = ErrorCode::InvalidArgument,
+                                 .sys_errno = 0,
+                                 .message = "admin password must be between 8 and 1024 bytes"});
+  }
+  if (password.contains('\0')) {
+    return std::unexpected(Error{
+        .code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "admin password must not contain NUL bytes"});
+  }
+  return std::string(username);
+}
 
 Result<std::string> hash_password_argon2id(std::string_view password) {
   std::array<std::uint8_t, kArgon2idDefaultSaltBytes> salt{};

@@ -95,10 +95,10 @@ void maybe_reload_dhcp_leases(ClientRegistry &registry, const std::string &path)
 }
 
 [[nodiscard]] Result<std::unique_ptr<AdminServer>>
-start_admin_server(const AdminConfig &admin_cfg, Metrics &metrics, QueryLog &query_log, StatsCollector &stats_collector,
-                   RuleAnnotator *annotator, RuleStore &rule_store, ForwardingResolver *resolver,
-                   ProtectionController *protection, RuleManager &rule_manager, ConfigManager &config_manager,
-                   ClientRegistry &client_registry) {
+start_admin_server(const AdminConfig &admin_cfg, const std::string &config_path, Metrics &metrics, QueryLog &query_log,
+                   StatsCollector &stats_collector, RuleAnnotator *annotator, RuleStore &rule_store,
+                   ForwardingResolver *resolver, ProtectionController *protection, RuleManager &rule_manager,
+                   ConfigManager &config_manager, ClientRegistry &client_registry) {
   auto hp = split_host_port(admin_cfg.listen, 8080);
   if (!hp) {
     std::println(stderr, "nxdrop: invalid admin.listen: {}", hp.error().message);
@@ -113,6 +113,11 @@ start_admin_server(const AdminConfig &admin_cfg, Metrics &metrics, QueryLog &que
       .tls_cert = admin_cfg.tls_cert,
       .tls_key = admin_cfg.tls_key,
       .session_ttl_secs = admin_cfg.session_ttl_secs,
+      .allow_initial_setup = !config_path.empty(),
+      .on_set_credentials =
+          [&config_manager](std::string_view username, std::string_view password_hash) {
+            return config_manager.set_admin_credentials(std::string(username), std::string(password_hash));
+          },
       .metrics = &metrics,
       .query_log = &query_log,
       .stats_collector = &stats_collector,
@@ -167,6 +172,11 @@ start_admin_server(const AdminConfig &admin_cfg, Metrics &metrics, QueryLog &que
   if (const auto st = (*admin_res)->start(); !st) {
     std::println(stderr, "nxdrop: failed to start AdminServer: {}", st.error().message);
     return std::unexpected(st.error());
+  }
+  if ((*admin_res)->requires_initial_setup()) {
+    std::println("nxdrop: admin Web UI running in initial setup mode on http://{}:{} "
+                 "(create an admin account in the browser)",
+                 hp->first, (*admin_res)->bound_port());
   }
   return std::move(*admin_res);
 }
@@ -331,9 +341,9 @@ int run_daemon(const NxdropConfig &cfg, const std::string &config_path, DaemonSi
 
   std::unique_ptr<AdminServer> admin_server;
   if (cfg.admin.enabled) {
-    auto admin_res =
-        NXDROP_TU::start_admin_server(cfg.admin, metrics, query_log, stats_collector, annotator.get(), rule_store,
-                                      resolver.get(), &protection, rule_manager, config_manager, client_registry);
+    auto admin_res = NXDROP_TU::start_admin_server(cfg.admin, config_path, metrics, query_log, stats_collector,
+                                                   annotator.get(), rule_store, resolver.get(), &protection,
+                                                   rule_manager, config_manager, client_registry);
     if (!admin_res) {
       return 1;
     }

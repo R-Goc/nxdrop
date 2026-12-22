@@ -188,6 +188,7 @@ struct NxdropConfig {
                                                                             std::uint16_t default_port = 0);
 [[nodiscard]] Result<SocketAddr> parse_host_port(std::string_view spec, std::uint16_t default_port = 0);
 
+[[nodiscard]] NxdropConfig make_default_config(std::string_view config_path, std::string_view data_dir = {});
 [[nodiscard]] Result<NxdropConfig> load_config_from_string(std::string_view toml_text);
 [[nodiscard]] Result<NxdropConfig> load_config_from_file(const std::string &path);
 [[nodiscard]] std::string serialize_config_to_toml(const NxdropConfig &cfg);
