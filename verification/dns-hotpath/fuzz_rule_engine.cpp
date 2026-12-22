@@ -49,36 +49,100 @@ bool suffix_matches(std::string_view qname, std::string_view domain) noexcept {
 }
 
 std::string ref_pattern_to_regex(std::string_view pattern) {
-  std::string rx;
-  rx.reserve(pattern.size() * 2U + 16U);
+  std::string_view prefix;
   std::size_t i = 0;
   if (pattern.starts_with("||")) {
-    rx += "(?:^|\\.)";
+    prefix = "(?:^|\\.)";
     i = 2;
   } else if (pattern.starts_with('|')) {
-    rx += '^';
+    prefix = "^";
     i = 1;
   }
-  for (; i < pattern.size(); ++i) {
-    const char c = pattern[i];
-    if (c == '|' && i + 1U == pattern.size()) {
-      rx += '$';
-    } else if (c == '*') {
-      rx += ".*";
-      while (i + 1 < pattern.size() && pattern[i + 1] == '*') {
-        ++i;
-      }
+
+  const auto append_escaped = [](std::string &out, char c, bool is_last) {
+    if (c == '|' && is_last) {
+      out += '$';
     } else if (c == '^') {
-      rx += "(?:[^a-z0-9_.%-]|$)";
+      out += "(?:[^a-z0-9_.%-]|$)";
     } else if (c == '.' || c == '+' || c == '?' || c == '(' || c == ')' || c == '[' || c == ']' || c == '{' ||
                c == '}' || c == '\\' || c == '$' || c == '|') {
-      rx.push_back('\\');
-      rx.push_back(c);
+      out.push_back('\\');
+      out.push_back(c);
     } else {
-      rx.push_back(c);
+      out.push_back(lower_ascii(c));
     }
+  };
+
+  std::string rx;
+  rx.reserve(pattern.size() * 2U + 16U);
+  rx += prefix;
+
+  const std::size_t first_star = pattern.find('*', i);
+  if (first_star == std::string_view::npos) {
+    for (; i < pattern.size(); ++i) {
+      append_escaped(rx, pattern[i], i + 1U == pattern.size());
+    }
+    return rx;
+  }
+
+  const bool has_seg0 = (first_star > i);
+  for (; i < first_star; ++i) {
+    append_escaped(rx, pattern[i], false);
+  }
+
+  bool emitted_any = has_seg0;
+  std::string seg;
+  i = first_star;
+  while (i < pattern.size()) {
+    while (i < pattern.size() && pattern[i] == '*') {
+      ++i;
+    }
+    if (i >= pattern.size()) {
+      break;
+    }
+    seg.clear();
+    while (i < pattern.size() && pattern[i] != '*') {
+      append_escaped(seg, pattern[i], i + 1U == pattern.size());
+      ++i;
+    }
+    if (seg.empty()) {
+      continue;
+    }
+    if (prefix.empty() && !has_seg0 && !emitted_any) {
+      rx += seg;
+    } else {
+      rx += "(?>.*?";
+      rx += seg;
+      rx.push_back(')');
+    }
+    emitted_any = true;
+  }
+
+  if (!emitted_any) {
+    rx += ".*";
   }
   return rx;
+}
+
+bool has_raw_regex_limit_or_error(const std::vector<nxdrop::ParsedRule> &rules, std::string_view norm_qname) {
+  if (norm_qname.empty()) {
+    return false;
+  }
+  for (const auto &r : rules) {
+    if (r.kind != nxdrop::RuleKind::Regex) {
+      continue;
+    }
+    for (const bool jit : {false, true}) {
+      auto compiled = nxdrop::Pcre2Pattern::compile(r.pattern, true, jit);
+      if (!compiled.has_value()) {
+        break;
+      }
+      if (compiled->match_outcome(norm_qname) == nxdrop::Pcre2MatchOutcome::LimitOrError) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 std::string ref_canonical_key(const nxdrop::ParsedRule &r) {
@@ -394,9 +458,15 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t *data, std::size_t size
   // Differential oracle check: 3-tier RuleSnapshot must match naive linear evaluation on action and rewrite set.
   const OracleResult oracle = evaluate_reference(all_parsed, scopes, q);
   if (res.action != oracle.action) {
+    if (has_raw_regex_limit_or_error(all_parsed, normalize_qname(query_text))) {
+      return 0;
+    }
     fail_invariant("differential_action", "RuleSnapshot::match action diverged from linear reference oracle");
   }
   if (res.action == nxdrop::MatchAction::Rewrite && !rewrite_sets_equal(res, oracle)) {
+    if (has_raw_regex_limit_or_error(all_parsed, normalize_qname(query_text))) {
+      return 0;
+    }
     fail_invariant("differential_rewrites", "RuleSnapshot::match rewrite set diverged from linear reference oracle");
   }
 

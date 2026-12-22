@@ -1293,3 +1293,92 @@ TEST_CASE("RuleEngine collapses consecutive wildcards without catastrophic backt
     CHECK(snap->match("17-xyz-ok.example.org").action == MatchAction::Allow);
   }
 }
+
+TEST_CASE("RuleEngine evaluates separated multi-star wildcards without backtracking blowup",
+          "[rules][pattern][wildcard]") {
+  for (const bool jit : {true, false}) {
+    INFO("jit_enabled=" << jit);
+    {
+      RuleCompiler compiler;
+      compiler.set_jit_enabled(jit);
+      compiler.add_list("*a*b*a*b*a*b*a*b*a*b*z\n", 0);
+      const auto snap = compiler.build(1);
+      REQUIRE(snap != nullptr);
+
+      std::string repetitive;
+      for (int i = 0; i < 110; ++i) {
+        repetitive += "ab";
+      }
+      const auto t0 = std::chrono::steady_clock::now();
+      CHECK(snap->match(repetitive).action == MatchAction::Allow);
+      CHECK(snap->match(repetitive + "z").action == MatchAction::Block);
+      const auto elapsed_ms =
+          std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+      CHECK(elapsed_ms < 500);
+    }
+
+    // Realistic separated multi-star pattern shaped like fuzz artifact
+    // fuzz_rule_engine-crash-f097ead84be5f9cee7ede9efc585167ebd4f9e79.
+    {
+      RuleCompiler compiler;
+      compiler.set_jit_enabled(jit);
+      compiler.add_list("a.*b*c*d.*e*f*g*h*i*j.*k*l*m*n.example.com\n", 0);
+      const auto snap = compiler.build(1);
+      REQUIRE(snap != nullptr);
+
+      std::string matching;
+      for (int i = 0; i < 6; ++i) {
+        matching += "a.b.c.d.e.f.g.h.i.j.k.l.m.n.";
+      }
+      matching += "a.b.c.d.e.f.g.h.i.j.k.l.m.n.example.com";
+      REQUIRE(matching.size() <= kMaxDnsNameLen);
+      CHECK(snap->match(matching).action == MatchAction::Block);
+      CHECK(snap->match("a.b.c.d.e.f.g.h.i.j.k.l.m.z.example.com").action == MatchAction::Allow);
+    }
+
+    // Exact shape from CI crash artifact f097ead84be5f9cee7ede9efc585167ebd4f9e79 (fails under jit=false before fix).
+    {
+      RuleCompiler compiler;
+      compiler.set_jit_enabled(jit);
+      compiler.add_list("0].@@*an\x02*0].@@*an\x02*n*.@@*@*n\x02*n*0**t0.n*\x02*0].@*an\x02*n*.@@*@*n\n", 0);
+      const auto snap = compiler.build(1);
+      REQUIRE(snap != nullptr);
+
+      using namespace std::string_view_literals;
+      const std::string_view artifact_query =
+          "\x00\x00\x02*n*0**t0.n*\x02*0].@@*an\x02\x8d\x02*n*.An\x02*0].@@*an\x02*n*0**t\x02*n*0**t0.n*\x02*0].@@*"
+          "an\x02*"
+          "n*.@@*n*0**t\x02*n*0**t0.n*\x02*0].@@*an\x02*n*.@@?*.@@*an\x02*n*.@@*@*n\x02*n\x00*0**t0.n*\x02*0].@@*an\x02"
+          "\x8d\x02*n*.An\x02*0].@@*an\x02*n*0**t\x02*n*0**t0.n*\x02*0].@@*a0].@@*an\x02*n*.@@*@*n\x00\x00\x00\x00\x02*"
+          "n*"
+          "0**t0.n*\x02*0].@@*an\x02\x8d\x02"sv;
+      CHECK(snap->match(artifact_query).action == MatchAction::Block);
+    }
+
+    // Wildcard edge cases: leading/trailing/only stars, anchors, and separator.
+    {
+      const auto check_single = [jit](std::string_view rule, std::string_view match_q, std::string_view miss_q) {
+        INFO("rule=" << rule << " match_q=" << match_q << " miss_q=" << miss_q);
+        RuleCompiler compiler;
+        compiler.set_jit_enabled(jit);
+        compiler.add_list(rule, 0);
+        const auto snap = compiler.build(1);
+        REQUIRE(snap != nullptr);
+        CHECK(snap->match(match_q).action == MatchAction::Block);
+        if (!miss_q.empty()) {
+          CHECK(snap->match(miss_q).action == MatchAction::Allow);
+        }
+      };
+
+      check_single("*\n", "anything.example.com", "");
+      check_single("***\n", "anything.example.com", "");
+      check_single("|*\n", "anything.example.com", "");
+      check_single("||*\n", "anything.example.com", "");
+      check_single("a*|\n", "foo-a-bar", "foo-b-zzz");
+      check_single("a*b*c|\n", "xxayybyyc", "xxayybyycd");
+      check_single("||*ads^\n", "cdn.myads/path", "cdn.myadserver/path");
+      check_single("a^*b\n", "foo.a/xyz-b.com", "foo.ab.com");
+      check_single("*a*b*\n", "zzza111b222", "zzzb111a222");
+    }
+  }
+}

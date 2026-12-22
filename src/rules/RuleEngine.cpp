@@ -356,36 +356,77 @@ void consider_rule(BestMatch &best, std::uint16_t list_idx, std::uint64_t file_o
 }
 
 std::string pattern_to_regex(std::string_view pattern) {
-  std::string rx;
-  rx.reserve(pattern.size() * 2 + 16);
-
+  std::string_view prefix;
   std::size_t i = 0;
   if (pattern.starts_with("||")) {
-    rx += "(?:^|\\.)";
+    prefix = "(?:^|\\.)";
     i = 2;
   } else if (pattern.starts_with('|')) {
-    rx += '^';
+    prefix = "^";
     i = 1;
   }
 
-  for (; i < pattern.size(); ++i) {
-    const char c = pattern[i];
-    if (c == '|' && i + 1 == pattern.size()) {
-      rx += '$';
-    } else if (c == '*') {
-      rx += ".*";
-      while (i + 1 < pattern.size() && pattern[i + 1] == '*') {
-        ++i;
-      }
+  const auto append_escaped = [](std::string &out, char c, bool is_last) {
+    if (c == '|' && is_last) {
+      out += '$';
     } else if (c == '^') {
-      rx += "(?:[^a-z0-9_.%-]|$)";
+      out += "(?:[^a-z0-9_.%-]|$)";
     } else if (c == '.' || c == '+' || c == '?' || c == '(' || c == ')' || c == '[' || c == ']' || c == '{' ||
                c == '}' || c == '\\' || c == '$' || c == '|') {
-      rx.push_back('\\');
-      rx.push_back(c);
+      out.push_back('\\');
+      out.push_back(c);
     } else {
-      rx.push_back(to_lower_ascii(c));
+      out.push_back(to_lower_ascii(c));
     }
+  };
+
+  std::string rx;
+  rx.reserve(pattern.size() * 2 + 16);
+  rx += prefix;
+
+  const std::size_t first_star = pattern.find('*', i);
+  if (first_star == std::string_view::npos) {
+    for (; i < pattern.size(); ++i) {
+      append_escaped(rx, pattern[i], i + 1 == pattern.size());
+    }
+    return rx;
+  }
+
+  const bool has_seg0 = (first_star > i);
+  for (; i < first_star; ++i) {
+    append_escaped(rx, pattern[i], false);
+  }
+
+  bool emitted_any = has_seg0;
+  std::string seg;
+  i = first_star;
+  while (i < pattern.size()) {
+    while (i < pattern.size() && pattern[i] == '*') {
+      ++i;
+    }
+    if (i >= pattern.size()) {
+      break;
+    }
+    seg.clear();
+    while (i < pattern.size() && pattern[i] != '*') {
+      append_escaped(seg, pattern[i], i + 1 == pattern.size());
+      ++i;
+    }
+    if (seg.empty()) {
+      continue;
+    }
+    if (prefix.empty() && !has_seg0 && !emitted_any) {
+      rx += seg;
+    } else {
+      rx += "(?>.*?";
+      rx += seg;
+      rx.push_back(')');
+    }
+    emitted_any = true;
+  }
+
+  if (!emitted_any) {
+    rx += ".*";
   }
   return rx;
 }
