@@ -2439,6 +2439,182 @@ TEST_CASE("QueryLog::search merges in-memory ring with plain, zstd, and rotated 
   CHECK(blocked_p2.entries[0].qname == "old-plain-1.example.com");
 }
 
+TEST_CASE("QueryLog::search paginates 3200+ entries across memory and rotated disk files and filters by day",
+          "[obs][querylog][search]") {
+  const std::filesystem::path dir =
+      std::filesystem::temp_directory_path() / ("nxdrop_qlog_3200_" + std::to_string(::getpid()));
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+  REQUIRE(std::filesystem::create_directories(dir, ec));
+  struct DirCleanup {
+    std::filesystem::path d;
+    ~DirCleanup() {
+      std::error_code rm_ec;
+      std::filesystem::remove_all(d, rm_ec);
+    }
+  };
+  const DirCleanup cleanup{.d = dir};
+
+  const std::filesystem::path base_path = dir / "queries.tsv";
+
+  constexpr std::int64_t kDayMs = std::int64_t{86400} * 1000;
+  constexpr std::int64_t kDay0StartMs = std::int64_t{1797724800} * 1000;
+  constexpr std::int64_t kDay1StartMs = kDay0StartMs + kDayMs;
+  constexpr std::int64_t kDay2StartMs = kDay1StartMs + kDayMs;
+  REQUIRE(nxdrop::format_iso8601_utc(kDay0StartMs) == "2026-12-20T00:00:00.000Z");
+  REQUIRE(nxdrop::format_iso8601_utc(kDay1StartMs) == "2026-12-21T00:00:00.000Z");
+  REQUIRE(nxdrop::format_iso8601_utc(kDay2StartMs) == "2026-12-22T00:00:00.000Z");
+
+  constexpr std::size_t kDay0Count = 1100;
+  constexpr std::size_t kDay1Count = 1100;
+  constexpr std::size_t kDay2Count = 1050;
+  constexpr std::size_t kTotalEntries = kDay0Count + kDay1Count + kDay2Count;
+
+  nxdrop::QueryLog log(600, 1);
+
+  const auto record_entry = [&](std::size_t seq, std::int64_t ts_ms) {
+    log.record(0, nxdrop::QueryLogRecordView{
+                      .timestamp_ms = ts_ms,
+                      .client_ip = "10.1.0." + std::to_string(seq % 250),
+                      .qname = "q" + std::to_string(seq) + ".example.com",
+                      .qtype = nxdrop::kDnsTypeA,
+                      .action = (seq % 5 == 0) ? nxdrop::MatchAction::Block : nxdrop::MatchAction::Allow,
+                      .cache_status = (seq % 3 == 0) ? nxdrop::CacheLookupStatus::Hit : nxdrop::CacheLookupStatus::Miss,
+                      .latency_us = static_cast<std::uint64_t>(10 + (seq % 90)),
+                      .rule_text = (seq % 5 == 0) ? "||blocked.example.com^" : "",
+                  });
+  };
+
+  std::size_t seq = 0;
+  const nxdrop::QueryLogFlushOptions plain_rotate{
+      .path = base_path.string(),
+      .compress = false,
+      .max_bytes = 1,
+      .retention_days = 0,
+      .annotator = nullptr,
+  };
+  for (std::size_t i = 0; i < kDay0Count; ++i) {
+    record_entry(seq++, kDay0StartMs + static_cast<std::int64_t>(i) * 1000);
+    if ((i + 1) % 400 == 0 || i + 1 == kDay0Count) {
+      REQUIRE(log.flush_new(plain_rotate).has_value());
+    }
+  }
+
+  const nxdrop::QueryLogFlushOptions zst_rotate{
+      .path = base_path.string(),
+      .compress = true,
+      .max_bytes = 1,
+      .retention_days = 0,
+      .annotator = nullptr,
+  };
+  for (std::size_t i = 0; i < kDay1Count; ++i) {
+    record_entry(seq++, kDay1StartMs + static_cast<std::int64_t>(i) * 1000);
+    if ((i + 1) % 400 == 0 || i + 1 == kDay1Count) {
+      REQUIRE(log.flush_new(zst_rotate).has_value());
+    }
+  }
+
+  const nxdrop::QueryLogFlushOptions zst_active{
+      .path = base_path.string(),
+      .compress = true,
+      .max_bytes = 0,
+      .retention_days = 0,
+      .annotator = nullptr,
+  };
+  for (std::size_t i = 0; i < kDay2Count; ++i) {
+    record_entry(seq++, kDay2StartMs + static_cast<std::int64_t>(i) * 1000);
+    if (i == 399 || i == 599) {
+      REQUIRE(log.flush_new(zst_active).has_value());
+    }
+  }
+  REQUIRE(seq == kTotalEntries);
+
+  for (const std::size_t off : {std::size_t{0}, std::size_t{500}, std::size_t{1500}, std::size_t{3100}}) {
+    const auto page = log.search(nxdrop::QueryLogSearchFilter{.limit = 100, .offset = off}, base_path.string());
+    INFO("offset=" << off << " limit=100");
+    CHECK(page.searched_disk);
+    CHECK(page.total_matched == kTotalEntries);
+    CHECK(page.has_more);
+    REQUIRE(page.entries.size() == 100);
+    for (std::size_t i = 0; i < page.entries.size(); ++i) {
+      const std::size_t expected_seq = kTotalEntries - 1 - off - i;
+      CHECK(page.entries[i].qname == "q" + std::to_string(expected_seq) + ".example.com");
+      if (i > 0) {
+        CHECK(page.entries[i - 1].timestamp_ms > page.entries[i].timestamp_ms);
+      }
+    }
+  }
+
+  for (const std::size_t off : {std::size_t{0}, std::size_t{500}, std::size_t{1500}, std::size_t{3100}}) {
+    const auto page = log.search(nxdrop::QueryLogSearchFilter{.limit = 500, .offset = off}, base_path.string());
+    const std::size_t expected_count = std::min<std::size_t>(500, kTotalEntries - off);
+    const bool expected_more = (off + expected_count) < kTotalEntries;
+    INFO("offset=" << off << " limit=500");
+    CHECK(page.searched_disk);
+    CHECK(page.total_matched == kTotalEntries);
+    CHECK(page.has_more == expected_more);
+    REQUIRE(page.entries.size() == expected_count);
+    CHECK(page.entries.front().qname == "q" + std::to_string(kTotalEntries - 1 - off) + ".example.com");
+    CHECK(page.entries.back().qname == "q" + std::to_string(kTotalEntries - off - expected_count) + ".example.com");
+  }
+
+  const auto day0 = log.search(
+      nxdrop::QueryLogSearchFilter{
+          .since_ms = kDay0StartMs,
+          .until_ms = kDay0StartMs + kDayMs - 1,
+          .limit = 1000,
+          .offset = 0,
+      },
+      base_path.string());
+  CHECK(day0.searched_disk);
+  CHECK(day0.total_matched == kDay0Count);
+  CHECK(day0.has_more);
+  REQUIRE(day0.entries.size() == 1000);
+  CHECK(day0.entries.front().qname == "q" + std::to_string(kDay0Count - 1) + ".example.com");
+
+  const auto day1 = log.search(
+      nxdrop::QueryLogSearchFilter{
+          .since_ms = kDay1StartMs,
+          .until_ms = kDay1StartMs + kDayMs - 1,
+          .limit = 1000,
+          .offset = 0,
+      },
+      base_path.string());
+  CHECK(day1.searched_disk);
+  CHECK(day1.total_matched == kDay1Count);
+  CHECK(day1.has_more);
+  REQUIRE(day1.entries.size() == 1000);
+  CHECK(day1.entries.front().qname == "q" + std::to_string(kDay0Count + kDay1Count - 1) + ".example.com");
+
+  const auto day2_p1 = log.search(
+      nxdrop::QueryLogSearchFilter{
+          .since_ms = kDay2StartMs,
+          .until_ms = kDay2StartMs + kDayMs - 1,
+          .limit = 1000,
+          .offset = 0,
+      },
+      base_path.string());
+  CHECK(day2_p1.searched_disk);
+  CHECK(day2_p1.total_matched == kDay2Count);
+  CHECK(day2_p1.has_more);
+  REQUIRE(day2_p1.entries.size() == 1000);
+  CHECK(day2_p1.entries.front().qname == "q" + std::to_string(kTotalEntries - 1) + ".example.com");
+
+  const auto day2_p2 = log.search(
+      nxdrop::QueryLogSearchFilter{
+          .since_ms = kDay2StartMs,
+          .until_ms = kDay2StartMs + kDayMs - 1,
+          .limit = 1000,
+          .offset = 1000,
+      },
+      base_path.string());
+  CHECK(day2_p2.searched_disk);
+  CHECK(day2_p2.total_matched == kDay2Count);
+  CHECK_FALSE(day2_p2.has_more);
+  REQUIRE(day2_p2.entries.size() == 50);
+  CHECK(day2_p2.entries.back().qname == "q" + std::to_string(kDay0Count + kDay1Count) + ".example.com");
+}
+
 TEST_CASE("AdminServer GET /api/querylog supports persistent disk search, filtering, and pagination metadata",
           "[admin][querylog][search]") {
   const std::filesystem::path dir =
@@ -3367,8 +3543,113 @@ TEST_CASE("AdminServer serves authenticated GET /api/stats/timeseries", "[admin]
   CHECK(res->body.contains(R"("domain":"api.example.com")"));
   CHECK(res->body.contains(R"("top_blocked":[{"domain":"tracker.example.com","count":1}])"));
   CHECK(res->body.contains(R"("top_clients":[{"client":"192.168.1.42","count":2}])"));
+  CHECK_FALSE(res->body.contains(R"("granularity":"minute")"));
+
+  auto min_res = cli.Get("/api/stats/timeseries?hours=1&granularity=minute&top=5", hdrs);
+  REQUIRE(min_res);
+  CHECK(min_res->status == 200);
+  CHECK(min_res->body.contains(R"("granularity":"minute")"));
+  CHECK(min_res->body.contains(R"("bucket_ms":60000)"));
+  CHECK(min_res->body.contains(R"("ts_ms":)"));
+  CHECK(min_res->body.contains(R"("hour_ms":)"));
+  CHECK(min_res->body.contains(R"("queries":2)"));
+  CHECK(min_res->body.contains(R"("blocked":1)"));
+  CHECK(min_res->body.contains(R"("cache_hits":1)"));
+  CHECK(min_res->body.contains(R"("avg_latency_us":200)"));
+  std::size_t bucket_entries = 0;
+  std::size_t search_pos = 0;
+  while ((search_pos = min_res->body.find(R"("ts_ms":)", search_pos)) != std::string::npos) {
+    ++bucket_entries;
+    search_pos += 8;
+  }
+  CHECK(bucket_entries == nxdrop::StatsCollector::kMaxMinutes);
+
+  auto min_15_res = cli.Get("/api/stats/timeseries?granularity=minute&minutes=15&top=5", hdrs);
+  REQUIRE(min_15_res);
+  CHECK(min_15_res->status == 200);
+  std::size_t bucket_entries_15 = 0;
+  search_pos = 0;
+  while ((search_pos = min_15_res->body.find(R"("ts_ms":)", search_pos)) != std::string::npos) {
+    ++bucket_entries_15;
+    search_pos += 8;
+  }
+  CHECK(bucket_entries_15 == 15);
 
   (*srv_res)->stop();
+}
+
+TEST_CASE("StatsCollector tracks 1-minute ring, merges shards, handles stale minutes, and keeps v1 persistence",
+          "[obs][stats][minute]") {
+  const std::int64_t hour_ms = nxdrop::StatsCollector::kHourMs;
+  const std::int64_t minute_ms = nxdrop::StatsCollector::kMinuteMs;
+  const std::int64_t base_hour_ms = std::int64_t{1797724800} * 1000;
+
+  nxdrop::StatsCollector stats(32, 2);
+
+  stats.record(0, base_hour_ms + 5 * minute_ms + 100, "a.example", "10.0.0.1", nxdrop::MatchAction::Allow,
+               nxdrop::CacheLookupStatus::Hit, 100);
+  stats.record(1, base_hour_ms + 5 * minute_ms + 200, "b.example", "10.0.0.2", nxdrop::MatchAction::Block,
+               nxdrop::CacheLookupStatus::Miss, 300);
+  stats.record(0, base_hour_ms + 6 * minute_ms + 300, "c.example", "10.0.0.1", nxdrop::MatchAction::Rewrite,
+               nxdrop::CacheLookupStatus::StaleHit, 200);
+
+  const std::int64_t next_hour_ms = base_hour_ms + hour_ms;
+  stats.record(0, next_hour_ms + 5 * minute_ms + 50, "wrap.example", "10.0.0.3", nxdrop::MatchAction::Allow,
+               nxdrop::CacheLookupStatus::Miss, 400);
+
+  stats.record(0, base_hour_ms + 5 * minute_ms + 900, "stale-min.example", "10.0.0.4", nxdrop::MatchAction::Block,
+               nxdrop::CacheLookupStatus::Miss, 500);
+
+  const auto min_snap = stats.snapshot_minutes(60, 10, next_hour_ms + 5 * minute_ms + 1000);
+  REQUIRE(min_snap.buckets.size() == 60);
+  const auto &newest = min_snap.buckets.back();
+  CHECK(newest.bucket_epoch_minute == (next_hour_ms / minute_ms) + 5);
+  CHECK(newest.queries == 1);
+  CHECK(newest.blocked == 0);
+  CHECK(newest.latency_us_sum == 400);
+
+  const auto &oldest = min_snap.buckets.front();
+  CHECK(oldest.bucket_epoch_minute == (base_hour_ms / minute_ms) + 6);
+  CHECK(oldest.queries == 1);
+  CHECK(oldest.rewritten == 1);
+  CHECK(oldest.cache_hits == 1);
+  CHECK(oldest.latency_us_sum == 200);
+
+  const std::string json = stats.format_minutes_json(10, 5, next_hour_ms + 5 * minute_ms + 1000);
+  CHECK(json.starts_with(R"({"granularity":"minute","bucket_ms":60000,"buckets":[)"));
+  CHECK(json.contains(R"("coverage_since_ms":)" + std::to_string(stats.minute_history_since_ms())));
+  CHECK(json.contains(R"("ts_ms":)" + std::to_string(next_hour_ms + 5 * minute_ms)));
+  CHECK(json.contains(R"("hour_ms":)" + std::to_string(next_hour_ms + 5 * minute_ms)));
+  CHECK(json.contains(R"("domain":"stale-min.example","count":1)"));
+  CHECK(stats.minute_history_since_ms() > 0);
+
+  const auto hr_snap = stats.snapshot(2, 10, next_hour_ms + 5 * minute_ms + 1000);
+  REQUIRE(hr_snap.buckets.size() == 2);
+  CHECK(hr_snap.buckets[0].queries == 4);
+  CHECK(hr_snap.buckets[0].blocked == 2);
+  CHECK(hr_snap.buckets[0].rewritten == 1);
+  CHECK(hr_snap.buckets[0].cache_hits == 2);
+  CHECK(hr_snap.buckets[0].latency_us_sum == 1100);
+  CHECK(hr_snap.buckets[1].queries == 1);
+
+  const std::string bytes = stats.serialize_to_bytes();
+  REQUIRE(bytes.size() >= 16);
+  CHECK(bytes.substr(0, 8) == "NXSTAT01");
+  std::uint32_t version = 0;
+  std::memcpy(&version, bytes.data() + 8, sizeof(version));
+  CHECK(version == 1);
+
+  nxdrop::StatsCollector reloaded(32, 2);
+  reloaded.record(1, next_hour_ms + 5 * minute_ms, "preexisting.example", "10.9.9.9", nxdrop::MatchAction::Allow,
+                  nxdrop::CacheLookupStatus::Miss, 10);
+  REQUIRE(reloaded.load_from_bytes(bytes).has_value());
+
+  const auto rhr = reloaded.snapshot(2, 10, next_hour_ms + 5 * minute_ms + 1000);
+  CHECK(rhr.buckets == hr_snap.buckets);
+  const auto rmin = reloaded.snapshot_minutes(60, 10, next_hour_ms + 5 * minute_ms + 1000);
+  for (const auto &b : rmin.buckets) {
+    CHECK(b.queries == 0);
+  }
 }
 
 TEST_CASE("Config round-trips admin.stats_path in TOML and JSON", "[config][stats]") {

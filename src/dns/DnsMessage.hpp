@@ -2,6 +2,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <common/Result.hpp>
 #include <cstddef>
@@ -51,9 +52,13 @@ inline constexpr std::uint16_t kDnsRcodeRefused = 5;
 
 inline constexpr std::uint32_t kEdnsDoBit = 0x00008000U;
 inline constexpr std::uint16_t kEdnsOptionEcs = 8;
+inline constexpr std::uint16_t kEdnsOptionPadding = 12;
 inline constexpr std::uint16_t kEdnsFamilyIpv4 = 1;
 inline constexpr std::uint16_t kEdnsFamilyIpv6 = 2;
+inline constexpr std::uint16_t kMinUdpDnsPacketSize = 512;
+inline constexpr std::uint16_t kServerEdnsUdpSize = 1232;
 inline constexpr std::uint16_t kDefaultEdnsUdpSize = 4096;
+inline constexpr std::size_t kEdnsOptHeaderSize = 11;
 inline constexpr std::uint32_t kDefaultBlockedTtl = 60;
 
 struct EcsSubnet {
@@ -119,6 +124,22 @@ struct DnsQuestion {
   bool dnssec_ok{false};
 
   [[nodiscard]] std::string_view qname() const noexcept { return {qname_buf.data(), qname_len}; }
+
+  [[nodiscard]] constexpr std::size_t
+  effective_udp_payload_size(std::size_t max_udp_size = kServerEdnsUdpSize) const noexcept {
+    if (!has_edns) {
+      return kMinUdpDnsPacketSize;
+    }
+    return std::clamp<std::size_t>(edns_udp_size, kMinUdpDnsPacketSize,
+                                   std::max<std::size_t>(kMinUdpDnsPacketSize, max_udp_size));
+  }
+};
+
+struct ResponseShapeOptions {
+  bool is_tcp{false};
+  std::size_t max_udp_payload{kServerEdnsUdpSize};
+  std::uint16_t server_edns_udp_size{kServerEdnsUdpSize};
+  bool emit_edns_opt{true};
 };
 
 [[nodiscard]] Status parse_dns_header(std::span<const std::byte> wire, DnsHeader &out) noexcept;
@@ -155,5 +176,12 @@ struct DnsQuestion {
                                                std::vector<std::byte> &out);
 
 [[nodiscard]] Result<std::optional<EcsSubnet>> extract_edns_client_subnet(std::span<const std::byte> wire) noexcept;
+
+[[nodiscard]] Result<std::size_t> strip_dns_opt_records(std::span<const std::byte> wire, std::span<std::byte> out,
+                                                        std::uint8_t *ext_rcode_out = nullptr) noexcept;
+
+[[nodiscard]] Result<std::size_t> shape_dns_response(std::span<const std::byte> response_wire,
+                                                     const DnsQuestion &question, std::span<std::byte> out,
+                                                     const ResponseShapeOptions &opts = {}) noexcept;
 
 } // namespace nxdrop

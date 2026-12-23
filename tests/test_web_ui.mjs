@@ -681,6 +681,8 @@ function createHarness(fetchHandler) {
     location: { hash: '' },
     history: { replaceState(_, __, hash) { windowObj.location.hash = hash; } },
     matchMedia: () => ({ matches: false }),
+    scrollY: 0,
+    scrollTo: () => {},
     addEventListener: () => {}
   };
 
@@ -689,6 +691,9 @@ function createHarness(fetchHandler) {
     window: windowObj,
     location: windowObj.location,
     history: windowObj.history,
+    getComputedStyle: () => ({ getPropertyValue: () => '' }),
+    requestAnimationFrame: (fn) => { fn(); return 0; },
+    cancelAnimationFrame: () => {},
     localStorage: {
       getItem: (k) => store.has(k) ? store.get(k) : null,
       setItem: (k, v) => store.set(k, String(v)),
