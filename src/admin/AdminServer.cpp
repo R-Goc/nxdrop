@@ -1765,15 +1765,6 @@ struct AdminServer::Impl {
     if (!check_auth(req, res)) {
       return;
     }
-    std::size_t hours = StatsCollector::kDefaultHours;
-    if (req.has_param("hours")) {
-      const std::string param = req.get_param_value("hours");
-      std::size_t parsed = 0;
-      const auto [ptr, ec] = std::from_chars(param.data(), param.data() + param.size(), parsed);
-      if (ec == std::errc{} && ptr == param.data() + param.size()) {
-        hours = std::clamp<std::size_t>(parsed, 1, StatsCollector::kMaxHours);
-      }
-    }
     std::size_t top_n = StatsCollector::kDefaultTopN;
     if (req.has_param("top")) {
       const std::string param = req.get_param_value("top");
@@ -1781,6 +1772,33 @@ struct AdminServer::Impl {
       const auto [ptr, ec] = std::from_chars(param.data(), param.data() + param.size(), parsed);
       if (ec == std::errc{} && ptr == param.data() + param.size()) {
         top_n = std::clamp<std::size_t>(parsed, 1, 100);
+      }
+    }
+    if (req.has_param("granularity") && req.get_param_value("granularity") == "minute") {
+      std::size_t minutes = StatsCollector::kMaxMinutes;
+      if (req.has_param("minutes")) {
+        const std::string param = req.get_param_value("minutes");
+        std::size_t parsed = 0;
+        const auto [ptr, ec] = std::from_chars(param.data(), param.data() + param.size(), parsed);
+        if (ec == std::errc{} && ptr == param.data() + param.size()) {
+          minutes = std::clamp<std::size_t>(parsed, 1, StatsCollector::kMaxMinutes);
+        }
+      }
+      const std::string body =
+          (config.stats_collector != nullptr)
+              ? config.stats_collector->format_minutes_json(minutes, top_n)
+              : R"({"granularity":"minute","bucket_ms":60000,"buckets":[],"coverage_since_ms":0,"top_queried":[],"top_blocked":[],"top_clients":[]})";
+      res.status = 200;
+      res.set_content(body, "application/json");
+      return;
+    }
+    std::size_t hours = StatsCollector::kDefaultHours;
+    if (req.has_param("hours")) {
+      const std::string param = req.get_param_value("hours");
+      std::size_t parsed = 0;
+      const auto [ptr, ec] = std::from_chars(param.data(), param.data() + param.size(), parsed);
+      if (ec == std::errc{} && ptr == param.data() + param.size()) {
+        hours = std::clamp<std::size_t>(parsed, 1, StatsCollector::kMaxHours);
       }
     }
     const std::string body = (config.stats_collector != nullptr)

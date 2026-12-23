@@ -1179,7 +1179,8 @@ QueryLogSearchResult QueryLog::search(const QueryLogSearchFilter &filter, std::s
   QueryLogSearchResult result;
   result.total_matched = collector.total_matched();
   result.entries = collector.extract_page(offset, clamped_limit);
-  result.has_more = (offset + result.entries.size()) < result.total_matched;
+  const std::size_t searchable_total = std::min(result.total_matched, NXDROP_TU::kMaxSearchWindow);
+  result.has_more = (offset < searchable_total) && ((offset + result.entries.size()) < searchable_total);
   result.searched_disk = searched_disk;
   return result;
 }
