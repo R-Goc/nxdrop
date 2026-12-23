@@ -306,6 +306,56 @@ void append_pool_health(const UpstreamPool &pool, bool is_fallback, std::vector<
   }
 }
 
+[[nodiscard]] std::optional<DnsResponse> lookup_cached_dns_response(DnsCache &cache, const DnsCacheKeyView &cache_key,
+                                                                    std::uint16_t txid) {
+  std::array<std::byte, kMaxCachedDnsPacketSize> cached_buf{};
+  const auto now = DnsCache::Clock::now();
+  auto lookup_res = cache.lookup(cache_key, now, cached_buf, txid);
+  if (lookup_res && lookup_res->status != CacheLookupStatus::Miss) {
+    std::vector<std::byte> wire(cached_buf.begin(),
+                                cached_buf.begin() + static_cast<std::ptrdiff_t>(lookup_res->bytes_written));
+    return DnsResponse{
+        .wire = std::move(wire),
+        .ttl = lookup_res->remaining_ttl,
+        .from_cache = true,
+        .stale_hit = (lookup_res->status == CacheLookupStatus::StaleHit),
+        .needs_refresh = lookup_res->needs_refresh,
+    };
+  }
+  if (!lookup_res && lookup_res.error().code == ErrorCode::ResourceExhausted) {
+    std::vector<std::byte> large_buf(65535);
+    lookup_res = cache.lookup(cache_key, now, large_buf, txid);
+    if (lookup_res && lookup_res->status != CacheLookupStatus::Miss) {
+      large_buf.resize(lookup_res->bytes_written);
+      return DnsResponse{
+          .wire = std::move(large_buf),
+          .ttl = lookup_res->remaining_ttl,
+          .from_cache = true,
+          .stale_hit = (lookup_res->status == CacheLookupStatus::StaleHit),
+          .needs_refresh = lookup_res->needs_refresh,
+      };
+    }
+  }
+  return std::nullopt;
+}
+
+[[nodiscard]] Status strip_non_edns_opt(std::vector<std::byte> &wire, const DnsHeader &hdr, bool has_hdr) noexcept {
+  std::uint8_t ext_rcode = 0;
+  const auto stripped = strip_dns_opt_records(wire, wire, &ext_rcode);
+  if (!stripped) {
+    return std::unexpected(stripped.error());
+  }
+  wire.resize(*stripped);
+  if (ext_rcode != 0U && has_hdr) {
+    const std::uint32_t cleared_rcode =
+        static_cast<std::uint32_t>(hdr.flags) & ~static_cast<std::uint32_t>(kDnsRcodeMask);
+    const std::uint32_t flags = cleared_rcode | kDnsRcodeServFail;
+    wire[2] = static_cast<std::byte>((flags >> 8U) & 0xFFU);
+    wire[3] = static_cast<std::byte>(flags & 0xFFU);
+  }
+  return {};
+}
+
 } // namespace NXDROP_TU
 } // namespace
 
@@ -627,11 +677,15 @@ Result<CachedResolveResult> ForwardingResolver::try_resolve_cached(const DnsQues
       .qtype = question.qtype,
       .qclass = question.qclass,
       .dnssec_ok = question.dnssec_ok,
+      .checking_disabled = (question.flags & kDnsFlagCd) != 0U,
       .ecs_hash = ecs.has_value() ? ecs->cache_key_hash() : 0U,
       .upstream_group_hash = upstream_group_hash,
   };
 
   const auto lookup_res = impl_->cache.lookup(cache_key, DnsCache::Clock::now(), out_buf, question.id);
+  if (!lookup_res && lookup_res.error().code == ErrorCode::ResourceExhausted) {
+    return std::unexpected(lookup_res.error());
+  }
   if (lookup_res && lookup_res->status != CacheLookupStatus::Miss) {
     return CachedResolveResult{
         .bytes_written = lookup_res->bytes_written,
@@ -667,24 +721,14 @@ Task<Result<DnsResponse>> ForwardingResolver::resolve(DnsQueryView query) {
       .qtype = question.qtype,
       .qclass = question.qclass,
       .dnssec_ok = question.dnssec_ok,
+      .checking_disabled = (question.flags & kDnsFlagCd) != 0U,
       .ecs_hash = ecs.has_value() ? ecs->cache_key_hash() : 0U,
       .upstream_group_hash = effective_group_hash,
   };
 
   if (!query.bypass_cache && !query.skip_cache_lookup) {
-    std::array<std::byte, NXDROP_TU::kMaxCachedDnsPacketSize> cached_buf{};
-    const auto now = DnsCache::Clock::now();
-    const auto lookup_res = impl_->cache.lookup(cache_key, now, cached_buf, question.id);
-    if (lookup_res && lookup_res->status != CacheLookupStatus::Miss) {
-      std::vector<std::byte> wire(cached_buf.begin(),
-                                  cached_buf.begin() + static_cast<std::ptrdiff_t>(lookup_res->bytes_written));
-      co_return DnsResponse{
-          .wire = std::move(wire),
-          .ttl = lookup_res->remaining_ttl,
-          .from_cache = true,
-          .stale_hit = (lookup_res->status == CacheLookupStatus::StaleHit),
-          .needs_refresh = lookup_res->needs_refresh,
-      };
+    if (auto cached = NXDROP_TU::lookup_cached_dns_response(impl_->cache, cache_key, question.id); cached.has_value()) {
+      co_return std::move(*cached);
     }
   }
 
@@ -719,12 +763,24 @@ Task<Result<DnsResponse>> ForwardingResolver::resolve(DnsQueryView query) {
     co_return std::unexpected(upstream_res.error());
   }
 
+  DnsHeader upstream_hdr{};
+  const bool has_hdr = parse_dns_header(*upstream_res, upstream_hdr).has_value();
+  const bool is_truncated = has_hdr && (upstream_hdr.flags & kDnsFlagTc) != 0U;
+
   std::uint32_t ttl = 0;
-  if (const auto min_ttl = extract_min_ttl(*upstream_res); min_ttl.has_value()) {
-    ttl = *min_ttl;
+  if (!is_truncated) {
+    if (const auto min_ttl = extract_min_ttl(*upstream_res); min_ttl.has_value()) {
+      ttl = *min_ttl;
+    }
+    if (ttl > 0) {
+      impl_->cache.insert(cache_key, *upstream_res, ttl, DnsCache::Clock::now());
+    }
   }
-  if (ttl > 0) {
-    impl_->cache.insert(cache_key, *upstream_res, ttl, DnsCache::Clock::now());
+
+  if (!question.has_edns) {
+    if (const auto st = NXDROP_TU::strip_non_edns_opt(*upstream_res, upstream_hdr, has_hdr); !st) {
+      co_return std::unexpected(st.error());
+    }
   }
 
   co_return DnsResponse{
