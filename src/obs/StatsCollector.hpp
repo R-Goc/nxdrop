@@ -3,6 +3,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <common/Result.hpp>
 #include <cstddef>
 #include <cstdint>
@@ -104,6 +105,9 @@ public:
 
   [[nodiscard]] std::size_t max_keys() const noexcept { return max_keys_; }
   [[nodiscard]] std::size_t shard_count() const noexcept { return shard_count_; }
+  [[nodiscard]] std::int64_t minute_history_since_ms() const noexcept {
+    return minute_history_since_ms_.load(std::memory_order_relaxed);
+  }
 
 private:
   struct TransparentStringHash {
@@ -134,6 +138,7 @@ private:
 
   std::size_t max_keys_{kDefaultMaxKeys};
   std::size_t shard_count_{1};
+  std::atomic<std::int64_t> minute_history_since_ms_{0};
   std::unique_ptr<Shard[]> shards_; // NOLINT(modernize-avoid-c-arrays)
 };
 

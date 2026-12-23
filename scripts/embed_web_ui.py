@@ -103,6 +103,7 @@ def inline_assets(
     js_text: str,
     vendor_css: list[tuple[str, str]] | None = None,
     vendor_js: list[tuple[str, str]] | None = None,
+    vendor_licenses: list[tuple[str, str]] | None = None,
 ) -> str:
     for href, content in vendor_css or []:
         html_text = replace_stylesheet_link(html_text, href, content)
@@ -128,6 +129,16 @@ def inline_assets(
         raise ValueError("HTML template missing script tag or /*__INLINE_JS__*/ placeholder")
 
     verify_no_uninlined_local_assets(html_text)
+    if vendor_licenses:
+        blocks = []
+        for rel_path, text in vendor_licenses:
+            safe_text = text.strip().replace("--", "- -")
+            blocks.append(f"<!-- Third-party license: {rel_path}\n{safe_text}\n-->")
+        license_comment = "\n".join(blocks) + "\n"
+        if "</body>" in html_text:
+            html_text = html_text.replace("</body>", f"{license_comment}</body>", 1)
+        else:
+            html_text += f"\n{license_comment}"
     return html_text
 
 
@@ -177,6 +188,13 @@ def main(argv: list[str]) -> int:
         type=Path,
         help="Path to a vendored JS file referenced by index.html (repeatable)",
     )
+    parser.add_argument(
+        "--vendor-license",
+        action="append",
+        default=[],
+        type=Path,
+        help="Path to a third-party license file to include as a comment in the embedded HTML (repeatable)",
+    )
     parser.add_argument("--out", required=True, type=Path, help="Output header path")
     args = parser.parse_args(argv)
 
@@ -186,8 +204,16 @@ def main(argv: list[str]) -> int:
 
     vendor_css = [(compute_rel_href(args.html, p), p.read_text(encoding="utf-8")) for p in args.vendor_css]
     vendor_js = [(compute_rel_href(args.html, p), p.read_text(encoding="utf-8")) for p in args.vendor_js]
+    vendor_licenses = [(compute_rel_href(args.html, p), p.read_text(encoding="utf-8")) for p in args.vendor_license]
 
-    combined = inline_assets(html_text, css_text, js_text, vendor_css=vendor_css, vendor_js=vendor_js)
+    combined = inline_assets(
+        html_text,
+        css_text,
+        js_text,
+        vendor_css=vendor_css,
+        vendor_js=vendor_js,
+        vendor_licenses=vendor_licenses,
+    )
     raw_bytes = combined.encode("utf-8")
     gz_bytes = gzip.compress(raw_bytes, compresslevel=9, mtime=0)
 

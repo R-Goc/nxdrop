@@ -20,6 +20,7 @@ add_custom_command(
         --vendor-css "${CMAKE_SOURCE_DIR}/web/vendor/uplot/uPlot.min.css"
         --css "${CMAKE_SOURCE_DIR}/web/styles.css"
         --vendor-js "${CMAKE_SOURCE_DIR}/web/vendor/uplot/uPlot.iife.min.js"
+        --vendor-license "${CMAKE_SOURCE_DIR}/web/vendor/uplot/LICENSE"
         --js "${CMAKE_SOURCE_DIR}/web/app.js"
         --out "${WEB_UI_GENERATED_HEADER}"
     DEPENDS
@@ -28,6 +29,7 @@ add_custom_command(
         "${CMAKE_SOURCE_DIR}/web/vendor/uplot/uPlot.min.css"
         "${CMAKE_SOURCE_DIR}/web/styles.css"
         "${CMAKE_SOURCE_DIR}/web/vendor/uplot/uPlot.iife.min.js"
+        "${CMAKE_SOURCE_DIR}/web/vendor/uplot/LICENSE"
         "${CMAKE_SOURCE_DIR}/web/app.js"
     COMMENT "Embedding pre-gzipped web UI assets"
     VERBATIM

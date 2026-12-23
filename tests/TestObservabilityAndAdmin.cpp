@@ -3547,9 +3547,11 @@ TEST_CASE("StatsCollector tracks 1-minute ring, merges shards, handles stale min
 
   const std::string json = stats.format_minutes_json(10, 5, next_hour_ms + 5 * minute_ms + 1000);
   CHECK(json.starts_with(R"({"granularity":"minute","bucket_ms":60000,"buckets":[)"));
+  CHECK(json.contains(R"("coverage_since_ms":)" + std::to_string(stats.minute_history_since_ms())));
   CHECK(json.contains(R"("ts_ms":)" + std::to_string(next_hour_ms + 5 * minute_ms)));
   CHECK(json.contains(R"("hour_ms":)" + std::to_string(next_hour_ms + 5 * minute_ms)));
   CHECK(json.contains(R"("domain":"stale-min.example","count":1)"));
+  CHECK(stats.minute_history_since_ms() > 0);
 
   const auto hr_snap = stats.snapshot(2, 10, next_hour_ms + 5 * minute_ms + 1000);
   REQUIRE(hr_snap.buckets.size() == 2);

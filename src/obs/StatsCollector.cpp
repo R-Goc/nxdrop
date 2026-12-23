@@ -243,6 +243,7 @@ void record_minute_bucket(MinuteBucket &mb, std::int64_t epoch_minute, MatchActi
 
 StatsCollector::StatsCollector(std::size_t max_keys, std::size_t shard_count)
     : max_keys_(std::max<std::size_t>(1, max_keys)), shard_count_(std::max<std::size_t>(1, shard_count)),
+      minute_history_since_ms_(NXDROP_TU::current_epoch_ms()),
       shards_(std::make_unique<Shard[]>(shard_count_)) { // NOLINT(modernize-avoid-c-arrays)
   const std::size_t reserve_cap = std::min<std::size_t>(max_keys_, 256);
   for (std::size_t i = 0; i < shard_count_; ++i) {
@@ -455,7 +456,7 @@ std::string StatsCollector::format_minutes_json(std::size_t minutes, std::size_t
         R"({{"ts_ms":{},"hour_ms":{},"queries":{},"blocked":{},"rewritten":{},"cache_hits":{},"avg_latency_us":{}}})",
         ts_ms, ts_ms, b.queries, b.blocked, b.rewritten, b.cache_hits, avg_lat);
   }
-  out += R"(],"top_queried":[)";
+  out += std::format(R"(],"coverage_since_ms":{},"top_queried":[)", minute_history_since_ms());
   NXDROP_TU::append_ranked_domains_json(out, snap.top_queried);
   out += R"(],"top_blocked":[)";
   NXDROP_TU::append_ranked_domains_json(out, snap.top_blocked);
@@ -596,6 +597,7 @@ Status StatsCollector::load_from_bytes(std::string_view buf) {
   }
   shards_[0].buckets = loaded_buckets;
   shards_[0].minute_buckets.fill(MinuteBucket{});
+  minute_history_since_ms_.store(NXDROP_TU::current_epoch_ms(), std::memory_order_relaxed);
   shards_[0].top_queried = std::move(loaded_queried);
   shards_[0].top_blocked = std::move(loaded_blocked);
   shards_[0].top_clients = std::move(loaded_clients);

@@ -1787,7 +1787,7 @@ struct AdminServer::Impl {
       const std::string body =
           (config.stats_collector != nullptr)
               ? config.stats_collector->format_minutes_json(minutes, top_n)
-              : R"({"granularity":"minute","bucket_ms":60000,"buckets":[],"top_queried":[],"top_blocked":[],"top_clients":[]})";
+              : R"({"granularity":"minute","bucket_ms":60000,"buckets":[],"coverage_since_ms":0,"top_queried":[],"top_blocked":[],"top_clients":[]})";
       res.status = 200;
       res.set_content(body, "application/json");
       return;

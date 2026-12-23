@@ -76,6 +76,7 @@
     cfgSafeSearchEngines: [],
     servicesBusy: false,
     clientsData: { clients: [], leases: [] },
+    dashInFlight: false,
     toastTimer: null,
     searchTimer: null
   };
@@ -87,9 +88,12 @@
     resizeRaf: 0,
     buckets: [],
     granularity: 'hour',
+    coverageSinceMs: 0,
     tooltipEl: null,
     lastWidth: 0,
     tsReqSeq: 0,
+    tsInFlight: false,
+    tsInFlightRange: '',
     lastFingerprint: ''
   };
 
@@ -106,6 +110,8 @@
     pendingRefresh: false,
     scrollSettleTimer: null,
     reqSeq: 0,
+    inFlight: false,
+    inFlightKey: '',
     lastFingerprint: '',
     lastTopBarFp: '',
     lastBottomBarFp: ''
@@ -168,7 +174,7 @@
     $('themeToggleBtn').textContent = effectiveDark ? 'Light' : 'Dark';
     if (chartState.buckets && chartState.buckets.length > 0 && chartState.plot) {
       chartState.lastFingerprint = '';
-      renderTimeline(chartState.buckets, { granularity: chartState.granularity });
+      renderTimeline(chartState.buckets, { granularity: chartState.granularity, coverageSinceMs: chartState.coverageSinceMs });
     }
   }
 
@@ -887,14 +893,20 @@
       return;
     }
     const s = series[idx];
-    const pct = s.queries > 0 ? ((s.blocked / s.queries) * 100).toFixed(1) : '0.0';
-    const latTxt = s.avgLatUs > 0 ? fmtLatencyUs(s.avgLatUs) : '-';
-    tip.innerHTML =
-      '<div class="chart-tooltip-title">' + esc(formatBucketRangeLabel(s.tsSec, granularity)) + '</div>' +
-      '<div class="chart-tooltip-row"><span class="chart-tooltip-label"><i class="dot dot-allow"></i>Queries</span><span class="chart-tooltip-val">' + esc(fmtNum(s.queries)) + '</span></div>' +
-      '<div class="chart-tooltip-row"><span class="chart-tooltip-label"><i class="dot dot-block"></i>Blocked</span><span class="chart-tooltip-val">' + esc(fmtNum(s.blocked)) + ' (' + esc(pct) + '%)</span></div>' +
-      '<div class="chart-tooltip-row"><span class="chart-tooltip-label">Cache hits</span><span class="chart-tooltip-val">' + esc(fmtNum(s.cacheHits)) + '</span></div>' +
-      '<div class="chart-tooltip-row"><span class="chart-tooltip-label">Avg latency</span><span class="chart-tooltip-val">' + esc(latTxt) + '</span></div>';
+    if (!s.observed) {
+      tip.innerHTML =
+        '<div class="chart-tooltip-title">' + esc(formatBucketRangeLabel(s.tsSec, granularity)) + '</div>' +
+        '<div class="chart-tooltip-row"><span class="chart-tooltip-label">Unavailable (before restart)</span></div>';
+    } else {
+      const pct = s.queries > 0 ? ((s.blocked / s.queries) * 100).toFixed(1) : '0.0';
+      const latTxt = s.avgLatUs > 0 ? fmtLatencyUs(s.avgLatUs) : '-';
+      tip.innerHTML =
+        '<div class="chart-tooltip-title">' + esc(formatBucketRangeLabel(s.tsSec, granularity)) + '</div>' +
+        '<div class="chart-tooltip-row"><span class="chart-tooltip-label"><i class="dot dot-allow"></i>Queries</span><span class="chart-tooltip-val">' + esc(fmtNum(s.queries)) + '</span></div>' +
+        '<div class="chart-tooltip-row"><span class="chart-tooltip-label"><i class="dot dot-block"></i>Blocked</span><span class="chart-tooltip-val">' + esc(fmtNum(s.blocked)) + ' (' + esc(pct) + '%)</span></div>' +
+        '<div class="chart-tooltip-row"><span class="chart-tooltip-label">Cache hits</span><span class="chart-tooltip-val">' + esc(fmtNum(s.cacheHits)) + '</span></div>' +
+        '<div class="chart-tooltip-row"><span class="chart-tooltip-label">Avg latency</span><span class="chart-tooltip-val">' + esc(latTxt) + '</span></div>';
+    }
     tip.classList.remove('hidden');
 
     const wrapW = wrap.clientWidth || 0;
@@ -916,9 +928,11 @@
     const granularity = (opts.granularity === 'minute' || opts.granularity === 'hour')
       ? opts.granularity
       : rangeCfg.granularity;
+    const coverageSinceMs = granularity === 'minute' ? Number(opts.coverageSinceMs || 0) : 0;
 
     chartState.buckets = Array.isArray(buckets) ? buckets : [];
     chartState.granularity = granularity;
+    chartState.coverageSinceMs = coverageSinceMs;
 
     if (title) title.textContent = 'Queries vs Blocked';
 
@@ -932,24 +946,32 @@
 
     const series = chartState.buckets.map((b) => {
       const tsMs = Number(b.bucket_ms || b.ts_ms || b.hour_ms || 0);
+      const queries = Number(b.queries !== undefined ? b.queries : (b.total || 0));
+      const observed = !(granularity === 'minute' && coverageSinceMs > 0 && (tsMs + 60000) <= coverageSinceMs) || queries > 0;
       return {
         tsSec: Math.floor(tsMs / 1000),
-        queries: Number(b.queries !== undefined ? b.queries : (b.total || 0)),
+        queries,
         blocked: Number(b.blocked || 0),
         rewritten: Number(b.rewritten || 0),
         cacheHits: Number(b.cache_hits !== undefined ? b.cache_hits : (b.cached || 0)),
-        avgLatUs: Number(b.avg_latency_us || 0)
+        avgLatUs: Number(b.avg_latency_us || 0),
+        observed
       };
     }).sort((a, b) => a.tsSec - b.tsSec);
 
+    const observedCount = series.filter((s) => s.observed).length;
+    const hasGap = granularity === 'minute' && coverageSinceMs > 0 && observedCount < series.length;
     const totalQ = series.reduce((acc, s) => acc + s.queries, 0);
     const totalB = series.reduce((acc, s) => acc + s.blocked, 0);
     const blockPct = totalQ > 0 ? ((totalB / totalQ) * 100).toFixed(1) : '0.0';
-    const spanLabel = granularity === 'minute'
-      ? (series.length + 'm')
-      : (series.length + 'h');
     if (meta) {
-      meta.textContent = fmtNum(totalQ) + ' queries · ' + fmtNum(totalB) + ' blocked (' + blockPct + '%) over ' + spanLabel;
+      if (hasGap) {
+        const sinceLbl = formatLocalHHMM(Math.floor(coverageSinceMs / 1000));
+        meta.textContent = fmtNum(totalQ) + ' queries · ' + fmtNum(totalB) + ' blocked (' + blockPct + '%) since ' + sinceLbl + ' (' + observedCount + 'm observed)';
+      } else {
+        const spanLabel = granularity === 'minute' ? (series.length + 'm') : (series.length + 'h');
+        meta.textContent = fmtNum(totalQ) + ' queries · ' + fmtNum(totalB) + ' blocked (' + blockPct + '%) over ' + spanLabel;
+      }
     }
 
     if (typeof uPlot === 'undefined') {
@@ -959,10 +981,10 @@
     }
 
     const colors = getChartColors();
-    let fp = chartState.range + '|' + granularity + '|' + colors.key + '|' + series.length;
+    let fp = chartState.range + '|' + granularity + '|' + coverageSinceMs + '|' + colors.key + '|' + series.length;
     for (let i = 0; i < series.length; i++) {
       const s = series[i];
-      fp += ';' + s.tsSec + ',' + s.queries + ',' + s.blocked + ',' + s.cacheHits + ',' + s.avgLatUs;
+      fp += ';' + s.tsSec + ',' + s.queries + ',' + s.blocked + ',' + s.cacheHits + ',' + s.avgLatUs + ',' + (s.observed ? 1 : 0);
     }
 
     const width = Math.floor(wrap.clientWidth || wrap.parentElement?.clientWidth || 720);
@@ -1070,6 +1092,9 @@
     };
 
     chartState.plot = new uPlot(plotOpts, [xVals, qVals, bVals], wrap);
+    chartState.plot.root.setAttribute('role', 'img');
+    chartState.plot.root.setAttribute('aria-labelledby', 'tsChartTitle');
+    chartState.plot.root.setAttribute('aria-describedby', 'tsSummaryMeta');
     chartState.lastWidth = plotW;
     ensureTimelineTooltip(wrap);
     ensureTimelineResizeObserver(wrap);
@@ -1127,18 +1152,21 @@
     }).join('');
   }
 
-  async function refreshTimeseries() {
-    const reqSeq = ++chartState.tsReqSeq;
+  async function refreshTimeseries(opts = {}) {
     const rangeKey = chartState.range;
-    const rangeCfg = getTsRangeCfg(rangeKey);
+    if (opts.fromPoll && chartState.tsInFlight && chartState.tsInFlightRange === rangeKey) {
+      return;
+    }
+    const reqSeq = ++chartState.tsReqSeq;
+    chartState.tsInFlight = true;
+    chartState.tsInFlightRange = rangeKey;
     try {
       const ts = await apiFetch(tsEndpointUrl(rangeKey));
       if (reqSeq !== chartState.tsReqSeq) return;
       const buckets = (ts && Array.isArray(ts.buckets)) ? ts.buckets : [];
-      const granularity = (ts && (ts.granularity === 'minute' || ts.granularity === 'hour'))
-        ? ts.granularity
-        : rangeCfg.granularity;
-      renderTimeline(buckets, { granularity });
+      const granularity = (ts && ts.granularity === 'minute') ? 'minute' : 'hour';
+      const coverageSinceMs = (granularity === 'minute' && ts) ? Number(ts.coverage_since_ms || 0) : 0;
+      renderTimeline(buckets, { granularity, coverageSinceMs });
       renderTopDomainTable('topBlockedBody', (ts && ts.top_blocked) || [], 'allow');
       renderTopDomainTable('topQueriedBody', (ts && ts.top_queried) || [], 'block');
       renderTopClientsTable((ts && ts.top_clients) || []);
@@ -1147,18 +1175,34 @@
       if (err.status !== 401) {
         showToast('Failed to load time-series: ' + err.message, 'err');
       }
+    } finally {
+      if (reqSeq === chartState.tsReqSeq) {
+        chartState.tsInFlight = false;
+        chartState.tsInFlightRange = '';
+      }
     }
   }
 
-  async function refreshDashboard() {
-    const tsReqSeq = ++chartState.tsReqSeq;
+  async function refreshDashboard(opts = {}) {
+    if (opts.fromPoll && state.dashInFlight) {
+      return;
+    }
     const rangeKey = chartState.range;
-    const rangeCfg = getTsRangeCfg(rangeKey);
+    const skipTs = Boolean(opts.fromPoll && chartState.tsInFlight && chartState.tsInFlightRange === rangeKey);
+    const tsReqSeq = skipTs ? 0 : ++chartState.tsReqSeq;
+    state.dashInFlight = true;
+    if (!skipTs) {
+      chartState.tsInFlight = true;
+      chartState.tsInFlightRange = rangeKey;
+    }
     try {
+      const tsPromise = skipTs
+        ? Promise.resolve(null)
+        : apiFetch(tsEndpointUrl(rangeKey)).catch(() => null);
       const [stats, summary, ts] = await Promise.all([
         apiFetch('/api/stats'),
         apiFetch('/api/stats/summary'),
-        apiFetch(tsEndpointUrl(rangeKey)).catch(() => null)
+        tsPromise
       ]);
 
       const total = Number(stats.queries_total || 0);
@@ -1215,12 +1259,11 @@
         '</tr>';
       }).join('') : '<tr><td colspan="6" class="empty-cell">No upstreams reported.</td></tr>';
 
-      if (tsReqSeq === chartState.tsReqSeq) {
+      if (!skipTs && tsReqSeq === chartState.tsReqSeq) {
         const useTs = ts && Array.isArray(ts.buckets) && ts.buckets.length > 0;
-        const granularity = useTs && (ts.granularity === 'minute' || ts.granularity === 'hour')
-          ? ts.granularity
-          : (useTs ? rangeCfg.granularity : 'hour');
-        renderTimeline(useTs ? ts.buckets : (summary.timeline || []), { granularity });
+        const granularity = useTs && ts.granularity === 'minute' ? 'minute' : 'hour';
+        const coverageSinceMs = (useTs && granularity === 'minute') ? Number(ts.coverage_since_ms || 0) : 0;
+        renderTimeline(useTs ? ts.buckets : (summary.timeline || []), { granularity, coverageSinceMs });
         renderTopDomainTable('topBlockedBody', useTs ? (ts.top_blocked || []) : (summary.top_blocked || []), 'allow');
         renderTopDomainTable('topQueriedBody', useTs ? (ts.top_queried || []) : (summary.top_queried || []), 'block');
         renderTopClientsTable(useTs ? (ts.top_clients || []) : (summary.top_clients || []));
@@ -1235,6 +1278,12 @@
     } catch (err) {
       if (err.status !== 401) {
         setConnState('err', 'Offline', err.message);
+      }
+    } finally {
+      state.dashInFlight = false;
+      if (!skipTs && tsReqSeq === chartState.tsReqSeq) {
+        chartState.tsInFlight = false;
+        chartState.tsInFlightRange = '';
       }
     }
   }
@@ -1407,10 +1456,8 @@
     refreshQueryLog();
   }
 
-  async function refreshQueryLog() {
-    const reqSeq = ++qlogState.reqSeq;
+  async function refreshQueryLog(opts = {}) {
     const limit = Math.max(1, Number($('qlLimit').value || 100));
-    qlogState.limit = limit;
     const params = new URLSearchParams();
     params.set('limit', String(limit));
     params.set('offset', String(qlogState.offset));
@@ -1434,6 +1481,18 @@
     } else if (qlogState.timeMode.kind === 'relative' && qlogState.timeMode.ms > 0) {
       params.set('since_ms', String(Math.max(1, Date.now() - qlogState.timeMode.ms)));
     }
+
+    const queryKey = qlogState.timeMode.kind === 'relative'
+      ? (params.toString().replace(/since_ms=\d+/, 'since_ms=rel:' + qlogState.timeMode.ms))
+      : params.toString();
+    if (opts.fromPoll && qlogState.inFlight && qlogState.inFlightKey === queryKey) {
+      return;
+    }
+
+    const reqSeq = ++qlogState.reqSeq;
+    qlogState.limit = limit;
+    qlogState.inFlight = true;
+    qlogState.inFlightKey = queryKey;
 
     try {
       const data = await apiFetch('/api/querylog?' + params.toString());
@@ -1496,6 +1555,11 @@
       if (reqSeq !== qlogState.reqSeq) return;
       if (err.status !== 401) {
         showToast('Query log failed: ' + err.message, 'err');
+      }
+    } finally {
+      if (reqSeq === qlogState.reqSeq) {
+        qlogState.inFlight = false;
+        qlogState.inFlightKey = '';
       }
     }
   }
@@ -3315,13 +3379,13 @@
   setInterval(() => {
     if (document.hidden || state.auth !== 'authenticated') return;
     refreshProtection();
-    if (state.tab === 'dashboard') refreshDashboard();
+    if (state.tab === 'dashboard') refreshDashboard({ fromPoll: true });
     else if (state.tab === 'querylog' && isQueryLogLiveEligible()) {
       if (qlogState.isActivelyScrolling || qlogState.scrolledFromTop) {
         qlogState.pendingRefresh = true;
         updateQlScrollNotice();
       } else {
-        refreshQueryLog();
+        refreshQueryLog({ fromPoll: true });
       }
     }
   }, 5000);
