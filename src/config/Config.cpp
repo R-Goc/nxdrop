@@ -1002,29 +1002,41 @@ void append_toml_rules_section(const RulesConfig &rules, std::string &out) {
 } // namespace
 
 std::span<const TrustedFilterList> trusted_filter_list_catalog() noexcept {
-  static constexpr std::array<TrustedFilterList, 26> kCatalog = {{
+  static constexpr std::array<TrustedFilterList, 34> kCatalog = {{
       TrustedFilterList{
           .id = "hagezi-multi-normal",
           .name = "HaGeZi Multi Normal",
           .category = "General",
           .description = "Balanced all-round protection against ads, trackers, telemetry, and malware.",
           .url = "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/multi.txt",
+          .homepage = "https://github.com/hagezi/dns-blocklists",
           .recommended = true,
       },
       TrustedFilterList{
           .id = "hagezi-multi-pro",
           .name = "HaGeZi Multi Pro",
           .category = "General",
-          .description = "Extended blocking for ads, affiliate links, trackers, and metrics.",
+          .description = "Extended blocking for ads, affiliate links, trackers, and metrics. Includes Multi Normal.",
           .url = "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/pro.txt",
+          .homepage = "https://github.com/hagezi/dns-blocklists",
           .recommended = false,
       },
       TrustedFilterList{
           .id = "hagezi-multi-pro-plus",
           .name = "HaGeZi Multi Pro++",
           .category = "General",
-          .description = "Aggressive ad, tracker, and annoyance blocking for power users.",
+          .description = "Aggressive ad, tracker, and annoyance blocking for power users. Includes Multi Pro.",
           .url = "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/pro.plus.txt",
+          .homepage = "https://github.com/hagezi/dns-blocklists",
+          .recommended = false,
+      },
+      TrustedFilterList{
+          .id = "hagezi-multi-ultimate",
+          .name = "HaGeZi Multi Ultimate",
+          .category = "General",
+          .description = "Maximum protection; includes Multi Pro++ with higher chance of breaking sites.",
+          .url = "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/ultimate.txt",
+          .homepage = "https://github.com/hagezi/dns-blocklists",
           .recommended = false,
       },
       TrustedFilterList{
@@ -1033,6 +1045,7 @@ std::span<const TrustedFilterList> trusted_filter_list_catalog() noexcept {
           .category = "General",
           .description = "Comprehensive low-false-positive blocklist curated for home networks.",
           .url = "https://big.oisd.nl/",
+          .homepage = "https://oisd.nl/",
           .recommended = false,
       },
       TrustedFilterList{
@@ -1041,6 +1054,7 @@ std::span<const TrustedFilterList> trusted_filter_list_catalog() noexcept {
           .category = "General",
           .description = "Official AdGuard DNS blocklist combining multiple ad and tracker filters.",
           .url = "https://adguardteam.github.io/HostlistsRegistry/assets/filter_1.txt",
+          .homepage = "https://github.com/AdguardTeam/HostlistsRegistry",
           .recommended = false,
       },
       TrustedFilterList{
@@ -1049,6 +1063,7 @@ std::span<const TrustedFilterList> trusted_filter_list_catalog() noexcept {
           .category = "General",
           .description = "Unified hosts file consolidating adware and malware domains.",
           .url = "https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts",
+          .homepage = "https://github.com/StevenBlack/hosts",
           .recommended = false,
       },
       TrustedFilterList{
@@ -1057,6 +1072,7 @@ std::span<const TrustedFilterList> trusted_filter_list_catalog() noexcept {
           .category = "Security",
           .description = "Blocks malware, phishing, cryptojacking, and command-and-control domains.",
           .url = "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/tif.txt",
+          .homepage = "https://github.com/hagezi/dns-blocklists",
           .recommended = true,
       },
       TrustedFilterList{
@@ -1065,6 +1081,7 @@ std::span<const TrustedFilterList> trusted_filter_list_catalog() noexcept {
           .category = "Security",
           .description = "Active malware distribution domains compiled from abuse.ch URLhaus.",
           .url = "https://malware-filter.gitlab.io/malware-filter/urlhaus-filter-agh-online.txt",
+          .homepage = "https://gitlab.com/malware-filter/urlhaus-filter",
           .recommended = false,
       },
       TrustedFilterList{
@@ -1073,6 +1090,7 @@ std::span<const TrustedFilterList> trusted_filter_list_catalog() noexcept {
           .category = "Security",
           .description = "Dedicated phishing domain blocklist aggregated from PhishTank and OpenPhish.",
           .url = "https://phishing.army/download/phishing_army_blocklist_extended.txt",
+          .homepage = "https://phishing.army/",
           .recommended = false,
       },
       TrustedFilterList{
@@ -1081,6 +1099,7 @@ std::span<const TrustedFilterList> trusted_filter_list_catalog() noexcept {
           .category = "Security",
           .description = "Blocks fraudulent shops, scam sites, and deceptive domains.",
           .url = "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/fake.txt",
+          .homepage = "https://github.com/hagezi/dns-blocklists",
           .recommended = false,
       },
       TrustedFilterList{
@@ -1089,6 +1108,7 @@ std::span<const TrustedFilterList> trusted_filter_list_catalog() noexcept {
           .category = "Security",
           .description = "Blocks free hosting and dynamic domains frequently abused by malware.",
           .url = "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/hoster.txt",
+          .homepage = "https://github.com/hagezi/dns-blocklists",
           .recommended = false,
       },
       TrustedFilterList{
@@ -1097,6 +1117,7 @@ std::span<const TrustedFilterList> trusted_filter_list_catalog() noexcept {
           .category = "Security",
           .description = "Curated malware, ransomware, and exploit domain blocklist.",
           .url = "https://adguardteam.github.io/HostlistsRegistry/assets/filter_12.txt",
+          .homepage = "https://github.com/DandelionSprout/adfilt",
           .recommended = false,
       },
       TrustedFilterList{
@@ -1105,6 +1126,7 @@ std::span<const TrustedFilterList> trusted_filter_list_catalog() noexcept {
           .category = "Privacy & Telemetry",
           .description = "Blocks Microsoft Windows and Office diagnostic and telemetry endpoints.",
           .url = "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/native.winoffice.txt",
+          .homepage = "https://github.com/hagezi/dns-blocklists",
           .recommended = false,
       },
       TrustedFilterList{
@@ -1113,6 +1135,7 @@ std::span<const TrustedFilterList> trusted_filter_list_catalog() noexcept {
           .category = "Privacy & Telemetry",
           .description = "Blocks native Apple analytics and diagnostic telemetry domains.",
           .url = "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/native.apple.txt",
+          .homepage = "https://github.com/hagezi/dns-blocklists",
           .recommended = false,
       },
       TrustedFilterList{
@@ -1121,6 +1144,7 @@ std::span<const TrustedFilterList> trusted_filter_list_catalog() noexcept {
           .category = "Privacy & Telemetry",
           .description = "Blocks Alexa, Fire TV, and Kindle telemetry and tracking endpoints.",
           .url = "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/native.amazon.txt",
+          .homepage = "https://github.com/hagezi/dns-blocklists",
           .recommended = false,
       },
       TrustedFilterList{
@@ -1129,6 +1153,7 @@ std::span<const TrustedFilterList> trusted_filter_list_catalog() noexcept {
           .category = "Privacy & Telemetry",
           .description = "Blocks Samsung Smart TV and mobile device telemetry domains.",
           .url = "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/native.samsung.txt",
+          .homepage = "https://github.com/hagezi/dns-blocklists",
           .recommended = false,
       },
       TrustedFilterList{
@@ -1137,6 +1162,7 @@ std::span<const TrustedFilterList> trusted_filter_list_catalog() noexcept {
           .category = "Privacy & Telemetry",
           .description = "Blocks ads and tracking on Samsung, LG, Sony, and other smart TVs.",
           .url = "https://adguardteam.github.io/HostlistsRegistry/assets/filter_7.txt",
+          .homepage = "https://github.com/Perflyst/PiHoleBlocklist",
           .recommended = false,
       },
       TrustedFilterList{
@@ -1145,6 +1171,43 @@ std::span<const TrustedFilterList> trusted_filter_list_catalog() noexcept {
           .category = "Privacy & Telemetry",
           .description = "Blocks known DoH, VPN, and proxy endpoint domains to discourage DNS filtering bypass.",
           .url = "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/doh-vpn-proxy-bypass.txt",
+          .homepage = "https://github.com/hagezi/dns-blocklists",
+          .recommended = false,
+      },
+      TrustedFilterList{
+          .id = "hagezi-multi-light",
+          .name = "HaGeZi Multi Light",
+          .category = "Lightweight",
+          .description = "Basic ad and tracker protection with the smallest HaGeZi Multi footprint.",
+          .url = "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/light.txt",
+          .homepage = "https://github.com/hagezi/dns-blocklists",
+          .recommended = false,
+      },
+      TrustedFilterList{
+          .id = "hagezi-multi-pro-mini",
+          .name = "HaGeZi Multi Pro Mini",
+          .category = "Lightweight",
+          .description = "Low-memory variant of HaGeZi Multi Pro tuned for constrained routers and devices.",
+          .url = "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/pro.mini.txt",
+          .homepage = "https://github.com/hagezi/dns-blocklists",
+          .recommended = false,
+      },
+      TrustedFilterList{
+          .id = "hagezi-multi-pro-plus-mini",
+          .name = "HaGeZi Multi Pro++ Mini",
+          .category = "Lightweight",
+          .description = "Low-memory variant of HaGeZi Multi Pro++ for stricter blocking on modest hardware.",
+          .url = "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/pro.plus.mini.txt",
+          .homepage = "https://github.com/hagezi/dns-blocklists",
+          .recommended = false,
+      },
+      TrustedFilterList{
+          .id = "hagezi-multi-ultimate-mini",
+          .name = "HaGeZi Multi Ultimate Mini",
+          .category = "Lightweight",
+          .description = "Low-memory variant of HaGeZi Multi Ultimate with aggressive blocking rules.",
+          .url = "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/ultimate.mini.txt",
+          .homepage = "https://github.com/hagezi/dns-blocklists",
           .recommended = false,
       },
       TrustedFilterList{
@@ -1153,14 +1216,7 @@ std::span<const TrustedFilterList> trusted_filter_list_catalog() noexcept {
           .category = "Lightweight",
           .description = "Compact version of OISD for low-memory routers and embedded devices.",
           .url = "https://small.oisd.nl/",
-          .recommended = false,
-      },
-      TrustedFilterList{
-          .id = "hagezi-multi-light",
-          .name = "HaGeZi Multi Light",
-          .category = "Lightweight",
-          .description = "Minimal ad and tracker protection with the smallest memory footprint.",
-          .url = "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/light.txt",
+          .homepage = "https://oisd.nl/",
           .recommended = false,
       },
       TrustedFilterList{
@@ -1169,6 +1225,7 @@ std::span<const TrustedFilterList> trusted_filter_list_catalog() noexcept {
           .category = "Lightweight",
           .description = "Minimal, long-running curated list of ad and tracking servers.",
           .url = "https://pgl.yoyo.org/adservers/serverlist.php?hostformat=adblockplus&showintro=0&mimetype=plaintext",
+          .homepage = "https://pgl.yoyo.org/adservers/",
           .recommended = false,
       },
       TrustedFilterList{
@@ -1177,6 +1234,16 @@ std::span<const TrustedFilterList> trusted_filter_list_catalog() noexcept {
           .category = "Lightweight",
           .description = "Lightweight mobile-focused ad-blocking hosts file.",
           .url = "https://adaway.org/hosts.txt",
+          .homepage = "https://adaway.org/",
+          .recommended = false,
+      },
+      TrustedFilterList{
+          .id = "hagezi-nsfw",
+          .name = "HaGeZi NSFW",
+          .category = "Family & Content",
+          .description = "HaGeZi's curated blocklist for adult and pornographic domains.",
+          .url = "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/nsfw.txt",
+          .homepage = "https://github.com/hagezi/dns-blocklists",
           .recommended = false,
       },
       TrustedFilterList{
@@ -1185,6 +1252,34 @@ std::span<const TrustedFilterList> trusted_filter_list_catalog() noexcept {
           .category = "Family & Content",
           .description = "Blocks adult and pornographic domains for family-safe networks.",
           .url = "https://nsfw.oisd.nl/",
+          .homepage = "https://oisd.nl/",
+          .recommended = false,
+      },
+      TrustedFilterList{
+          .id = "oisd-nsfw-small",
+          .name = "OISD NSFW Small",
+          .category = "Family & Content",
+          .description = "Compact adult content blocklist for low-memory routers and devices.",
+          .url = "https://nsfw-small.oisd.nl/",
+          .homepage = "https://oisd.nl/",
+          .recommended = false,
+      },
+      TrustedFilterList{
+          .id = "stevenblack-porn",
+          .name = "StevenBlack Porn",
+          .category = "Family & Content",
+          .description = "Standalone adult-site hosts list maintained alongside StevenBlack Unified Hosts.",
+          .url = "https://raw.githubusercontent.com/StevenBlack/hosts/master/alternates/porn-only/hosts",
+          .homepage = "https://github.com/StevenBlack/hosts",
+          .recommended = false,
+      },
+      TrustedFilterList{
+          .id = "blocklistproject-porn",
+          .name = "Block List Project Porn",
+          .category = "Family & Content",
+          .description = "Large community-maintained adult domain blocklist in AdGuard format.",
+          .url = "https://blocklistproject.github.io/Lists/adguard/porn-ags.txt",
+          .homepage = "https://github.com/blocklistproject/Lists",
           .recommended = false,
       },
       TrustedFilterList{
@@ -1193,6 +1288,7 @@ std::span<const TrustedFilterList> trusted_filter_list_catalog() noexcept {
           .category = "Family & Content",
           .description = "Blocks online casinos, betting sites, and gambling trackers.",
           .url = "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/gambling.txt",
+          .homepage = "https://github.com/hagezi/dns-blocklists",
           .recommended = false,
       },
       TrustedFilterList{
@@ -1201,6 +1297,7 @@ std::span<const TrustedFilterList> trusted_filter_list_catalog() noexcept {
           .category = "Family & Content",
           .description = "Blocks major social media platforms and embedded social trackers.",
           .url = "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/social.txt",
+          .homepage = "https://github.com/hagezi/dns-blocklists",
           .recommended = false,
       },
       TrustedFilterList{
@@ -1209,6 +1306,7 @@ std::span<const TrustedFilterList> trusted_filter_list_catalog() noexcept {
           .category = "Family & Content",
           .description = "Blocks torrent trackers, warez, and unauthorized streaming domains.",
           .url = "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/anti.piracy.txt",
+          .homepage = "https://github.com/hagezi/dns-blocklists",
           .recommended = false,
       },
   }};

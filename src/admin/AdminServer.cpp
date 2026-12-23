@@ -2044,10 +2044,10 @@ struct AdminServer::Impl {
       const TrustedFilterList &item = catalog[i];
       const bool installed = NXDROP_TU::is_catalog_item_installed(item, installed_lists);
       out += std::format(
-          R"({{"id":"{}","name":"{}","category":"{}","description":"{}","url":"{}","recommended":{},"installed":{}}})",
+          R"({{"id":"{}","name":"{}","category":"{}","description":"{}","url":"{}","homepage":"{}","recommended":{},"installed":{}}})",
           escape_json_string(item.id), escape_json_string(item.name), escape_json_string(item.category),
-          escape_json_string(item.description), escape_json_string(item.url), item.recommended ? "true" : "false",
-          installed ? "true" : "false");
+          escape_json_string(item.description), escape_json_string(item.url), escape_json_string(item.homepage),
+          item.recommended ? "true" : "false", installed ? "true" : "false");
     }
     out.push_back(']');
     res.status = 200;

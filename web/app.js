@@ -1065,9 +1065,18 @@
         const metaHtml = item.recommended
           ? '<div class="catalog-meta"><span class="badge b-recommended">Recommended</span></div>'
           : '';
+        const safeHomepage = (item.homepage && String(item.homepage).startsWith('https://'))
+          ? String(item.homepage)
+          : '';
+        const sourceLinkHtml = safeHomepage
+          ? '<a class="catalog-source-link" href="' + esc(safeHomepage) +
+            '" target="_blank" rel="noopener noreferrer" title="Open source repository for ' +
+            esc(item.name) + '">Source ↗</a>'
+          : '';
         let actions;
         if (item.installed) {
-          actions = '<span class="badge b-installed">Installed</span>';
+          actions = '<div class="catalog-left-actions"><span class="badge b-installed">Installed</span>' +
+            sourceLinkHtml + '</div>';
           if (removeName) {
             const removing = state.listRemovingNames.has(removeName);
             actions += '<button type="button" class="btn btn-danger btn-sm" data-del-list="' + esc(removeName) + '"' +
@@ -1075,7 +1084,7 @@
           }
         } else {
           const installing = state.catalogPendingIds.has(item.id);
-          actions = '<span></span>' +
+          actions = '<div class="catalog-left-actions">' + sourceLinkHtml + '</div>' +
             '<button type="button" class="btn btn-pri btn-sm" data-install-catalog="' + esc(item.id) + '"' +
             (installing ? ' disabled' : '') + '>' + (installing ? 'Downloading...' : 'Install') + '</button>';
         }
@@ -1255,12 +1264,12 @@
           if (t) badges.push('<span class="badge b-category badge-scope">tag: ' + esc(t) + '</span>');
         });
         const nameHtml = badges.length
-          ? '<div class="list-name-cell"><span>' + esc(l.name || '-') + '</span><span class="list-meta-badges">' + badges.join('') + '</span></div>'
-          : esc(l.name || '-');
+          ? '<div class="list-name-cell"><span class="list-name-text">' + esc(l.name || '-') + '</span><span class="list-meta-badges">' + badges.join('') + '</span></div>'
+          : '<span class="list-name-text">' + esc(l.name || '-') + '</span>';
         return '<tr>' +
           '<td>' + nameHtml + '</td>' +
-          '<td><code>' + esc(l.path) + '</code></td>' +
-          '<td>' + (l.url ? '<code>' + esc(l.url) + '</code>' : '<span class="meta-text">-</span>') + '</td>' +
+          '<td class="list-code-cell"><code title="' + esc(l.path) + '">' + esc(l.path) + '</code></td>' +
+          '<td class="list-code-cell">' + (l.url ? '<code title="' + esc(l.url) + '">' + esc(l.url) + '</code>' : '<span class="meta-text">-</span>') + '</td>' +
           '<td class="num">' + (l.name
             ? '<button type="button" class="btn btn-danger btn-sm" data-del-list="' + esc(l.name) + '">Remove</button>'
             : '<span class="meta-text">-</span>') + '</td>' +

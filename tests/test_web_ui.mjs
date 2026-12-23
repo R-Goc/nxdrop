@@ -868,6 +868,11 @@ async function testRulesListMetadataBadges() {
   assert.equal(richBadges[3].textContent, 'tag: StrictMode');
   assert.ok(richBadges[3].classList.contains('badge-scope'), 'tag badge must have badge-scope');
 
+  const richCodeCells = rows[0].querySelectorAll('.list-code-cell code');
+  assert.equal(richCodeCells.length, 2);
+  assert.equal(richCodeCells[0].getAttribute('title'), 'lists/kids-allow.txt');
+  assert.equal(richCodeCells[1].getAttribute('title'), 'https://lists.example.com/kids-allow.txt');
+
   assert.equal(rows[1].querySelector('.list-meta-badges'), null, 'default list must render no .list-meta-badges');
 }
 
@@ -879,6 +884,7 @@ async function testCategorizedCatalogUi() {
       category: 'Privacy',
       description: 'First privacy list',
       url: 'https://lists.example.com/privacy-a.txt',
+      homepage: 'https://github.com/example/privacy-a',
       recommended: true,
       installed: false
     },
@@ -888,6 +894,7 @@ async function testCategorizedCatalogUi() {
       category: 'Ads',
       description: 'Ad blocker',
       url: 'https://lists.example.com/ads-a.txt',
+      homepage: 'javascript:alert(1)',
       recommended: false,
       installed: true
     },
@@ -947,6 +954,14 @@ async function testCategorizedCatalogUi() {
   const adsCard = document.querySelectorAll('#catalogList .catalog-card')[2];
   assert.equal(adsCard.querySelector('.b-installed').textContent, 'Installed');
   assert.equal(adsCard.querySelector('[data-del-list]'), null, 'must omit Remove when matched list has empty name');
+  assert.equal(adsCard.querySelector('.catalog-source-link'), null, 'must omit non-https homepage links');
+
+  const privacyCard = document.querySelectorAll('#catalogList .catalog-card')[0];
+  const srcLink = privacyCard.querySelector('.catalog-source-link');
+  assert.ok(srcLink, 'expected Source link for https homepage');
+  assert.equal(srcLink.getAttribute('href'), 'https://github.com/example/privacy-a');
+  assert.equal(srcLink.getAttribute('target'), '_blank');
+  assert.equal(srcLink.getAttribute('rel'), 'noopener noreferrer');
 
   listsPayload = [
     {

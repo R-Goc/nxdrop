@@ -99,6 +99,7 @@ struct TrustedFilterList {
   std::string_view category;
   std::string_view description;
   std::string_view url;
+  std::string_view homepage;
   bool recommended{false};
 };
 

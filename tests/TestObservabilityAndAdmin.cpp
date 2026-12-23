@@ -1305,7 +1305,7 @@ lists_dir = "/var/lib/nxdrop/lists"
   CHECK_FALSE(nxdrop::load_config_from_string("[rules]\nupdate_interval_secs = 2592001\n").has_value());
 
   const auto catalog = nxdrop::trusted_filter_list_catalog();
-  REQUIRE(catalog.size() == 26);
+  REQUIRE(catalog.size() == 34);
   std::size_t recommended_count = 0;
   std::unordered_set<std::string_view> seen_ids;
   std::unordered_set<std::string_view> seen_urls;
@@ -1319,6 +1319,7 @@ lists_dir = "/var/lib/nxdrop/lists"
     CHECK_FALSE(item.category.empty());
     CHECK_FALSE(item.description.empty());
     CHECK(item.url.starts_with("https://"));
+    CHECK(item.homepage.starts_with("https://"));
     CHECK(seen_urls.insert(item.url).second);
     if (item.category != prev_category) {
       if (!prev_category.empty()) {
@@ -1334,11 +1335,11 @@ lists_dir = "/var/lib/nxdrop/lists"
   }
   CHECK(recommended_count == 2);
   CHECK(category_counts.size() == 5);
-  CHECK(category_counts["General"] == 6);
+  CHECK(category_counts["General"] == 7);
   CHECK(category_counts["Security"] == 6);
   CHECK(category_counts["Privacy & Telemetry"] == 6);
-  CHECK(category_counts["Lightweight"] == 4);
-  CHECK(category_counts["Family & Content"] == 4);
+  CHECK(category_counts["Lightweight"] == 7);
+  CHECK(category_counts["Family & Content"] == 8);
 }
 
 TEST_CASE("AdminServer list catalog, add/remove lists, and ETag-aware check-updates", "[admin][lists][e2e]") {
@@ -1492,6 +1493,7 @@ TEST_CASE("AdminServer list catalog, add/remove lists, and ETag-aware check-upda
   REQUIRE(cat_res != nullptr);
   CHECK(cat_res->status == 200);
   CHECK(cat_res->body.contains(R"("id":"hagezi-multi-normal")"));
+  CHECK(cat_res->body.contains(R"("homepage":"https://github.com/hagezi/dns-blocklists")"));
   CHECK(cat_res->body.contains(R"("category":"General")"));
   CHECK(cat_res->body.contains(R"("category":"Security")"));
   CHECK(cat_res->body.contains(R"("category":"Privacy & Telemetry")"));
