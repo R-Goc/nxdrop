@@ -452,10 +452,14 @@
 
       <section class="panel">
         <div class="panel-head">
-          <h2>Trusted Filter List Sources</h2>
+          <div>
+            <h2>Trusted Filter List Sources</h2>
+            <span class="meta-text" id="catalogSummaryMeta"></span>
+          </div>
           <button type="button" class="btn btn-pri btn-sm hidden" id="installStarterBtn">Install Recommended Starter</button>
         </div>
-        <div class="catalog-grid" id="catalogList">
+        <div class="catalog-filter-bar hidden" id="catalogFilterBar" role="group" aria-label="Filter list categories"></div>
+        <div class="catalog-groups" id="catalogList">
           <div class="empty-state">Loading trusted sources...</div>
         </div>
       </section>
@@ -728,13 +732,7 @@
               <label>Lists Directory<input id="cfg_rules_lists_dir" type="text" placeholder="lists/"></label>
               <label>DHCP Leases Path<input id="cfg_dhcp_leases" type="text" placeholder="/var/lib/misc/dnsmasq.leases"></label>
             </div>
-            <div class="dyn-block">
-              <div class="dyn-head">
-                <span>Filter Lists</span>
-                <button type="button" class="btn btn-sec btn-sm" id="addListBtn">+ Add List</button>
-              </div>
-              <div id="cfgListsWrap" class="dyn-list"></div>
-            </div>
+            <p class="meta-text mt-xs">Manage filter lists in the Rules &amp; Lists tab, or edit <code>[[rules.lists]]</code> in Raw TOML.</p>
             <div class="dyn-block">
               <label class="full-label">Custom Rules (one per line)
                 <textarea id="cfg_custom_rules" rows="5" placeholder="||ads.example.com^"></textarea>

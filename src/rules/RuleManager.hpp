@@ -53,12 +53,15 @@ public:
 
 private:
   [[nodiscard]] bool has_duplicate_locked(const FilterListConfig &candidate) const noexcept;
+  [[nodiscard]] bool has_list_path_conflict_locked(std::string_view dest_path) const;
+  [[nodiscard]] bool has_pending_path_conflict_locked(std::string_view dest_path) const;
   [[nodiscard]] RulesOverview overview_locked() const;
   [[nodiscard]] Status compile_and_publish_locked();
   [[nodiscard]] Status reload_locked();
 
   mutable std::mutex mu_;
   std::vector<FilterListConfig> lists_;
+  std::vector<std::string> pending_list_paths_;
   std::vector<std::string> custom_rules_;
   std::vector<std::string> blocked_services_;
   bool safe_search_enabled_{false};

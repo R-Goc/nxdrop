@@ -2,6 +2,7 @@
 
 #include <admin/AdminServer.hpp>
 #include <admin/PasswordHash.hpp>
+#include <admin/WebUi.hpp>
 #include <array>
 #include <catch2/catch_test_macros.hpp>
 #include <cerrno>
@@ -37,6 +38,8 @@
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #include <zstd.h>
 
@@ -1302,19 +1305,41 @@ lists_dir = "/var/lib/nxdrop/lists"
   CHECK_FALSE(nxdrop::load_config_from_string("[rules]\nupdate_interval_secs = 2592001\n").has_value());
 
   const auto catalog = nxdrop::trusted_filter_list_catalog();
-  REQUIRE(catalog.size() == 8);
+  REQUIRE(catalog.size() == 34);
   std::size_t recommended_count = 0;
+  std::unordered_set<std::string_view> seen_ids;
+  std::unordered_set<std::string_view> seen_urls;
+  std::unordered_set<std::string_view> finished_categories;
+  std::unordered_map<std::string_view, std::size_t> category_counts;
+  std::string_view prev_category;
   for (const nxdrop::TrustedFilterList &item : catalog) {
     CHECK_FALSE(item.id.empty());
+    CHECK(seen_ids.insert(item.id).second);
     CHECK_FALSE(item.name.empty());
     CHECK_FALSE(item.category.empty());
     CHECK_FALSE(item.description.empty());
     CHECK(item.url.starts_with("https://"));
+    CHECK(item.homepage.starts_with("https://"));
+    CHECK(seen_urls.insert(item.url).second);
+    if (item.category != prev_category) {
+      if (!prev_category.empty()) {
+        finished_categories.insert(prev_category);
+      }
+      CHECK_FALSE(finished_categories.contains(item.category));
+      prev_category = item.category;
+    }
+    ++category_counts[item.category];
     if (item.recommended) {
       ++recommended_count;
     }
   }
   CHECK(recommended_count == 2);
+  CHECK(category_counts.size() == 5);
+  CHECK(category_counts["General"] == 7);
+  CHECK(category_counts["Security"] == 6);
+  CHECK(category_counts["Privacy & Telemetry"] == 6);
+  CHECK(category_counts["Lightweight"] == 7);
+  CHECK(category_counts["Family & Content"] == 8);
 }
 
 TEST_CASE("AdminServer list catalog, add/remove lists, and ETag-aware check-updates", "[admin][lists][e2e]") {
@@ -1468,6 +1493,12 @@ TEST_CASE("AdminServer list catalog, add/remove lists, and ETag-aware check-upda
   REQUIRE(cat_res != nullptr);
   CHECK(cat_res->status == 200);
   CHECK(cat_res->body.contains(R"("id":"hagezi-multi-normal")"));
+  CHECK(cat_res->body.contains(R"("homepage":"https://github.com/hagezi/dns-blocklists")"));
+  CHECK(cat_res->body.contains(R"("category":"General")"));
+  CHECK(cat_res->body.contains(R"("category":"Security")"));
+  CHECK(cat_res->body.contains(R"("category":"Privacy & Telemetry")"));
+  CHECK(cat_res->body.contains(R"("category":"Lightweight")"));
+  CHECK(cat_res->body.contains(R"("category":"Family & Content")"));
   CHECK(cat_res->body.contains(R"("installed":false)"));
 
   // 2. POST /api/lists with unknown catalog id -> 400.
@@ -1530,6 +1561,45 @@ TEST_CASE("AdminServer list catalog, add/remove lists, and ETag-aware check-upda
   const auto del_missing = cli.Delete("/api/lists", auth_hdr, R"({"name":"local-feed"})", "application/json");
   REQUIRE(del_missing != nullptr);
   CHECK(del_missing->status == 404);
+
+  // 9. Catalog installed flag matches strictly by URL, not by name/id alone.
+  lists.push_back(nxdrop::FilterListConfig{
+      .name = "hagezi-social",
+      .path = feed_dest.path.string(),
+      .url = "https://internal.example/social.txt",
+      .enabled = true,
+      .whitelist = false,
+      .clients = {},
+      .tags = {},
+  });
+  const auto cat_name_only = cli.Get("/api/lists/catalog", auth_hdr);
+  REQUIRE(cat_name_only != nullptr);
+  CHECK(cat_name_only->status == 200);
+  const auto social_pos = cat_name_only->body.find(R"("id":"hagezi-social")");
+  REQUIRE(social_pos != std::string::npos);
+  const auto social_end = cat_name_only->body.find('}', social_pos);
+  REQUIRE(social_end != std::string::npos);
+  const std::string_view social_obj(cat_name_only->body.data() + social_pos, social_end - social_pos + 1);
+  CHECK(social_obj.contains(R"("installed":false)"));
+
+  lists.push_back(nxdrop::FilterListConfig{
+      .name = "custom-social-alias",
+      .path = feed_dest.path.string(),
+      .url = "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/social.txt",
+      .enabled = true,
+      .whitelist = false,
+      .clients = {},
+      .tags = {},
+  });
+  const auto cat_url_match = cli.Get("/api/lists/catalog", auth_hdr);
+  REQUIRE(cat_url_match != nullptr);
+  CHECK(cat_url_match->status == 200);
+  const auto social_pos2 = cat_url_match->body.find(R"("id":"hagezi-social")");
+  REQUIRE(social_pos2 != std::string::npos);
+  const auto social_end2 = cat_url_match->body.find('}', social_pos2);
+  REQUIRE(social_end2 != std::string::npos);
+  const std::string_view social_obj2(cat_url_match->body.data() + social_pos2, social_end2 - social_pos2 + 1);
+  CHECK(social_obj2.contains(R"("installed":true)"));
 
   admin.stop();
   std::filesystem::remove(feed_meta);
@@ -4828,4 +4898,146 @@ TEST_CASE("CLI --init-config creates valid config and env password bootstrap is 
   REQUIRE(after_restart.has_value());
   CHECK(after_restart->admin.auth_username == "envadmin");
   CHECK(after_restart->admin.auth_password_hash == saved_hash);
+}
+
+TEST_CASE("Embedded web UI removes duplicate config filter list editor and preserves rich rules.lists on save",
+          "[admin][webui][config]") {
+  CHECK_FALSE(nxdrop::kWebUiHtml.contains("cfgListsWrap"));
+  CHECK_FALSE(nxdrop::kWebUiHtml.contains("addListBtn"));
+  CHECK_FALSE(nxdrop::kWebUiHtml.contains("addFilterListRow"));
+  CHECK(nxdrop::kWebUiHtml.contains("cfg_rules_update_interval"));
+  CHECK(nxdrop::kWebUiHtml.contains("cfg_rules_lists_dir"));
+  CHECK(nxdrop::kWebUiHtml.contains("catalogFilterBar"));
+  CHECK(nxdrop::kWebUiHtml.contains("catalogSummaryMeta"));
+  CHECK(nxdrop::kWebUiHtml.contains("groupCatalogByCategory"));
+
+  const NXDROP_TU::TempFileGuard cfg_file("preserve_lists_roundtrip.toml");
+  const std::string initial_toml = R"([server]
+listen_udp = "127.0.0.1:5353"
+
+[upstreams]
+servers = ["udp://1.1.1.1:53"]
+
+[rules]
+update_interval_secs = 3600
+lists_dir = "/tmp/nxdrop-lists"
+
+[[rules.lists]]
+name = "kids-allow"
+path = "/tmp/nxdrop-lists/kids-allow.txt"
+url = "https://lists.example.com/kids-allow.txt"
+enabled = false
+whitelist = true
+clients = ["192.168.1.50", "kids-ipad"]
+tags = ["kids", "strict"]
+
+[admin]
+enabled = true
+listen = "127.0.0.1:8080"
+auth_token = "tok-lists-roundtrip"
+)";
+  REQUIRE(nxdrop::save_config_to_file(cfg_file.path.string(), initial_toml).has_value());
+  auto cfg_res = nxdrop::load_config_from_file(cfg_file.path.string());
+  REQUIRE(cfg_res.has_value());
+
+  nxdrop::ConfigManager config_manager(*cfg_res, cfg_file.path.string(), nullptr, nullptr, nullptr, nullptr);
+  auto admin_res = nxdrop::AdminServer::create(nxdrop::AdminServerConfig{
+      .listen_host = "127.0.0.1",
+      .listen_port = 0,
+      .auth_token = "tok-lists-roundtrip",
+      .on_get_config = [&config_manager] { return config_manager.snapshot(); },
+      .on_save_config = [&config_manager](std::string_view toml) { return config_manager.save(toml); },
+  });
+  REQUIRE(admin_res.has_value());
+  auto &admin = **admin_res;
+  REQUIRE(admin.start().has_value());
+
+  httplib::Client cli("127.0.0.1", admin.bound_port());
+  const httplib::Headers auth_hdr = {{"Authorization", "Bearer tok-lists-roundtrip"}};
+
+  const auto get_res = cli.Get("/api/config", auth_hdr);
+  REQUIRE(get_res != nullptr);
+  CHECK(get_res->status == 200);
+  CHECK(get_res->body.contains(R"("name":"kids-allow")"));
+  CHECK(get_res->body.contains(R"("path":"/tmp/nxdrop-lists/kids-allow.txt")"));
+  CHECK(get_res->body.contains(R"("url":"https://lists.example.com/kids-allow.txt")"));
+  CHECK(get_res->body.contains(R"("enabled":false)"));
+  CHECK(get_res->body.contains(R"("whitelist":true)"));
+  CHECK(get_res->body.contains(R"("clients":["192.168.1.50","kids-ipad"])"));
+  CHECK(get_res->body.contains(R"("tags":["kids","strict"])"));
+
+  const auto extract_toml = [](std::string_view json) -> std::string {
+    const std::string_view key = R"("toml":")";
+    const std::size_t start = json.find(key);
+    REQUIRE(start != std::string_view::npos);
+    std::string out;
+    for (std::size_t i = start + key.size(); i < json.size(); ++i) {
+      const char ch = json[i];
+      if (ch == '"') {
+        return out;
+      }
+      if (ch == '\\' && i + 1 < json.size()) {
+        const char esc = json[++i];
+        switch (esc) {
+        case 'n':
+          out.push_back('\n');
+          break;
+        case 'r':
+          out.push_back('\r');
+          break;
+        case 't':
+          out.push_back('\t');
+          break;
+        case '"':
+          out.push_back('"');
+          break;
+        case '\\':
+          out.push_back('\\');
+          break;
+        default:
+          out.push_back(esc);
+          break;
+        }
+      } else {
+        out.push_back(ch);
+      }
+    }
+    FAIL("Unterminated toml JSON string");
+    return {};
+  };
+
+  std::string updated_toml = extract_toml(get_res->body);
+  const std::string_view old_interval = "update_interval_secs = 3600";
+  const std::size_t pos = updated_toml.find(old_interval);
+  REQUIRE(pos != std::string::npos);
+  updated_toml.replace(pos, old_interval.size(), "update_interval_secs = 7200");
+
+  const std::string put_body = std::string(R"({"toml":")") + nxdrop::escape_json_string(updated_toml) + R"("})";
+  const auto put_res = cli.Put("/api/config", auth_hdr, put_body, "application/json");
+  REQUIRE(put_res != nullptr);
+  CHECK(put_res->status == 200);
+
+  const auto get_after = cli.Get("/api/config", auth_hdr);
+  REQUIRE(get_after != nullptr);
+  CHECK(get_after->status == 200);
+  CHECK(get_after->body.contains(R"("update_interval_secs":7200)"));
+  CHECK(get_after->body.contains(R"("enabled":false)"));
+  CHECK(get_after->body.contains(R"("whitelist":true)"));
+  CHECK(get_after->body.contains(R"("clients":["192.168.1.50","kids-ipad"])"));
+  CHECK(get_after->body.contains(R"("tags":["kids","strict"])"));
+
+  const auto persisted = nxdrop::load_config_from_file(cfg_file.path.string());
+  REQUIRE(persisted.has_value());
+  CHECK(persisted->rules.update_interval_secs == 7200);
+  REQUIRE(persisted->rules.lists.size() == 1);
+  const nxdrop::FilterListConfig &fl = persisted->rules.lists[0];
+  CHECK(fl.name == "kids-allow");
+  CHECK(fl.path == "/tmp/nxdrop-lists/kids-allow.txt");
+  CHECK(fl.url == "https://lists.example.com/kids-allow.txt");
+  CHECK_FALSE(fl.enabled);
+  CHECK(fl.whitelist);
+  CHECK(fl.clients == std::vector<std::string>{"192.168.1.50", "kids-ipad"});
+  CHECK(fl.tags == std::vector<std::string>{"kids", "strict"});
+
+  admin.stop();
 }

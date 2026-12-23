@@ -1215,12 +1215,8 @@ void append_domain_counts_json(std::string &out, std::span<const std::pair<std::
 
 [[nodiscard]] bool is_catalog_item_installed(const TrustedFilterList &item,
                                              std::span<const FilterListConfig> lists) noexcept {
-  return std::ranges::any_of(lists, [&](const FilterListConfig &fl) noexcept {
-    if (!fl.url.empty() && fl.url == item.url) {
-      return true;
-    }
-    return !fl.name.empty() && (fl.name == item.id || fl.name == item.name);
-  });
+  return std::ranges::any_of(
+      lists, [&](const FilterListConfig &fl) noexcept { return !fl.url.empty() && fl.url == item.url; });
 }
 
 } // namespace NXDROP_TU
@@ -2066,10 +2062,10 @@ struct AdminServer::Impl {
       const TrustedFilterList &item = catalog[i];
       const bool installed = NXDROP_TU::is_catalog_item_installed(item, installed_lists);
       out += std::format(
-          R"({{"id":"{}","name":"{}","category":"{}","description":"{}","url":"{}","recommended":{},"installed":{}}})",
+          R"({{"id":"{}","name":"{}","category":"{}","description":"{}","url":"{}","homepage":"{}","recommended":{},"installed":{}}})",
           escape_json_string(item.id), escape_json_string(item.name), escape_json_string(item.category),
-          escape_json_string(item.description), escape_json_string(item.url), item.recommended ? "true" : "false",
-          installed ? "true" : "false");
+          escape_json_string(item.description), escape_json_string(item.url), escape_json_string(item.homepage),
+          item.recommended ? "true" : "false", installed ? "true" : "false");
     }
     out.push_back(']');
     res.status = 200;

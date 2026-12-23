@@ -64,6 +64,11 @@
     cfgAuthTokenSet: false,
     cfgPasswordConfigured: false,
     catalog: [],
+    catalogCategory: 'all',
+    catalogPendingIds: new Set(),
+    listRemovingNames: new Set(),
+    starterInstallProgress: '',
+    installedLists: [],
     services: [],
     blockedServices: [],
     serviceSchedules: [],
@@ -74,6 +79,7 @@
     cfgServiceSchedules: [],
     cfgSafeSearchEnabled: false,
     cfgSafeSearchEngines: [],
+    cfgFilterLists: [],
     servicesBusy: false,
     clientsData: { clients: [], leases: [] },
     dashInFlight: false,
@@ -1601,12 +1607,43 @@
       '<span>Status: <span class="pill ' + statusCls + '">' + esc(statusText) + '</span></span>';
   }
 
+  function groupCatalogByCategory(items) {
+    const groups = [];
+    const byCategory = new Map();
+    for (const item of items) {
+      const category = item.category || 'General';
+      let group = byCategory.get(category);
+      if (!group) {
+        group = { category, items: [], installedCount: 0 };
+        byCategory.set(category, group);
+        groups.push(group);
+      }
+      group.items.push(item);
+      if (item.installed) group.installedCount++;
+    }
+    return groups;
+  }
+
   function renderCatalog(catalog, installedLists) {
     const listEl = $('catalogList');
     const starterBtn = $('installStarterBtn');
+    const summaryMeta = $('catalogSummaryMeta');
+    const filterBar = $('catalogFilterBar');
     const items = catalog || [];
+    const installed = installedLists || [];
+    state.installedLists = installed;
+
+    const installedTotal = items.filter((c) => c.installed).length;
+    summaryMeta.textContent = items.length
+      ? (installedTotal + ' installed · ' + items.length + ' sources')
+      : '';
+
     const pendingStarter = items.filter((c) => c.recommended && !c.installed);
-    if (pendingStarter.length > 0) {
+    if (state.starterInstallProgress) {
+      starterBtn.textContent = state.starterInstallProgress;
+      starterBtn.disabled = true;
+      starterBtn.classList.remove('hidden');
+    } else if (pendingStarter.length > 0) {
       starterBtn.textContent = 'Install Recommended Starter (' + pendingStarter.length + ')';
       starterBtn.disabled = false;
       starterBtn.classList.remove('hidden');
@@ -1616,33 +1653,85 @@
     }
 
     if (!items.length) {
+      filterBar.innerHTML = '';
+      filterBar.classList.add('hidden');
       listEl.innerHTML = '<div class="empty-state">No trusted filter list sources available.</div>';
       return;
     }
 
-    const installed = installedLists || [];
-    listEl.innerHTML = items.map((item) => {
-      const matchedList = item.installed
-        ? installed.find((l) => (l.url && l.url === item.url) || l.name === item.id || l.name === item.name)
-        : null;
-      const removeName = (matchedList && matchedList.name) ? matchedList.name : item.id;
-      const badges =
-        '<span class="badge b-category">' + esc(item.category || 'general') + '</span>' +
-        (item.recommended ? '<span class="badge b-recommended">Recommended</span>' : '');
-      const actions = item.installed
-        ? '<span class="badge b-installed">Installed</span>' +
-          '<button type="button" class="btn btn-danger btn-sm" data-del-list="' + esc(removeName) + '">Remove</button>'
-        : '<span></span>' +
-          '<button type="button" class="btn btn-pri btn-sm" data-install-catalog="' + esc(item.id) + '">Install</button>';
-      return '<article class="catalog-card">' +
-        '<div class="catalog-head">' +
-          '<div class="catalog-title">' + esc(item.name) + '</div>' +
-          '<div class="catalog-meta">' + badges + '</div>' +
+    const groups = groupCatalogByCategory(items);
+    if (state.catalogCategory !== 'all' && !groups.some((g) => g.category === state.catalogCategory)) {
+      state.catalogCategory = 'all';
+    }
+
+    const pills = [{ category: 'all', label: 'All', count: items.length }]
+      .concat(groups.map((g) => ({ category: g.category, label: g.category, count: g.items.length })));
+    filterBar.innerHTML = pills.map((p) => {
+      const active = state.catalogCategory === p.category;
+      return '<button type="button" class="catalog-pill' + (active ? ' active' : '') + '"' +
+        ' data-catalog-category="' + esc(p.category) + '"' +
+        ' aria-pressed="' + (active ? 'true' : 'false') + '">' +
+        esc(p.label) + '<span class="catalog-pill-count">' + esc(p.count) + '</span>' +
+      '</button>';
+    }).join('');
+    filterBar.classList.remove('hidden');
+
+    const visibleGroups = state.catalogCategory === 'all'
+      ? groups
+      : groups.filter((g) => g.category === state.catalogCategory);
+
+    listEl.innerHTML = visibleGroups.map((group) => {
+      const countText = group.installedCount > 0
+        ? (group.installedCount + ' / ' + group.items.length + ' installed')
+        : (group.items.length + (group.items.length === 1 ? ' source' : ' sources'));
+      const cardsHtml = group.items.map((item) => {
+        const matchedList = item.installed
+          ? installed.find((l) => l.url && l.url === item.url)
+          : null;
+        const removeName = matchedList ? (matchedList.name || '') : '';
+        const metaHtml = item.recommended
+          ? '<div class="catalog-meta"><span class="badge b-recommended">Recommended</span></div>'
+          : '';
+        const safeHomepage = (item.homepage && String(item.homepage).startsWith('https://'))
+          ? String(item.homepage)
+          : '';
+        const sourceLinkHtml = safeHomepage
+          ? '<a class="catalog-source-link" href="' + esc(safeHomepage) +
+            '" target="_blank" rel="noopener noreferrer" title="Open source repository for ' +
+            esc(item.name) + '">Source ↗</a>'
+          : '';
+        let actions;
+        if (item.installed) {
+          actions = '<div class="catalog-left-actions"><span class="badge b-installed">Installed</span>' +
+            sourceLinkHtml + '</div>';
+          if (removeName) {
+            const removing = state.listRemovingNames.has(removeName);
+            actions += '<button type="button" class="btn btn-danger btn-sm" data-del-list="' + esc(removeName) + '"' +
+              (removing ? ' disabled' : '') + '>' + (removing ? 'Removing...' : 'Remove') + '</button>';
+          }
+        } else {
+          const installing = state.catalogPendingIds.has(item.id);
+          actions = '<div class="catalog-left-actions">' + sourceLinkHtml + '</div>' +
+            '<button type="button" class="btn btn-pri btn-sm" data-install-catalog="' + esc(item.id) + '"' +
+            (installing ? ' disabled' : '') + '>' + (installing ? 'Downloading...' : 'Install') + '</button>';
+        }
+        return '<article class="catalog-card">' +
+          '<div class="catalog-head">' +
+            '<div class="catalog-title">' + esc(item.name) + '</div>' +
+            metaHtml +
+          '</div>' +
+          '<p class="catalog-desc">' + esc(item.description) + '</p>' +
+          '<span class="catalog-url" title="' + esc(item.url) + '">' + esc(item.url) + '</span>' +
+          '<div class="catalog-actions">' + actions + '</div>' +
+        '</article>';
+      }).join('');
+      return '<section class="catalog-category">' +
+        '<div class="catalog-category-head">' +
+          '<h3>' + esc(group.category) + '</h3>' +
+          '<span class="meta-text">' + esc(countText) + '</span>' +
         '</div>' +
-        '<p class="catalog-desc">' + esc(item.description) + '</p>' +
-        '<span class="catalog-url" title="' + esc(item.url) + '">' + esc(item.url) + '</span>' +
-        '<div class="catalog-actions">' + actions + '</div>' +
-      '</article>';
+        '<div class="catalog-grid">' + cardsHtml + '</div>' +
+      '</section>';
     }).join('');
   }
 
@@ -1787,16 +1876,32 @@
       renderUpdateSchedule(data);
 
       const lists = data.lists || [];
-      $('filterListsBody').innerHTML = lists.length ? lists.map((l) =>
-        '<tr>' +
-          '<td>' + esc(l.name || '-') + '</td>' +
-          '<td><code>' + esc(l.path) + '</code></td>' +
-          '<td>' + (l.url ? '<code>' + esc(l.url) + '</code>' : '<span class="meta-text">-</span>') + '</td>' +
+      $('filterListsBody').innerHTML = lists.length ? lists.map((l) => {
+        const badges = [];
+        if (l.enabled === false) {
+          badges.push('<span class="badge b-idle">Disabled</span>');
+        }
+        if (l.whitelist === true) {
+          badges.push('<span class="badge b-allow">Allowlist</span>');
+        }
+        (Array.isArray(l.clients) ? l.clients : []).forEach((c) => {
+          if (c) badges.push('<span class="badge b-category badge-scope">client: ' + esc(c) + '</span>');
+        });
+        (Array.isArray(l.tags) ? l.tags : []).forEach((t) => {
+          if (t) badges.push('<span class="badge b-category badge-scope">tag: ' + esc(t) + '</span>');
+        });
+        const nameHtml = badges.length
+          ? '<div class="list-name-cell"><span class="list-name-text">' + esc(l.name || '-') + '</span><span class="list-meta-badges">' + badges.join('') + '</span></div>'
+          : '<span class="list-name-text">' + esc(l.name || '-') + '</span>';
+        return '<tr>' +
+          '<td>' + nameHtml + '</td>' +
+          '<td class="list-code-cell"><code title="' + esc(l.path) + '">' + esc(l.path) + '</code></td>' +
+          '<td class="list-code-cell">' + (l.url ? '<code title="' + esc(l.url) + '">' + esc(l.url) + '</code>' : '<span class="meta-text">-</span>') + '</td>' +
           '<td class="num">' + (l.name
             ? '<button type="button" class="btn btn-danger btn-sm" data-del-list="' + esc(l.name) + '">Remove</button>'
             : '<span class="meta-text">-</span>') + '</td>' +
-        '</tr>'
-      ).join('') : '<tr><td colspan="4" class="empty-cell">No filter lists configured.</td></tr>';
+        '</tr>';
+      }).join('') : '<tr><td colspan="4" class="empty-cell">No filter lists configured.</td></tr>';
 
       renderCatalog(state.catalog, lists);
 
@@ -1814,43 +1919,46 @@
     }
   }
 
-  async function installCatalogList(id, btn) {
-    const origText = btn ? btn.textContent : '';
-    if (btn) {
-      btn.disabled = true;
-      btn.textContent = 'Downloading...';
-    }
+  async function installCatalogList(id) {
+    if (state.catalogPendingIds.has(id)) return;
+    state.catalogPendingIds.add(id);
+    renderCatalog(state.catalog, state.installedLists);
     try {
       const r = await apiJson('/api/lists', 'POST', { id });
       state.cfgLoaded = false;
       showToast('Installed ' + id + ' (gen #' + r.generation + ', ' + fmtNum(r.rule_count) + ' rules)', 'ok');
       await refreshRules();
     } catch (err) {
-      if (btn) {
-        btn.disabled = false;
-        btn.textContent = origText;
-      }
       if (err.status !== 401) showToast('Install failed: ' + err.message, 'err');
+    } finally {
+      state.catalogPendingIds.delete(id);
+      renderCatalog(state.catalog, state.installedLists);
     }
   }
 
   async function removeFilterList(name, btn) {
+    if (state.listRemovingNames.has(name)) return;
+    state.listRemovingNames.add(name);
     const origText = btn ? btn.textContent : '';
     if (btn) {
       btn.disabled = true;
       btn.textContent = 'Removing...';
     }
+    renderCatalog(state.catalog, state.installedLists);
     try {
       const r = await apiJson('/api/lists', 'DELETE', { name });
       state.cfgLoaded = false;
       showToast('Removed list ' + name + ' (gen #' + r.generation + ', ' + fmtNum(r.rule_count) + ' rules)', 'ok');
       await refreshRules();
     } catch (err) {
-      if (btn) {
+      if (err.status !== 401) showToast('Remove list failed: ' + err.message, 'err');
+    } finally {
+      state.listRemovingNames.delete(name);
+      renderCatalog(state.catalog, state.installedLists);
+      if (btn && btn.isConnected) {
         btn.disabled = false;
         btn.textContent = origText;
       }
-      if (err.status !== 401) showToast('Remove list failed: ' + err.message, 'err');
     }
   }
 
@@ -2352,16 +2460,20 @@
     ]));
   }
 
-  function addFilterListRow(name = '', path = '', url = '', enabled = true, whitelist = false, clients = [], tags = []) {
-    $('cfgListsWrap').appendChild(makeDynRow([
-      { name: 'name', placeholder: 'Name', value: name },
-      { name: 'path', placeholder: 'Local file path', value: path },
-      { name: 'url', placeholder: 'Source URL (optional)', value: url },
-      { name: 'clients', placeholder: 'Clients (comma-sep)', value: (clients || []).join(', ') },
-      { name: 'tags', placeholder: 'Tags (comma-sep)', value: (tags || []).join(', ') },
-      { name: 'enabled', type: 'checkbox', label: 'Enabled', checked: enabled !== false },
-      { name: 'whitelist', type: 'checkbox', label: 'Allowlist', checked: whitelist === true }
-    ]));
+  function cloneFilterLists(lists) {
+    if (!Array.isArray(lists)) return [];
+    return lists
+      .filter((fl) => fl && typeof fl === 'object')
+      .map((fl) => ({
+        name: String(fl.name || '').trim(),
+        path: String(fl.path || '').trim(),
+        url: String(fl.url || '').trim(),
+        enabled: fl.enabled !== false,
+        whitelist: fl.whitelist === true,
+        clients: Array.isArray(fl.clients) ? fl.clients.map((c) => String(c)) : [],
+        tags: Array.isArray(fl.tags) ? fl.tags.map((t) => String(t)) : []
+      }))
+      .filter((fl) => fl.path);
   }
 
   function addClientRow(name = '', ips = [], cidrs = [], tags = [], upstreams = [], filteringEnabled = true) {
@@ -2431,8 +2543,7 @@
     $('cfg_rules_update_interval').value = r.update_interval_secs ?? 3600;
     $('cfg_rules_lists_dir').value = r.lists_dir || '';
     $('cfg_dhcp_leases').value = r.dhcp_leases_path || '';
-    $('cfgListsWrap').innerHTML = '';
-    (r.lists || []).forEach((fl) => addFilterListRow(fl.name, fl.path, fl.url, fl.enabled, fl.whitelist, fl.clients, fl.tags));
+    state.cfgFilterLists = cloneFilterLists(r.lists);
     $('cfg_custom_rules').value = (r.custom_rules || []).join('\n');
     state.cfgBlockedServices = Array.isArray(r.blocked_services) ? r.blocked_services.slice() : [];
     state.cfgServiceSchedules = Array.isArray(r.service_schedules)
@@ -2491,18 +2602,6 @@
         servers: splitCsv(row.querySelector('[data-field="servers"]').value)
       }))
       .filter((c) => c.domain);
-
-    const lists = Array.from($('cfgListsWrap').querySelectorAll('.dyn-row'))
-      .map((row) => ({
-        name: row.querySelector('[data-field="name"]').value.trim(),
-        path: row.querySelector('[data-field="path"]').value.trim(),
-        url: row.querySelector('[data-field="url"]').value.trim(),
-        enabled: row.querySelector('[data-field="enabled"]').checked,
-        whitelist: row.querySelector('[data-field="whitelist"]').checked,
-        clients: splitCsv(row.querySelector('[data-field="clients"]').value),
-        tags: splitCsv(row.querySelector('[data-field="tags"]').value)
-      }))
-      .filter((fl) => fl.path);
 
     const custom_rules = $('cfg_custom_rules').value
       .split(/\r?\n/)
@@ -2580,7 +2679,7 @@
           : Math.max(0, Number($('cfg_rules_update_interval').value)),
         lists_dir: $('cfg_rules_lists_dir').value.trim(),
         dhcp_leases_path: $('cfg_dhcp_leases').value.trim(),
-        lists,
+        lists: cloneFilterLists(state.cfgFilterLists),
         custom_rules,
         blocked_services: state.cfgBlockedServices.slice(),
         service_schedules: state.cfgServiceSchedules.map((sch) => ({
@@ -2919,9 +3018,15 @@
         deleteCustomRule(delBtn.dataset.delRule);
         return;
       }
+      const catBtn = ev.target.closest('[data-catalog-category]');
+      if (catBtn) {
+        state.catalogCategory = catBtn.dataset.catalogCategory || 'all';
+        renderCatalog(state.catalog, state.installedLists);
+        return;
+      }
       const installBtn = ev.target.closest('[data-install-catalog]');
       if (installBtn) {
-        installCatalogList(installBtn.dataset.installCatalog, installBtn);
+        installCatalogList(installBtn.dataset.installCatalog);
         return;
       }
       const delListBtn = ev.target.closest('[data-del-list]');
@@ -3266,31 +3371,41 @@
     });
 
     $('installStarterBtn').addEventListener('click', async () => {
-      const pending = (state.catalog || []).filter((c) => c.recommended && !c.installed);
+      if (state.starterInstallProgress) return;
+      const pending = (state.catalog || []).filter((c) => c.recommended && !c.installed && !state.catalogPendingIds.has(c.id));
       if (!pending.length) return;
-      const btn = $('installStarterBtn');
-      btn.disabled = true;
       let installedCount = 0;
       let failedCount = 0;
       let lastErr = '';
-      for (let i = 0; i < pending.length; i++) {
-        btn.textContent = 'Installing ' + (i + 1) + '/' + pending.length + '...';
-        try {
-          await apiJson('/api/lists', 'POST', { id: pending[i].id });
-          installedCount++;
-        } catch (err) {
-          if (err.status === 401) return;
-          failedCount++;
-          lastErr = err.message;
+      try {
+        for (let i = 0; i < pending.length; i++) {
+          const itemId = pending[i].id;
+          if (state.catalogPendingIds.has(itemId)) continue;
+          state.starterInstallProgress = 'Installing ' + (i + 1) + '/' + pending.length + '...';
+          state.catalogPendingIds.add(itemId);
+          renderCatalog(state.catalog, state.installedLists);
+          try {
+            await apiJson('/api/lists', 'POST', { id: itemId });
+            installedCount++;
+          } catch (err) {
+            if (err.status === 401) return;
+            failedCount++;
+            lastErr = err.message;
+          } finally {
+            state.catalogPendingIds.delete(itemId);
+          }
         }
+        state.cfgLoaded = false;
+        if (failedCount === 0) {
+          showToast('Installed ' + installedCount + ' recommended list' + (installedCount === 1 ? '' : 's'), 'ok');
+        } else {
+          showToast('Installed ' + installedCount + ', ' + failedCount + ' failed (' + lastErr + ')', 'warn');
+        }
+        await refreshRules();
+      } finally {
+        state.starterInstallProgress = '';
+        renderCatalog(state.catalog, state.installedLists);
       }
-      state.cfgLoaded = false;
-      if (failedCount === 0) {
-        showToast('Installed ' + installedCount + ' recommended list' + (installedCount === 1 ? '' : 's'), 'ok');
-      } else {
-        showToast('Installed ' + installedCount + ', ' + failedCount + ' failed (' + lastErr + ')', 'warn');
-      }
-      await refreshRules();
     });
 
     $('addRuleForm').addEventListener('submit', async (ev) => {
@@ -3339,7 +3454,6 @@
     $('cfgTomlEditor').addEventListener('input', () => { state.cfgRawDirty = true; });
     $('addUpstreamBtn').addEventListener('click', () => addUpstreamRow(''));
     $('addCondBtn').addEventListener('click', () => addCondRow('', []));
-    $('addListBtn').addEventListener('click', () => addFilterListRow('', '', ''));
     $('addClientBtn').addEventListener('click', () => addClientRow('', [], [], []));
     $('cfgValidateBtn').addEventListener('click', validateConfig);
     $('cfgPasswordForm').addEventListener('submit', (ev) => {
