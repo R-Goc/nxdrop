@@ -778,6 +778,79 @@ void append_ecs_option_bytes(const EcsSubnet &ecs, std::vector<std::byte> &out) 
   return ecs;
 }
 
+struct ResponseBudgetScan {
+  std::size_t best_end{0};
+  std::uint16_t best_an{0};
+  std::uint16_t best_ns{0};
+  std::uint16_t best_ar{0};
+  bool truncated{false};
+  bool ar_overflow{false};
+  std::uint8_t opt_ext_rcode{0};
+};
+
+[[nodiscard]] Status scan_section_within_budget(std::span<const std::byte> wire, std::uint16_t count,
+                                                std::size_t body_budget, std::size_t &offset, std::size_t &best_end,
+                                                std::uint16_t &best_count, bool &truncated) noexcept {
+  for (std::uint16_t i = 0; i < count; ++i) {
+    ParsedRrHeader rr{};
+    if (const auto st = parse_rr_header(wire, offset, rr); !st) {
+      return st;
+    }
+    if (rr.type == kDnsTypeOpt) {
+      return std::unexpected(
+          Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "OPT RR outside Additional section"});
+    }
+    if (!truncated && rr.next_offset <= body_budget) {
+      best_end = rr.next_offset;
+      ++best_count;
+    } else {
+      truncated = true;
+    }
+    offset = rr.next_offset;
+  }
+  return {};
+}
+
+[[nodiscard]] Result<ResponseBudgetScan> scan_response_rrs(std::span<const std::byte> wire, const DnsHeader &hdr,
+                                                           std::size_t questions_end,
+                                                           std::size_t body_budget) noexcept {
+  ResponseBudgetScan scan{.best_end = questions_end};
+  std::size_t offset = questions_end;
+  if (const auto st = scan_section_within_budget(wire, hdr.ancount, body_budget, offset, scan.best_end, scan.best_an,
+                                                 scan.truncated);
+      !st) {
+    return std::unexpected(st.error());
+  }
+  if (const auto st = scan_section_within_budget(wire, hdr.nscount, body_budget, offset, scan.best_end, scan.best_ns,
+                                                 scan.truncated);
+      !st) {
+    return std::unexpected(st.error());
+  }
+
+  bool seen_opt = false;
+  for (std::uint16_t i = 0; i < hdr.arcount; ++i) {
+    ParsedRrHeader rr{};
+    if (const auto st = parse_rr_header(wire, offset, rr); !st) {
+      return std::unexpected(st.error());
+    }
+    if (rr.type == kDnsTypeOpt) {
+      if (!seen_opt) {
+        seen_opt = true;
+        scan.opt_ext_rcode = static_cast<std::uint8_t>((rr.ttl >> 24U) & 0xFFU);
+      }
+    } else if (!seen_opt) {
+      if (!scan.truncated && !scan.ar_overflow && rr.next_offset <= body_budget) {
+        scan.best_end = rr.next_offset;
+        ++scan.best_ar;
+      } else {
+        scan.ar_overflow = true;
+      }
+    }
+    offset = rr.next_offset;
+  }
+  return scan;
+}
+
 } // namespace NXDROP_TU
 } // namespace
 
@@ -972,6 +1045,10 @@ Result<std::size_t> strip_dns_opt_records(std::span<const std::byte> wire, std::
     if (const auto st = NXDROP_TU::parse_rr_header(wire, offset, rr); !st) {
       return std::unexpected(st.error());
     }
+    if (rr.type == kDnsTypeOpt) {
+      return std::unexpected(
+          Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "OPT RR outside Additional section"});
+    }
     offset = rr.next_offset;
   }
 
@@ -1032,116 +1109,64 @@ Result<std::size_t> shape_dns_response(std::span<const std::byte> response_wire,
         Error{.code = ErrorCode::ResourceExhausted, .sys_errno = 0, .message = "DNS question exceeds payload limit"});
   }
   if (emit_opt && kEdnsOptHeaderSize > max_total - questions_end) {
-    if (opts.is_tcp) {
-      return std::unexpected(
-          Error{.code = ErrorCode::ResourceExhausted, .sys_errno = 0, .message = "output buffer too small for OPT"});
-    }
     emit_opt = false;
   }
 
-  const std::size_t opt_reserve = emit_opt ? kEdnsOptHeaderSize : 0U;
-  const std::size_t body_budget = max_total - opt_reserve;
-
-  std::size_t best_end = questions_end;
-  std::uint16_t best_an = 0;
-  std::uint16_t best_ns = 0;
-  std::uint16_t best_ar = 0;
-  bool truncated = false;
-  bool ar_overflow = false;
-  bool seen_opt = false;
-  std::uint8_t opt_ext_rcode = 0;
-
-  for (std::uint16_t i = 0; i < hdr.ancount; ++i) {
-    NXDROP_TU::ParsedRrHeader rr{};
-    if (const auto st = NXDROP_TU::parse_rr_header(response_wire, offset, rr); !st) {
-      return std::unexpected(st.error());
-    }
-    if (!truncated && rr.next_offset <= body_budget) {
-      best_end = rr.next_offset;
-      ++best_an;
-    } else {
-      truncated = true;
-    }
-    offset = rr.next_offset;
+  auto scan_res =
+      NXDROP_TU::scan_response_rrs(response_wire, hdr, questions_end, max_total - (emit_opt ? kEdnsOptHeaderSize : 0U));
+  if (!scan_res) {
+    return std::unexpected(scan_res.error());
   }
-
-  for (std::uint16_t i = 0; i < hdr.nscount; ++i) {
-    NXDROP_TU::ParsedRrHeader rr{};
-    if (const auto st = NXDROP_TU::parse_rr_header(response_wire, offset, rr); !st) {
-      return std::unexpected(st.error());
+  if (opts.is_tcp && emit_opt && (scan_res->truncated || scan_res->ar_overflow)) {
+    emit_opt = false;
+    scan_res = NXDROP_TU::scan_response_rrs(response_wire, hdr, questions_end, max_total);
+    if (!scan_res) {
+      return std::unexpected(scan_res.error());
     }
-    if (!truncated && rr.next_offset <= body_budget) {
-      best_end = rr.next_offset;
-      ++best_ns;
-    } else {
-      truncated = true;
-    }
-    offset = rr.next_offset;
   }
+  const NXDROP_TU::ResponseBudgetScan &scan = *scan_res;
 
-  for (std::uint16_t i = 0; i < hdr.arcount; ++i) {
-    NXDROP_TU::ParsedRrHeader rr{};
-    if (const auto st = NXDROP_TU::parse_rr_header(response_wire, offset, rr); !st) {
-      return std::unexpected(st.error());
-    }
-    if (rr.type == kDnsTypeOpt) {
-      if (!seen_opt) {
-        seen_opt = true;
-        opt_ext_rcode = static_cast<std::uint8_t>((rr.ttl >> 24U) & 0xFFU);
-      }
-    } else if (!seen_opt) {
-      if (!truncated && !ar_overflow && rr.next_offset <= body_budget) {
-        best_end = rr.next_offset;
-        ++best_ar;
-      } else {
-        ar_overflow = true;
-      }
-    }
-    offset = rr.next_offset;
-  }
-
-  if (opts.is_tcp && (truncated || ar_overflow)) {
+  if (opts.is_tcp && (scan.truncated || scan.ar_overflow)) {
     return std::unexpected(Error{
         .code = ErrorCode::ResourceExhausted, .sys_errno = 0, .message = "TCP DNS response exceeds output buffer"});
   }
-  if (emit_opt && best_ar == 65535U) {
+  if (emit_opt && scan.best_ar == 65535U) {
     return std::unexpected(
         Error{.code = ErrorCode::ResourceExhausted, .sys_errno = 0, .message = "DNS ARCOUNT overflow"});
   }
 
   if (out.data() != response_wire.data()) {
-    std::memmove(out.data(), response_wire.data(), best_end);
+    std::memmove(out.data(), response_wire.data(), scan.best_end);
   }
 
-  std::uint16_t out_flags = hdr.flags;
-  if (truncated) {
-    out_flags = static_cast<std::uint16_t>(out_flags | kDnsFlagTc);
+  std::uint32_t out_flags = hdr.flags;
+  if (scan.truncated) {
+    out_flags |= kDnsFlagTc;
   }
   if (!question.dnssec_ok && (question.flags & kDnsFlagAd) == 0U) {
-    out_flags = static_cast<std::uint16_t>(out_flags & static_cast<std::uint16_t>(~kDnsFlagAd));
+    out_flags &= ~static_cast<std::uint32_t>(kDnsFlagAd);
   }
-  if (!emit_opt && opt_ext_rcode != 0U && (out_flags & kDnsRcodeMask) == kDnsRcodeNoError) {
-    out_flags =
-        static_cast<std::uint16_t>((out_flags & static_cast<std::uint16_t>(~kDnsRcodeMask)) | kDnsRcodeServFail);
+  if (!emit_opt && scan.opt_ext_rcode != 0U) {
+    out_flags = (out_flags & ~static_cast<std::uint32_t>(kDnsRcodeMask)) | kDnsRcodeServFail;
   }
   NXDROP_TU::write_u16_be(out, 0, question.id);
-  NXDROP_TU::write_u16_be(out, 2, out_flags);
-  NXDROP_TU::write_u16_be(out, 6, best_an);
-  NXDROP_TU::write_u16_be(out, 8, best_ns);
-  NXDROP_TU::write_u16_be(out, 10, static_cast<std::uint16_t>(best_ar + (emit_opt ? 1U : 0U)));
+  NXDROP_TU::write_u16_be(out, 2, static_cast<std::uint16_t>(out_flags));
+  NXDROP_TU::write_u16_be(out, 6, scan.best_an);
+  NXDROP_TU::write_u16_be(out, 8, scan.best_ns);
+  NXDROP_TU::write_u16_be(out, 10, static_cast<std::uint16_t>(scan.best_ar + (emit_opt ? 1U : 0U)));
 
   if (emit_opt) {
-    out[best_end] = std::byte{0};
-    const std::span<std::byte> opt_hdr = out.subspan(best_end + 1U, 10U);
+    out[scan.best_end] = std::byte{0};
+    const std::span<std::byte> opt_hdr = out.subspan(scan.best_end + 1U, 10U);
     NXDROP_TU::write_u16_be(opt_hdr, 0, kDnsTypeOpt);
     NXDROP_TU::write_u16_be(opt_hdr, 2, opts.server_edns_udp_size);
     const std::uint32_t opt_ttl =
-        (static_cast<std::uint32_t>(opt_ext_rcode) << 24U) | (question.dnssec_ok ? kEdnsDoBit : 0U);
+        (static_cast<std::uint32_t>(scan.opt_ext_rcode) << 24U) | (question.dnssec_ok ? kEdnsDoBit : 0U);
     NXDROP_TU::write_u32_be(opt_hdr, 4, opt_ttl);
     NXDROP_TU::write_u16_be(opt_hdr, 8, 0U);
-    return best_end + kEdnsOptHeaderSize;
+    return scan.best_end + kEdnsOptHeaderSize;
   }
-  return best_end;
+  return scan.best_end;
 }
 
 Status parse_dns_header(std::span<const std::byte> wire, DnsHeader &out) noexcept {

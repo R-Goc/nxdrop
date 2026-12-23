@@ -841,6 +841,96 @@ Result<std::size_t> DnsServer::query_handler_trampoline(void *ctx, std::span<con
   return server->process_query(query_wire, peer, response_buf, true);
 }
 
+void DnsServer::send_udp_rewrite_reply(std::span<const std::byte> query_wire, const DnsQuestion &question,
+                                       const MatchResult &match, std::span<std::byte> reply_buf,
+                                       const SocketAddr &peer) {
+  const auto res = NXDROP_TU::build_match_rewrite_response(query_wire, question, match, reply_buf);
+  if (res.has_value()) {
+    if (const auto shaped = shape_dns_response(reply_buf.first(*res), question, reply_buf,
+                                               ResponseShapeOptions{.is_tcp = false, .emit_edns_opt = false});
+        shaped.has_value()) {
+      send_reply(reply_buf.first(*shaped), peer);
+    }
+    return;
+  }
+  if (res.error().code != ErrorCode::ResourceExhausted) {
+    return;
+  }
+  std::vector<std::byte> large_buf(65535);
+  const auto large_res = NXDROP_TU::build_match_rewrite_response(query_wire, question, match, large_buf);
+  if (!large_res.has_value()) {
+    return;
+  }
+  if (const auto shaped = shape_dns_response(std::span<const std::byte>(large_buf.data(), *large_res), question,
+                                             reply_buf, ResponseShapeOptions{.is_tcp = false, .emit_edns_opt = false});
+      shaped.has_value()) {
+    send_reply(reply_buf.first(*shaped), peer);
+  }
+}
+
+bool DnsServer::try_serve_cached_udp(std::span<const std::byte> query_wire, const DnsQuestion &question,
+                                     const IpAddr &peer_ip, const ClientContext &client_ctx,
+                                     std::shared_ptr<const RuleSnapshot> &snapshot,
+                                     std::chrono::steady_clock::time_point started_at, std::span<std::byte> reply_buf,
+                                     const SocketAddr &peer, bool &skip_cache_lookup) {
+  if (resolver_.try_resolve_cached == nullptr) {
+    return false;
+  }
+  const auto cached_res =
+      resolver_.try_resolve_cached(resolver_.ctx, question, peer_ip, reply_buf, client_ctx.upstream_group_hash);
+  if (!cached_res.has_value()) {
+    if (cached_res.error().code == ErrorCode::ResourceExhausted) {
+      skip_cache_lookup = false;
+    }
+    return false;
+  }
+
+  const CacheLookupStatus cache_status = cached_res->stale_hit ? CacheLookupStatus::StaleHit : CacheLookupStatus::Hit;
+  const std::span<const std::byte> cached_wire = reply_buf.first(cached_res->bytes_written);
+  auto blocked_resp = NXDROP_TU::find_blocked_cname(snapshot.get(), cached_wire, question, client_ctx);
+  if (!blocked_resp.has_value()) {
+    blocked_resp = NXDROP_TU::find_blocked_answer_ip(snapshot.get(), cached_wire, question, client_ctx);
+  }
+  if (blocked_resp.has_value()) {
+    NXDROP_TU::record_query_obs(config_, started_at, question, client_ctx,
+                                NXDROP_TU::QueryObsRecord{.action = MatchAction::Block,
+                                                          .cache_status = cache_status,
+                                                          .upstream_error = false,
+                                                          .has_rule_loc = true,
+                                                          .list_idx = blocked_resp->list_idx,
+                                                          .file_offset = blocked_resp->file_offset});
+    if (const auto res = build_blocked_response(query_wire, question, block_cfg_, reply_buf); res.has_value()) {
+      if (const auto shaped = shape_dns_response(reply_buf.first(*res), question, reply_buf,
+                                                 ResponseShapeOptions{.is_tcp = false, .emit_edns_opt = false});
+          shaped.has_value()) {
+        send_reply(reply_buf.first(*shaped), peer);
+      }
+    }
+    if (cached_res->needs_refresh) {
+      enqueue_background_refresh(query_wire, peer, question, client_ctx, std::move(snapshot));
+    }
+    return true;
+  }
+
+  const auto shaped = shape_dns_response(cached_wire, question, reply_buf,
+                                         ResponseShapeOptions{.is_tcp = false, .emit_edns_opt = true});
+  if (!shaped.has_value()) {
+    return false;
+  }
+  NXDROP_TU::record_query_obs(config_, started_at, question, client_ctx,
+                              NXDROP_TU::QueryObsRecord{.action = MatchAction::Allow,
+                                                        .cache_status = cache_status,
+                                                        .upstream_error = false,
+                                                        .has_rule_loc = false,
+                                                        .list_idx = 0,
+                                                        .file_offset = 0});
+  send_reply(reply_buf.first(*shaped), peer);
+  if (cached_res->needs_refresh) {
+    enqueue_background_refresh(query_wire, peer, question, client_ctx, std::move(snapshot));
+  }
+  return true;
+}
+
 void DnsServer::handle_query(std::span<const std::byte> query_wire, const SocketAddr &peer) {
   const auto started_at = std::chrono::steady_clock::now();
 
@@ -906,70 +996,16 @@ void DnsServer::handle_query(std::span<const std::byte> query_wire, const Socket
                                                             .has_rule_loc = true,
                                                             .list_idx = match.list_idx,
                                                             .file_offset = match.file_offset});
-      const auto res = NXDROP_TU::build_match_rewrite_response(query_wire, question, match, reply_buf);
-      if (res.has_value()) {
-        send_udp_synth(*res);
-      } else if (res.error().code == ErrorCode::ResourceExhausted) {
-        std::vector<std::byte> large_buf(65535);
-        if (const auto large_res = NXDROP_TU::build_match_rewrite_response(query_wire, question, match, large_buf);
-            large_res.has_value()) {
-          if (const auto shaped =
-                  shape_dns_response(std::span<const std::byte>(large_buf.data(), *large_res), question, reply_buf,
-                                     ResponseShapeOptions{.is_tcp = false, .emit_edns_opt = false});
-              shaped.has_value()) {
-            send_reply(std::span<const std::byte>(reply_buf.data(), *shaped), peer);
-          }
-        }
-      }
+      send_udp_rewrite_reply(query_wire, question, match, reply_buf, peer);
       return;
     }
   }
 
   // Fast path: serve cache hits synchronously on the worker loop with zero heap allocations.
   bool skip_cache_lookup = true;
-  if (resolver_.try_resolve_cached != nullptr) {
-    const auto cached_res =
-        resolver_.try_resolve_cached(resolver_.ctx, question, peer_ip, reply_buf, client_ctx.upstream_group_hash);
-    if (cached_res.has_value()) {
-      const CacheLookupStatus cache_status =
-          cached_res->stale_hit ? CacheLookupStatus::StaleHit : CacheLookupStatus::Hit;
-      const std::span<const std::byte> cached_wire(reply_buf.data(), cached_res->bytes_written);
-      auto blocked_resp = NXDROP_TU::find_blocked_cname(snapshot.get(), cached_wire, question, client_ctx);
-      if (!blocked_resp.has_value()) {
-        blocked_resp = NXDROP_TU::find_blocked_answer_ip(snapshot.get(), cached_wire, question, client_ctx);
-      }
-      if (blocked_resp.has_value()) {
-        NXDROP_TU::record_query_obs(config_, started_at, question, client_ctx,
-                                    NXDROP_TU::QueryObsRecord{.action = MatchAction::Block,
-                                                              .cache_status = cache_status,
-                                                              .upstream_error = false,
-                                                              .has_rule_loc = true,
-                                                              .list_idx = blocked_resp->list_idx,
-                                                              .file_offset = blocked_resp->file_offset});
-        if (const auto res = build_blocked_response(query_wire, question, block_cfg_, reply_buf); res.has_value()) {
-          send_udp_synth(*res);
-        }
-        return;
-      }
-      if (const auto shaped = shape_dns_response(cached_wire, question, reply_buf,
-                                                 ResponseShapeOptions{.is_tcp = false, .emit_edns_opt = true});
-          shaped.has_value()) {
-        NXDROP_TU::record_query_obs(config_, started_at, question, client_ctx,
-                                    NXDROP_TU::QueryObsRecord{.action = MatchAction::Allow,
-                                                              .cache_status = cache_status,
-                                                              .upstream_error = false,
-                                                              .has_rule_loc = false,
-                                                              .list_idx = 0,
-                                                              .file_offset = 0});
-        send_reply(std::span<const std::byte>(reply_buf.data(), *shaped), peer);
-        if (cached_res->needs_refresh) {
-          enqueue_background_refresh(query_wire, peer, question, client_ctx, std::move(snapshot));
-        }
-        return;
-      }
-    } else if (cached_res.error().code == ErrorCode::ResourceExhausted) {
-      skip_cache_lookup = false;
-    }
+  if (try_serve_cached_udp(query_wire, question, peer_ip, client_ctx, snapshot, started_at, reply_buf, peer,
+                           skip_cache_lookup)) {
+    return;
   }
 
   // Slow path: dispatch cache misses asynchronously so concurrent UDP queries do not serialize.

@@ -180,6 +180,14 @@ private:
                              const ClientContext &client_ctx, const std::shared_ptr<const RuleSnapshot> &snapshot,
                              std::chrono::steady_clock::time_point started_at, const Result<DnsResponse> &resp_res,
                              std::span<std::byte> response_buf, bool is_tcp) const;
+  void send_udp_rewrite_reply(std::span<const std::byte> query_wire, const DnsQuestion &question,
+                              const MatchResult &match, std::span<std::byte> reply_buf, const SocketAddr &peer);
+  [[nodiscard]] bool try_serve_cached_udp(std::span<const std::byte> query_wire, const DnsQuestion &question,
+                                          const IpAddr &peer_ip, const ClientContext &client_ctx,
+                                          std::shared_ptr<const RuleSnapshot> &snapshot,
+                                          std::chrono::steady_clock::time_point started_at,
+                                          std::span<std::byte> reply_buf, const SocketAddr &peer,
+                                          bool &skip_cache_lookup);
   void handle_query(std::span<const std::byte> query_wire, const SocketAddr &peer);
   void send_reply(std::span<const std::byte> reply_wire, const SocketAddr &peer);
 

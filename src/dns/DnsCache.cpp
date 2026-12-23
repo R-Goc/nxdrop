@@ -28,7 +28,7 @@ namespace NXDROP_TU {
   const std::uint64_t meta = (static_cast<std::uint64_t>(qtype) << 18U) | (static_cast<std::uint64_t>(qclass) << 2U) |
                              (static_cast<std::uint64_t>(dnssec_ok ? 1U : 0U) << 1U) |
                              static_cast<std::uint64_t>(checking_disabled ? 1U : 0U);
-  const std::size_t folded_meta = static_cast<std::size_t>(meta ^ (meta >> 32U));
+  const auto folded_meta = static_cast<std::size_t>(meta ^ (meta >> 32U));
   h ^= folded_meta + 0x9e3779b97f4a7c15ULL + (h << 6U) + (h >> 2U);
   if (ecs_hash != 0) {
     h ^= static_cast<std::size_t>(ecs_hash) + 0x9e3779b97f4a7c15ULL + (h << 6U) + (h >> 2U);
@@ -175,10 +175,8 @@ void DnsCache::insert(const DnsCacheKeyView &key, std::span<const std::byte> res
   }
   stored_wire.resize(*stripped_len);
 
-  if (clamped_ttl != ttl_secs) {
-    if (!rewrite_response_id_and_ttl(stored_wire, hdr.id, 0, clamped_ttl).has_value()) {
-      return;
-    }
+  if (clamped_ttl != ttl_secs && !rewrite_response_id_and_ttl(stored_wire, hdr.id, 0, clamped_ttl).has_value()) {
+    return;
   }
 
   const auto expires_at = now + std::chrono::seconds(clamped_ttl);

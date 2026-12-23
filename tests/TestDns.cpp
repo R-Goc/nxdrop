@@ -2553,7 +2553,7 @@ TEST_CASE("strip_dns_opt_records removes OPT and trailing RRs while preserving c
                                       static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(b[off + 1])));
   };
 
-  auto build_pkt = [](bool non_trailing_opt, std::uint8_t ext_rcode, std::size_t trailing_garbage) {
+  const auto build_pkt = [](bool non_trailing_opt, std::uint8_t ext_rcode, std::size_t trailing_garbage) {
     std::vector<std::byte> pkt;
     const auto flags = static_cast<std::uint16_t>(static_cast<std::uint32_t>(kDnsFlagQr) | kDnsFlagRd | kDnsFlagRa);
     NXDROP_TU::append_u16(pkt, 0x4242);
@@ -3005,6 +3005,64 @@ TEST_CASE("shape_dns_response maps non-zero extended RCODE to SERVFAIL when OPT 
   REQUIRE(parse_dns_header(std::span<const std::byte>(out.data(), *len), hdr).has_value());
   CHECK((hdr.flags & kDnsRcodeMask) == kDnsRcodeServFail);
   CHECK(hdr.arcount == 0);
+
+  auto nx_ext_resp = resp;
+  nx_ext_resp[3] = static_cast<std::byte>(std::to_integer<std::uint8_t>(nx_ext_resp[3]) | kDnsRcodeNxDomain);
+  const auto nx_len =
+      shape_dns_response(nx_ext_resp, q_no_edns, out, ResponseShapeOptions{.is_tcp = false, .emit_edns_opt = true});
+  REQUIRE(nx_len.has_value());
+  DnsHeader nx_hdr{};
+  REQUIRE(parse_dns_header(std::span<const std::byte>(out.data(), *nx_len), nx_hdr).has_value());
+  CHECK((nx_hdr.flags & kDnsRcodeMask) == kDnsRcodeServFail);
+  CHECK(nx_hdr.arcount == 0);
+}
+
+TEST_CASE("strip_dns_opt_records and shape_dns_response reject OPT outside Additional section", "[dns][edns]") {
+  std::vector<std::byte> pkt;
+  NXDROP_TU::append_u16(pkt, 0x5151);
+  NXDROP_TU::append_u16(pkt,
+                        static_cast<std::uint16_t>(static_cast<std::uint32_t>(kDnsFlagQr) | kDnsFlagRd | kDnsFlagRa));
+  NXDROP_TU::append_u16(pkt, 1);
+  NXDROP_TU::append_u16(pkt, 1);
+  NXDROP_TU::append_u16(pkt, 0);
+  NXDROP_TU::append_u16(pkt, 0);
+  NXDROP_TU::append_qname(pkt, "badopt.example");
+  NXDROP_TU::append_u16(pkt, kDnsTypeA);
+  NXDROP_TU::append_u16(pkt, kDnsClassIn);
+  pkt.push_back(std::byte{0});
+  NXDROP_TU::append_u16(pkt, kDnsTypeOpt);
+  NXDROP_TU::append_u16(pkt, 1232);
+  NXDROP_TU::append_u32(pkt, 0);
+  NXDROP_TU::append_u16(pkt, 0);
+
+  std::vector<std::byte> out(pkt.size() + 64);
+  const auto stripped = strip_dns_opt_records(pkt, out);
+  REQUIRE_FALSE(stripped.has_value());
+  CHECK(stripped.error().code == ErrorCode::InvalidArgument);
+
+  const auto q_wire = NXDROP_TU::make_query(0x5151, "badopt.example", kDnsTypeA, false);
+  DnsQuestion q{};
+  REQUIRE(parse_dns_query(q_wire, q).has_value());
+  const auto shaped = shape_dns_response(pkt, q, out, ResponseShapeOptions{.is_tcp = false, .emit_edns_opt = false});
+  REQUIRE_FALSE(shaped.has_value());
+  CHECK(shaped.error().code == ErrorCode::InvalidArgument);
+}
+
+TEST_CASE("shape_dns_response returns fitting TCP reply when no room remains for a new OPT", "[dns][edns][tcp]") {
+  const auto resp = NXDROP_TU::make_a_response(0x6161, "exact.example", 60, {1, 2, 3, 4}, false, false);
+  const auto q_edns_wire = NXDROP_TU::make_query(0x6161, "exact.example", kDnsTypeA, true, false, 1232);
+  DnsQuestion q_edns{};
+  REQUIRE(parse_dns_query(q_edns_wire, q_edns).has_value());
+
+  std::vector<std::byte> exact_buf(resp.size());
+  const auto len =
+      shape_dns_response(resp, q_edns, exact_buf, ResponseShapeOptions{.is_tcp = true, .emit_edns_opt = true});
+  REQUIRE(len.has_value());
+  CHECK(*len == resp.size());
+  DnsHeader hdr{};
+  REQUIRE(parse_dns_header(std::span<const std::byte>(exact_buf.data(), *len), hdr).has_value());
+  CHECK(hdr.arcount == 0);
+  CHECK((hdr.flags & kDnsFlagTc) == 0);
 }
 
 TEST_CASE("Oversized >4096B UDP $dnsrewrite reply truncates with TC=1 instead of dropping",
@@ -3015,7 +3073,7 @@ TEST_CASE("Oversized >4096B UDP $dnsrewrite reply truncates with TC=1 instead of
   for (int i = 0; i < 20; ++i) {
     rules += "||huge-rw.example^$dnsrewrite=NOERROR;TXT;";
     rules += std::string(240, static_cast<char>('a' + (i % 26)));
-    rules += "\n";
+    rules += '\n';
   }
   compiler.add_list(rules, 0);
   rule_store.publish(compiler.build(1));
