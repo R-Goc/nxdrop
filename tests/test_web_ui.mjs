@@ -903,6 +903,11 @@ async function testCategorizedCatalogUi() {
   ];
   let listsPayload = [
     {
+      name: 'ads-a',
+      path: 'lists/unrelated.txt',
+      url: 'https://internal.example/unrelated.txt'
+    },
+    {
       name: '',
       path: 'lists/unnamed.txt',
       url: 'https://lists.example.com/ads-a.txt'
@@ -943,7 +948,26 @@ async function testCategorizedCatalogUi() {
   assert.equal(adsCard.querySelector('.b-installed').textContent, 'Installed');
   assert.equal(adsCard.querySelector('[data-del-list]'), null, 'must omit Remove when matched list has empty name');
 
-  pills[1].click();
+  listsPayload = [
+    {
+      name: 'ads-a',
+      path: 'lists/unrelated.txt',
+      url: 'https://internal.example/unrelated.txt'
+    },
+    {
+      name: 'ads-custom-alias',
+      path: 'lists/ads-custom-alias.txt',
+      url: 'https://lists.example.com/ads-a.txt'
+    }
+  ];
+  document.getElementById('refreshBtn').click();
+  await flushPromises();
+  const adsAliasBtn = document.querySelectorAll('#catalogList .catalog-card')[2].querySelector('[data-del-list]');
+  assert.ok(adsAliasBtn, 'expected Remove button bound to exact URL match');
+  assert.equal(adsAliasBtn.dataset.delList, 'ads-custom-alias');
+
+  const refreshedPills = document.querySelectorAll('#catalogFilterBar .catalog-pill');
+  refreshedPills[1].click();
   const afterPrivacy = document.querySelectorAll('#catalogFilterBar .catalog-pill');
   assert.equal(afterPrivacy[0].getAttribute('aria-pressed'), 'false');
   assert.equal(afterPrivacy[1].getAttribute('aria-pressed'), 'true');

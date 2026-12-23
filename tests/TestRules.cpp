@@ -2,6 +2,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <atomic>
 #include <chrono>
 #include <common/BumpArena.hpp>
 #include <config/Config.hpp>
@@ -10,8 +11,11 @@
 #include <ctime>
 #include <dns/DnsMessage.hpp>
 #include <filesystem>
+#include <format>
 #include <fstream>
+#include <httplib.h>
 #include <io/SocketUtil.hpp>
+#include <iterator>
 #include <rules/BinaryFuseFilter.hpp>
 #include <rules/ClientMatcher.hpp>
 #include <rules/RuleEngine.hpp>
@@ -20,6 +24,7 @@
 #include <rules/ServiceCatalog.hpp>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -1210,6 +1215,98 @@ TEST_CASE("RuleManager validates custom rules and invokes persist callback on ad
   CHECK(persist_calls == 3);
   CHECK(store.load()->match("custom-persist.test").action == MatchAction::Allow);
   CHECK(mgr.overview().custom_rules == std::vector<std::string>{"||nas.lan^$dnsrewrite=NOERROR;A;192.168.1.10"});
+}
+
+TEST_CASE("RuleManager::add_filter_list rejects destination path owned by another configured list",
+          "[rules][lists][ownership]") {
+  const auto tmp_dir = std::filesystem::temp_directory_path() /
+                       std::format("nxdrop_path_conflict_{}", static_cast<std::uint64_t>(::getpid()));
+  std::filesystem::remove_all(tmp_dir);
+  std::filesystem::create_directories(tmp_dir / "sub");
+
+  const std::filesystem::path owned_path = tmp_dir / "hagezi-native-apple.txt";
+  const std::string local_content = "||owned-local.test^\n";
+  {
+    std::ofstream ofs(owned_path);
+    ofs << local_content;
+  }
+
+  std::atomic<int> remote_hits{0};
+  httplib::Server remote_svr;
+  remote_svr.Get("/feed.txt", [&](const httplib::Request &, httplib::Response &res) {
+    remote_hits.fetch_add(1, std::memory_order_relaxed);
+    res.set_content("||remote-overwrite.test^\n", "text/plain");
+  });
+  const int port = remote_svr.bind_to_any_port("127.0.0.1");
+  REQUIRE(port > 0);
+  std::thread svr_thread([&] { remote_svr.listen_after_bind(); });
+  struct ServerGuard {
+    httplib::Server *svr;
+    std::thread *t;
+    ServerGuard(httplib::Server *s, std::thread *thr) : svr(s), t(thr) {}
+    ServerGuard(const ServerGuard &) = delete;
+    ServerGuard &operator=(const ServerGuard &) = delete;
+    ServerGuard(ServerGuard &&) = delete;
+    ServerGuard &operator=(ServerGuard &&) = delete;
+    ~ServerGuard() {
+      svr->stop();
+      if (t->joinable()) {
+        t->join();
+      }
+    }
+  };
+  const ServerGuard guard(&remote_svr, &svr_thread);
+
+  const std::vector<FilterListConfig> initial_lists{
+      FilterListConfig{
+          .name = "local-policy",
+          .path = owned_path.string(),
+          .url = "",
+          .enabled = true,
+          .whitelist = false,
+          .clients = {},
+          .tags = {},
+      },
+  };
+  RuleStore store;
+  RuleManager mgr(initial_lists, {}, tmp_dir.string(), 0, &store, nullptr);
+  REQUIRE(mgr.reload().has_value());
+
+  const auto auto_conflict = mgr.add_filter_list(FilterListConfig{
+      .name = "hagezi-native-apple",
+      .path = "",
+      .url = std::format("http://127.0.0.1:{}/feed.txt", port),
+      .enabled = true,
+      .whitelist = false,
+      .clients = {},
+      .tags = {},
+  });
+  REQUIRE_FALSE(auto_conflict.has_value());
+  CHECK(auto_conflict.error().code == ErrorCode::InvalidArgument);
+  CHECK(auto_conflict.error().message.contains("already"));
+  CHECK(remote_hits.load(std::memory_order_relaxed) == 0);
+
+  const auto dotdot_conflict = mgr.add_filter_list(FilterListConfig{
+      .name = "other-feed",
+      .path = (tmp_dir / "sub" / ".." / "hagezi-native-apple.txt").string(),
+      .url = std::format("http://127.0.0.1:{}/feed.txt", port),
+      .enabled = true,
+      .whitelist = false,
+      .clients = {},
+      .tags = {},
+  });
+  REQUIRE_FALSE(dotdot_conflict.has_value());
+  CHECK(dotdot_conflict.error().code == ErrorCode::InvalidArgument);
+  CHECK(dotdot_conflict.error().message.contains("already"));
+  CHECK(remote_hits.load(std::memory_order_relaxed) == 0);
+
+  std::ifstream ifs(owned_path);
+  const std::string preserved((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+  CHECK(preserved == local_content);
+  CHECK(store.load()->match("owned-local.test").action == MatchAction::Block);
+  CHECK(store.load()->match("remote-overwrite.test").action == MatchAction::Allow);
+
+  std::filesystem::remove_all(tmp_dir);
 }
 
 TEST_CASE("RuleEngine escapes literal mid-pattern pipe characters in wildcard rules", "[rules][pattern]") {

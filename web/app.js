@@ -1059,10 +1059,9 @@
         : (group.items.length + (group.items.length === 1 ? ' source' : ' sources'));
       const cardsHtml = group.items.map((item) => {
         const matchedList = item.installed
-          ? (installed.find((l) => l.url && l.url === item.url) ||
-             installed.find((l) => l.name === item.id || l.name === item.name))
+          ? installed.find((l) => l.url && l.url === item.url)
           : null;
-        const removeName = matchedList ? (matchedList.name || '') : item.id;
+        const removeName = matchedList ? (matchedList.name || '') : '';
         const metaHtml = item.recommended
           ? '<div class="catalog-meta"><span class="badge b-recommended">Recommended</span></div>'
           : '';

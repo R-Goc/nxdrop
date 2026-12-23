@@ -1560,6 +1560,45 @@ TEST_CASE("AdminServer list catalog, add/remove lists, and ETag-aware check-upda
   REQUIRE(del_missing != nullptr);
   CHECK(del_missing->status == 404);
 
+  // 9. Catalog installed flag matches strictly by URL, not by name/id alone.
+  lists.push_back(nxdrop::FilterListConfig{
+      .name = "hagezi-social",
+      .path = feed_dest.path.string(),
+      .url = "https://internal.example/social.txt",
+      .enabled = true,
+      .whitelist = false,
+      .clients = {},
+      .tags = {},
+  });
+  const auto cat_name_only = cli.Get("/api/lists/catalog", auth_hdr);
+  REQUIRE(cat_name_only != nullptr);
+  CHECK(cat_name_only->status == 200);
+  const auto social_pos = cat_name_only->body.find(R"("id":"hagezi-social")");
+  REQUIRE(social_pos != std::string::npos);
+  const auto social_end = cat_name_only->body.find('}', social_pos);
+  REQUIRE(social_end != std::string::npos);
+  const std::string_view social_obj(cat_name_only->body.data() + social_pos, social_end - social_pos + 1);
+  CHECK(social_obj.contains(R"("installed":false)"));
+
+  lists.push_back(nxdrop::FilterListConfig{
+      .name = "custom-social-alias",
+      .path = feed_dest.path.string(),
+      .url = "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/social.txt",
+      .enabled = true,
+      .whitelist = false,
+      .clients = {},
+      .tags = {},
+  });
+  const auto cat_url_match = cli.Get("/api/lists/catalog", auth_hdr);
+  REQUIRE(cat_url_match != nullptr);
+  CHECK(cat_url_match->status == 200);
+  const auto social_pos2 = cat_url_match->body.find(R"("id":"hagezi-social")");
+  REQUIRE(social_pos2 != std::string::npos);
+  const auto social_end2 = cat_url_match->body.find('}', social_pos2);
+  REQUIRE(social_end2 != std::string::npos);
+  const std::string_view social_obj2(cat_url_match->body.data() + social_pos2, social_end2 - social_pos2 + 1);
+  CHECK(social_obj2.contains(R"("installed":true)"));
+
   admin.stop();
   std::filesystem::remove(feed_meta);
 }

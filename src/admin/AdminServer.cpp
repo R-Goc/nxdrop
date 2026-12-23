@@ -1215,12 +1215,8 @@ void append_domain_counts_json(std::string &out, std::span<const std::pair<std::
 
 [[nodiscard]] bool is_catalog_item_installed(const TrustedFilterList &item,
                                              std::span<const FilterListConfig> lists) noexcept {
-  return std::ranges::any_of(lists, [&](const FilterListConfig &fl) noexcept {
-    if (!fl.url.empty() && fl.url == item.url) {
-      return true;
-    }
-    return !fl.name.empty() && (fl.name == item.id || fl.name == item.name);
-  });
+  return std::ranges::any_of(
+      lists, [&](const FilterListConfig &fl) noexcept { return !fl.url.empty() && fl.url == item.url; });
 }
 
 } // namespace NXDROP_TU
