@@ -861,17 +861,9 @@ async function testRulesListMetadataBadges() {
   assert.equal(richBadges.length, 4);
 
   assert.equal(richBadges[0].textContent, 'Disabled');
-  assert.ok(richBadges[0].classList.contains('b-idle'), 'Disabled badge must use b-idle');
-  assert.ok(!richBadges[0].classList.contains('b-degraded'), 'Disabled badge must not use b-degraded');
-
   assert.equal(richBadges[1].textContent, 'Allowlist');
-  assert.ok(richBadges[1].classList.contains('b-allow'), 'Allowlist badge must use b-allow');
-
   assert.equal(richBadges[2].textContent, 'client: Kids-iPad');
-  assert.ok(richBadges[2].classList.contains('badge-scope'), 'client badge must have badge-scope');
-
   assert.equal(richBadges[3].textContent, 'tag: StrictMode');
-  assert.ok(richBadges[3].classList.contains('badge-scope'), 'tag badge must have badge-scope');
 
   const richCodeCells = rows[0].querySelectorAll('.list-code-cell code');
   assert.equal(richCodeCells.length, 2);

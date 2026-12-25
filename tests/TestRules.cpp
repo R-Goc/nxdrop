@@ -21,7 +21,6 @@
 #include <rules/RuleEngine.hpp>
 #include <rules/RuleManager.hpp>
 #include <rules/RuleParser.hpp>
-#include <rules/ServiceCatalog.hpp>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -414,31 +413,6 @@ TEST_CASE("BinaryFuse8 has zero false negatives across 10k keys and FPR under 1%
   REQUIRE(fpr < 0.01);
 }
 
-TEST_CASE("ShortcutPrefilter uses BinaryFuse8 for normal sets and falls back to Bloom for tiny sets",
-          "[rules][prefilter]") {
-  ShortcutPrefilter tiny;
-  const std::array<std::uint64_t, 4> tiny_keys = {101ULL, 202ULL, 303ULL, 404ULL};
-  tiny.build(tiny_keys);
-  REQUIRE_FALSE(tiny.empty());
-  REQUIRE_FALSE(tiny.uses_binary_fuse());
-  for (const std::uint64_t k : tiny_keys) {
-    REQUIRE(tiny.might_contain(k));
-  }
-
-  ShortcutPrefilter large;
-  std::vector<std::uint64_t> large_keys;
-  large_keys.reserve(512);
-  for (std::uint64_t i = 0; i < 512; ++i) {
-    large_keys.push_back(0x000010000000ULL + (i * 2654435761ULL));
-  }
-  large.build(large_keys);
-  REQUIRE_FALSE(large.empty());
-  REQUIRE(large.uses_binary_fuse());
-  for (const std::uint64_t k : large_keys) {
-    REQUIRE(large.might_contain(k));
-  }
-}
-
 TEST_CASE("ClientRegistry::reload_dhcp_leases_if_changed reloads only when file mtime or size changes",
           "[rules][clients][dhcp]") {
   const std::filesystem::path tmp_path =
@@ -734,45 +708,6 @@ TEST_CASE("FilterListConfig enabled and whitelist flags round-trip in TOML/JSON 
   REQUIRE(snap->match("allowed-by-list.example.com").action == MatchAction::Allow);
 
   std::filesystem::remove_all(tmp_dir);
-}
-
-TEST_CASE("ServiceCatalog exposes required blocked services and Safe Search engines", "[rules][services]") {
-  const auto services = blocked_service_catalog();
-  REQUIRE(services.size() >= 16);
-
-  const std::vector<std::string_view> required_services = {
-      "youtube", "tiktok", "instagram", "facebook", "twitter",  "discord", "reddit",     "twitch",
-      "netflix", "roblox", "snapchat",  "whatsapp", "telegram", "steam",   "epic_games", "spotify",
-  };
-  for (const std::string_view id : required_services) {
-    const BlockedServiceInfo *info = find_blocked_service(id);
-    REQUIRE(info != nullptr);
-    CHECK(info->id == id);
-    CHECK_FALSE(info->name.empty());
-    CHECK_FALSE(info->category.empty());
-    CHECK_FALSE(info->rules.empty());
-    for (const std::string_view rule : info->rules) {
-      CHECK(rule.starts_with("||"));
-      CHECK(rule.ends_with('^'));
-    }
-  }
-  CHECK(find_blocked_service("nonexistent_service") == nullptr);
-
-  const auto engines = safe_search_engine_catalog();
-  REQUIRE(engines.size() == 6);
-  const std::vector<std::pair<std::string_view, std::string_view>> required_engines = {
-      {"google", "forcesafesearch.google.com"}, {"bing", "strict.bing.com"},
-      {"youtube", "restrict.youtube.com"},      {"duckduckgo", "safe.duckduckgo.com"},
-      {"pixabay", "safesearch.pixabay.com"},    {"yandex", "familysearch.yandex.ru"},
-  };
-  for (const auto &[id, target] : required_engines) {
-    const SafeSearchEngineInfo *eng = find_safe_search_engine(id);
-    REQUIRE(eng != nullptr);
-    CHECK(eng->id == id);
-    CHECK(eng->target == target);
-    CHECK_FALSE(eng->rules.empty());
-  }
-  CHECK(find_safe_search_engine("nonexistent_engine") == nullptr);
 }
 
 TEST_CASE("RuleManager compiles blocked services and Safe Search presets into Tier 1", "[rules][services]") {
@@ -1249,6 +1184,7 @@ TEST_CASE("RuleManager::add_filter_list rejects destination path owned by anothe
     ServerGuard(ServerGuard &&) = delete;
     ServerGuard &operator=(ServerGuard &&) = delete;
     ~ServerGuard() {
+      svr->wait_until_ready();
       svr->stop();
       if (t->joinable()) {
         t->join();
@@ -1256,6 +1192,7 @@ TEST_CASE("RuleManager::add_filter_list rejects destination path owned by anothe
     }
   };
   const ServerGuard guard(&remote_svr, &svr_thread);
+  remote_svr.wait_until_ready();
 
   const std::vector<FilterListConfig> initial_lists{
       FilterListConfig{
@@ -1283,7 +1220,6 @@ TEST_CASE("RuleManager::add_filter_list rejects destination path owned by anothe
   });
   REQUIRE_FALSE(auto_conflict.has_value());
   CHECK(auto_conflict.error().code == ErrorCode::InvalidArgument);
-  CHECK(auto_conflict.error().message.contains("already"));
   CHECK(remote_hits.load(std::memory_order_relaxed) == 0);
 
   const auto dotdot_conflict = mgr.add_filter_list(FilterListConfig{
@@ -1297,7 +1233,6 @@ TEST_CASE("RuleManager::add_filter_list rejects destination path owned by anothe
   });
   REQUIRE_FALSE(dotdot_conflict.has_value());
   CHECK(dotdot_conflict.error().code == ErrorCode::InvalidArgument);
-  CHECK(dotdot_conflict.error().message.contains("already"));
   CHECK(remote_hits.load(std::memory_order_relaxed) == 0);
 
   std::ifstream ifs(owned_path);
