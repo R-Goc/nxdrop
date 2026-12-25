@@ -14,6 +14,7 @@
 #include <filesystem>
 #include <format>
 #include <httplib.h>
+#include <mutex>
 #include <netinet/in.h>
 #include <string>
 #include <string_view>
@@ -882,6 +883,8 @@ TEST_CASE("Full end-to-end SelfUpdater with SupervisorClient and AdminServer", "
   SupervisorClient client = std::move(*client_res);
   const int peer_fd = fds[0];
 
+  std::mutex mock_mu;
+  bool mock_parse_error = false;
   bool saw_healthy = false;
   bool saw_apply = false;
   bool saw_rollback = false;
@@ -900,42 +903,49 @@ TEST_CASE("Full end-to-end SelfUpdater with SupervisorClient and AdminServer", "
       }
       const auto req =
           supervisor_detail::parse_supervisor_request(std::string_view(buf.data(), static_cast<std::size_t>(n)));
-      REQUIRE(req.has_value());
-      SupervisorResponse resp{};
-      switch (req->cmd) {
-      case SupervisorCommand::BootInfo:
-        resp.ok = true;
-        resp.payload = supervisor_detail::format_boot_info_payload(SupervisorBootInfo{
-            .rollback_available = rollback_avail,
-            .rollback_version = rollback_ver,
-            .last_rollback_reason = "Automatic rollback: prior test crash",
-            .staging_dir = staging_dir.string(),
-            .update_bin_dir = bin_dir.string(),
-            .apply_disabled_reason = {},
-        });
-        break;
-      case SupervisorCommand::Healthy:
-        saw_healthy = true;
-        resp.ok = true;
-        break;
-      case SupervisorCommand::Apply: {
-        saw_apply = true;
-        staged_name = req->arg1;
-        staged_version = req->arg2;
-        struct stat st{};
-        const std::string p = (staging_dir / staged_name).string();
-        if (::lstat(p.c_str(), &st) == 0) {
-          staged_mode = st.st_mode & 0777U;
-        }
-        rollback_avail = true;
-        rollback_ver = "0.1.2";
-        resp.ok = true;
+      if (!req.has_value()) {
+        const std::scoped_lock lk(mock_mu);
+        mock_parse_error = true;
         break;
       }
-      case SupervisorCommand::Rollback:
-        saw_rollback = true;
-        resp.ok = true;
-        break;
+      SupervisorResponse resp{};
+      {
+        const std::scoped_lock lk(mock_mu);
+        switch (req->cmd) {
+        case SupervisorCommand::BootInfo:
+          resp.ok = true;
+          resp.payload = supervisor_detail::format_boot_info_payload(SupervisorBootInfo{
+              .rollback_available = rollback_avail,
+              .rollback_version = rollback_ver,
+              .last_rollback_reason = "Automatic rollback: prior test crash",
+              .staging_dir = staging_dir.string(),
+              .update_bin_dir = bin_dir.string(),
+              .apply_disabled_reason = {},
+          });
+          break;
+        case SupervisorCommand::Healthy:
+          saw_healthy = true;
+          resp.ok = true;
+          break;
+        case SupervisorCommand::Apply: {
+          saw_apply = true;
+          staged_name = req->arg1;
+          staged_version = req->arg2;
+          struct stat st{};
+          const std::string p = (staging_dir / staged_name).string();
+          if (::lstat(p.c_str(), &st) == 0) {
+            staged_mode = st.st_mode & 0777U;
+          }
+          rollback_avail = true;
+          rollback_ver = "0.1.2";
+          resp.ok = true;
+          break;
+        }
+        case SupervisorCommand::Rollback:
+          saw_rollback = true;
+          resp.ok = true;
+          break;
+        }
       }
       const std::string out = supervisor_detail::format_supervisor_response(resp);
       (void)::send(peer_fd, out.data(), out.size(), MSG_NOSIGNAL);
@@ -964,11 +974,14 @@ TEST_CASE("Full end-to-end SelfUpdater with SupervisorClient and AdminServer", "
     REQUIRE(NXDROP_TU::wait_until_terminal(updater));
     updater.stop();
     CHECK(updater.status().state == UpdateState::Restarting);
-    CHECK(saw_healthy);
-    CHECK(saw_apply);
-    CHECK(staged_mode == 0600U);
-    CHECK(staged_version == "0.2.0");
-    CHECK(supervisor_detail::is_safe_staged_filename(staged_name));
+    {
+      const std::scoped_lock lk(mock_mu);
+      CHECK(saw_healthy);
+      CHECK(saw_apply);
+      CHECK(staged_mode == 0600U);
+      CHECK(staged_version == "0.2.0");
+      CHECK(supervisor_detail::is_safe_staged_filename(staged_name));
+    }
     CHECK(restart_target == (bin_dir / "nxdrop").string());
   }
 
@@ -992,7 +1005,7 @@ TEST_CASE("Full end-to-end SelfUpdater with SupervisorClient and AdminServer", "
     // Even when allow_self_update=false, supervised boot info metadata stays populated.
     UpdatesConfig disabled_cfg{};
     disabled_cfg.allow_self_update = false;
-    SelfUpdater disabled_updater(disabled_cfg, config_path, {}, hooks, &client);
+    const SelfUpdater disabled_updater(disabled_cfg, config_path, {}, hooks, &client);
     const auto dst = disabled_updater.status();
     CHECK(dst.install_mode == InstallMode::CheckOnly);
     CHECK(dst.rollback_available);
@@ -1006,7 +1019,10 @@ TEST_CASE("Full end-to-end SelfUpdater with SupervisorClient and AdminServer", "
     REQUIRE(NXDROP_TU::wait_until_terminal(updater));
     updater.stop();
     CHECK(updater.status().state == UpdateState::Restarting);
-    CHECK(saw_rollback);
+    {
+      const std::scoped_lock lk(mock_mu);
+      CHECK(saw_rollback);
+    }
     CHECK(rb_exec_path == (bin_dir / "nxdrop").string());
   }
 
@@ -1061,6 +1077,7 @@ TEST_CASE("Full end-to-end SelfUpdater with SupervisorClient and AdminServer", "
 
   ::shutdown(peer_fd, SHUT_RDWR);
   mock_sup.join();
+  CHECK_FALSE(mock_parse_error);
   ::close(peer_fd);
   svr.stop();
   server_thread.join();

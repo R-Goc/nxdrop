@@ -2183,7 +2183,25 @@ std::string make_unique_tmp_path(const std::string &base, std::string_view tag) 
 }
 
 Status copy_file_atomic(const std::string &src_path, const std::string &dst_path, std::uint32_t mode) {
-  const NXDROP_TU::UniqueFd src(::open(src_path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
+  if (!is_safe_abs_path(src_path) || !is_safe_abs_path(dst_path) || src_path.contains("..") ||
+      dst_path.contains("..")) {
+    return std::unexpected(
+        Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "binary copy path is invalid"});
+  }
+  std::error_code ec;
+  const std::filesystem::file_status src_st = std::filesystem::symlink_status(src_path, ec);
+  if (ec || !std::filesystem::is_regular_file(src_st)) {
+    return std::unexpected(Error{.code = ErrorCode::IoError,
+                                 .sys_errno = ec ? ec.value() : ELOOP,
+                                 .message = "source binary is missing or not a regular file"});
+  }
+  const std::filesystem::path canon_src = std::filesystem::canonical(src_path, ec);
+  if (ec || canon_src.empty() || !is_safe_abs_path(canon_src.string())) {
+    return std::unexpected(
+        Error{.code = ErrorCode::IoError, .sys_errno = ec.value(), .message = "failed to resolve source binary"});
+  }
+  const std::string resolved_src = canon_src.string();
+  const NXDROP_TU::UniqueFd src(::open(resolved_src.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
   if (src.fd < 0) {
     return std::unexpected(
         Error{.code = ErrorCode::IoError, .sys_errno = errno, .message = "failed to open source binary for backup"});

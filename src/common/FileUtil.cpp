@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <fcntl.h>
 #include <filesystem>
+#include <ranges>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
@@ -61,6 +62,58 @@ void strip_trailing_separators(std::filesystem::path &path) {
   }
 }
 
+[[nodiscard]] Status expand_symlink_step(std::filesystem::path &cur, std::vector<std::filesystem::path> &tail,
+                                         int &symlink_hops) {
+  constexpr int kMaxSymlinkHops = 40;
+  if (++symlink_hops > kMaxSymlinkHops) {
+    return std::unexpected(
+        Error{.code = ErrorCode::InvalidArgument, .sys_errno = ELOOP, .message = "too many symlink levels"});
+  }
+  std::error_code ec;
+  std::filesystem::path target = std::filesystem::read_symlink(cur, ec);
+  if (ec) {
+    return std::unexpected(
+        Error{.code = ErrorCode::IoError, .sys_errno = ec.value(), .message = "failed to read symlink"});
+  }
+  cur = target.is_absolute() ? std::move(target) : (cur.parent_path() / target);
+  strip_trailing_separators(cur);
+  for (const auto &seg : tail | std::views::reverse) {
+    cur /= seg;
+  }
+  tail.clear();
+  strip_trailing_separators(cur);
+  return {};
+}
+
+[[nodiscard]] Result<std::filesystem::path> canonicalize_with_tail(const std::filesystem::path &cur,
+                                                                   const std::vector<std::filesystem::path> &tail) {
+  std::error_code ec;
+  std::filesystem::path resolved = std::filesystem::canonical(cur, ec);
+  if (ec) {
+    return std::unexpected(
+        Error{.code = ErrorCode::IoError, .sys_errno = ec.value(), .message = "failed to canonicalize path"});
+  }
+  strip_trailing_separators(resolved);
+
+  std::int64_t depth = 0;
+  for (const auto &seg : tail | std::views::reverse) {
+    if (seg == "..") {
+      if (depth == 0) {
+        return std::unexpected(
+            Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "path escapes existing directory"});
+      }
+      --depth;
+    } else if (!seg.empty() && seg != ".") {
+      ++depth;
+    }
+    resolved /= seg;
+  }
+
+  std::filesystem::path normalized = resolved.lexically_normal();
+  strip_trailing_separators(normalized);
+  return normalized;
+}
+
 [[nodiscard]] Result<std::filesystem::path> resolve_path_for_containment(std::string_view raw) {
   std::error_code ec;
   std::filesystem::path cur = std::filesystem::absolute(std::filesystem::path(raw), ec);
@@ -70,7 +123,6 @@ void strip_trailing_separators(std::filesystem::path &path) {
   }
   strip_trailing_separators(cur);
 
-  constexpr int kMaxSymlinkHops = 40;
   int symlink_hops = 0;
   std::vector<std::filesystem::path> tail;
 
@@ -79,51 +131,12 @@ void strip_trailing_separators(std::filesystem::path &path) {
     const std::filesystem::file_status st = std::filesystem::symlink_status(cur, ec);
     if (!ec) {
       if (std::filesystem::is_symlink(st)) {
-        if (++symlink_hops > kMaxSymlinkHops) {
-          return std::unexpected(
-              Error{.code = ErrorCode::InvalidArgument, .sys_errno = ELOOP, .message = "too many symlink levels"});
+        if (const auto step = expand_symlink_step(cur, tail, symlink_hops); !step) {
+          return std::unexpected(step.error());
         }
-        ec.clear();
-        std::filesystem::path target = std::filesystem::read_symlink(cur, ec);
-        if (ec) {
-          return std::unexpected(
-              Error{.code = ErrorCode::IoError, .sys_errno = ec.value(), .message = "failed to read symlink"});
-        }
-        cur = target.is_absolute() ? std::move(target) : (cur.parent_path() / target);
-        strip_trailing_separators(cur);
-        for (auto it = tail.rbegin(); it != tail.rend(); ++it) {
-          cur /= *it;
-        }
-        tail.clear();
-        strip_trailing_separators(cur);
         continue;
       }
-
-      ec.clear();
-      std::filesystem::path resolved = std::filesystem::canonical(cur, ec);
-      if (ec) {
-        return std::unexpected(
-            Error{.code = ErrorCode::IoError, .sys_errno = ec.value(), .message = "failed to canonicalize path"});
-      }
-      strip_trailing_separators(resolved);
-
-      std::int64_t depth = 0;
-      for (auto it = tail.rbegin(); it != tail.rend(); ++it) {
-        if (*it == "..") {
-          if (depth == 0) {
-            return std::unexpected(Error{
-                .code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "path escapes existing directory"});
-          }
-          --depth;
-        } else if (!it->empty() && *it != ".") {
-          ++depth;
-        }
-        resolved /= *it;
-      }
-
-      std::filesystem::path normalized = resolved.lexically_normal();
-      strip_trailing_separators(normalized);
-      return normalized;
+      return canonicalize_with_tail(cur, tail);
     }
 
     if (ec != std::errc::no_such_file_or_directory) {
@@ -263,8 +276,7 @@ Status write_file_atomic(std::string_view path, std::string_view data, std::uint
 }
 
 Result<bool> is_path_within_directory(std::string_view candidate_path, std::string_view base_dir) {
-  if (candidate_path.empty() || base_dir.empty() || candidate_path.find('\0') != std::string_view::npos ||
-      base_dir.find('\0') != std::string_view::npos) {
+  if (candidate_path.empty() || base_dir.empty() || candidate_path.contains('\0') || base_dir.contains('\0')) {
     return std::unexpected(
         Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "path and base_dir must not be empty"});
   }

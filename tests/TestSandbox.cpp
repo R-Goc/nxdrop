@@ -836,7 +836,23 @@ TEST_CASE("daemon bind-then-sandbox keeps single thread and serves HTTP and DNS 
   REQUIRE(run_forked_pod(res, &run_daemon_integration_child, &ctx));
 
   REQUIRE(res.setup_ok);
-  CHECK(res.threads_before_sandbox == 1);
+#if defined(__SANITIZE_THREAD__)
+  constexpr bool kUnderTsan = true;
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+  constexpr bool kUnderTsan = true;
+#else
+  constexpr bool kUnderTsan = false;
+#endif
+#else
+  constexpr bool kUnderTsan = false;
+#endif
+  if constexpr (kUnderTsan) {
+    // ThreadSanitizer spawns its own background runtime thread before main().
+    CHECK(res.threads_before_sandbox >= 1);
+  } else {
+    CHECK(res.threads_before_sandbox == 1);
+  }
   REQUIRE(res.apply_ok);
   CHECK(res.http_status == 200);
   CHECK(res.dns_blocked_ok);

@@ -163,16 +163,22 @@ void reset_child_signals() noexcept {
 [[nodiscard]] SupervisorOptions resolve_effective_options(const SupervisorOptions &opts) {
   SupervisorOptions out = opts;
   if (out.image_bin_path.empty()) {
-    out.image_bin_path = read_env_nonempty("NXDROP_IMAGE_BIN");
-    if (out.image_bin_path.empty()) {
+    const std::string env_image = read_env_nonempty("NXDROP_IMAGE_BIN");
+    if (!env_image.empty()) {
+      if (update_detail::is_safe_abs_path(env_image)) {
+        out.image_bin_path = env_image;
+      }
+    } else {
       out.image_bin_path = update_detail::read_self_exe_path();
     }
   }
   if (!out.image_bin_path.empty()) {
     std::error_code ec;
     const std::filesystem::path resolved = std::filesystem::canonical(out.image_bin_path, ec);
-    if (!ec && !resolved.empty()) {
+    if (!ec && !resolved.empty() && update_detail::is_safe_abs_path(resolved.string())) {
       out.image_bin_path = resolved.string();
+    } else {
+      out.image_bin_path.clear();
     }
   }
   if (out.update_bin_dir.empty()) {
@@ -1206,8 +1212,8 @@ struct ChildWaitResult {
 
 int run_supervisor(const SupervisorOptions &opts) {
   const SupervisorOptions eff = NXDROP_TU::resolve_effective_options(opts);
-  if (eff.image_bin_path.empty()) {
-    std::println(stderr, "nxdrop supervisor: unable to determine executable path");
+  if (!update_detail::is_safe_abs_path(eff.image_bin_path)) {
+    std::println(stderr, "nxdrop supervisor: unable to determine safe executable path");
     return 1;
   }
   if (!update_detail::is_safe_abs_path(eff.update_bin_dir) || !update_detail::is_safe_abs_path(eff.staging_dir)) {
