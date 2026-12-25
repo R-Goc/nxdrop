@@ -76,6 +76,7 @@ add_library(nxdrop_core STATIC
     transport/QuicTransport.cpp
     transport/UpstreamEndpoint.cpp
     update/SelfUpdater.cpp
+    update/Supervisor.cpp
 )
 
 target_include_directories(nxdrop_core PUBLIC

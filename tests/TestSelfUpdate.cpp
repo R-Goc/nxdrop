@@ -17,11 +17,13 @@
 #include <netinet/in.h>
 #include <string>
 #include <string_view>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
 #include <update/SelfUpdater.hpp>
+#include <update/Supervisor.hpp>
 #include <vector>
 #include <zstd.h>
 
@@ -484,14 +486,351 @@ TEST_CASE("Install target resolution and kill switches", "[update][install]") {
   CHECK(inplace.prev_path == fake_exe + ".prev");
 }
 
-TEST_CASE("Full end-to-end self-update, execv restart, and manual rollback", "[update][integration]") {
-  const NXDROP_TU::TempDirGuard tmp("nxdrop_upd_e2e");
-  const std::string bin_dir = (tmp.path / "bin").string();
+TEST_CASE("Unsupervised SelfUpdater stays in check_only mode", "[update][supervisor]") {
+  const NXDROP_TU::TempDirGuard tmp("nxdrop_upd_unsup");
+  SelfUpdateTestHooks hooks{};
+  hooks.current_version_override = "0.1.2";
+  hooks.target_override = "linux-x86_64";
+  hooks.bin_dir_override = tmp.path.string();
+  hooks.disable_env_override = false;
+
+  SelfUpdater updater(UpdatesConfig{}, {}, {}, hooks, nullptr);
+  const auto snap = updater.status();
+  CHECK(snap.install_mode == InstallMode::CheckOnly);
+  CHECK_FALSE(snap.apply_supported);
+  CHECK(snap.apply_disabled_reason == "start with --supervise to enable self-updates");
+
+  const auto rb = updater.rollback_async();
+  CHECK(rb.outcome == UpdateActionResult::Outcome::Rejected);
+  CHECK(rb.error == "start with --supervise to enable self-updates");
+}
+
+TEST_CASE("Supervisor filename validation and wire protocol", "[update][supervisor]") {
+  CHECK(supervisor_detail::is_safe_staged_filename("nxdrop.123.4"));
+  CHECK(supervisor_detail::is_safe_staged_filename("nxdrop_v0.2.0-rc.1"));
+  CHECK_FALSE(supervisor_detail::is_safe_staged_filename(""));
+  CHECK_FALSE(supervisor_detail::is_safe_staged_filename("."));
+  CHECK_FALSE(supervisor_detail::is_safe_staged_filename(".."));
+  CHECK_FALSE(supervisor_detail::is_safe_staged_filename("../evil"));
+  CHECK_FALSE(supervisor_detail::is_safe_staged_filename("sub/nxdrop"));
+  CHECK_FALSE(supervisor_detail::is_safe_staged_filename("bad name"));
+  CHECK_FALSE(supervisor_detail::is_safe_staged_filename(std::string_view("a\0b", 3)));
+  CHECK_FALSE(supervisor_detail::is_safe_staged_filename(std::string(kMaxStagedFilenameBytes + 1U, 'a')));
+
+  // Request round-trips
+  const auto req_boot = supervisor_detail::parse_supervisor_request(supervisor_detail::format_supervisor_request(
+      SupervisorRequest{.cmd = SupervisorCommand::BootInfo, .arg1 = {}, .arg2 = {}}));
+  REQUIRE(req_boot.has_value());
+  CHECK(req_boot->cmd == SupervisorCommand::BootInfo);
+
+  const auto req_healthy = supervisor_detail::parse_supervisor_request(supervisor_detail::format_supervisor_request(
+      SupervisorRequest{.cmd = SupervisorCommand::Healthy, .arg1 = {}, .arg2 = {}}));
+  REQUIRE(req_healthy.has_value());
+  CHECK(req_healthy->cmd == SupervisorCommand::Healthy);
+
+  const auto req_rb = supervisor_detail::parse_supervisor_request(supervisor_detail::format_supervisor_request(
+      SupervisorRequest{.cmd = SupervisorCommand::Rollback, .arg1 = {}, .arg2 = {}}));
+  REQUIRE(req_rb.has_value());
+  CHECK(req_rb->cmd == SupervisorCommand::Rollback);
+
+  const auto req_apply = supervisor_detail::parse_supervisor_request(supervisor_detail::format_supervisor_request(
+      SupervisorRequest{.cmd = SupervisorCommand::Apply, .arg1 = "nxdrop.42.0", .arg2 = "0.2.0"}));
+  REQUIRE(req_apply.has_value());
+  CHECK(req_apply->cmd == SupervisorCommand::Apply);
+  CHECK(req_apply->arg1 == "nxdrop.42.0");
+  CHECK(req_apply->arg2 == "0.2.0");
+
+  // Reject malformed / oversized / control-char requests
+  CHECK_FALSE(supervisor_detail::parse_supervisor_request("").has_value());
+  CHECK_FALSE(supervisor_detail::parse_supervisor_request("UNKNOWN").has_value());
+  CHECK_FALSE(supervisor_detail::parse_supervisor_request("BOOT_INFO\nextra").has_value());
+  CHECK_FALSE(supervisor_detail::parse_supervisor_request("APPLY\nonly_one_arg").has_value());
+  CHECK_FALSE(supervisor_detail::parse_supervisor_request("APPLY\na\nb\nc").has_value());
+  CHECK_FALSE(supervisor_detail::parse_supervisor_request("APPLY\n\n0.2.0").has_value());
+  CHECK_FALSE(supervisor_detail::parse_supervisor_request("APPLY\na\n0.2.0\r").has_value());
+  CHECK_FALSE(supervisor_detail::parse_supervisor_request(std::string_view("BOOT_INFO\0", 10)).has_value());
+  CHECK_FALSE(supervisor_detail::parse_supervisor_request(std::string(kMaxSupervisorWireBytes + 1U, 'A')).has_value());
+
+  // Response & boot info round-trips
+  const SupervisorBootInfo bi{
+      .rollback_available = true,
+      .rollback_version = "0.1.2",
+      .last_rollback_reason = "Automatic rollback: test",
+      .staging_dir = "/var/lib/nxdrop/staging",
+      .update_bin_dir = "/var/lib/nxdrop/bin",
+  };
+  const std::string bi_payload = supervisor_detail::format_boot_info_payload(bi);
+  const auto resp_ok = supervisor_detail::parse_supervisor_response(supervisor_detail::format_supervisor_response(
+      SupervisorResponse{.ok = true, .payload = bi_payload, .error = {}}));
+  REQUIRE(resp_ok.has_value());
+  CHECK(resp_ok->ok);
+  const auto parsed_bi = supervisor_detail::parse_boot_info_payload(resp_ok->payload);
+  REQUIRE(parsed_bi.has_value());
+  CHECK(parsed_bi->rollback_available);
+  CHECK(parsed_bi->rollback_version == "0.1.2");
+  CHECK(parsed_bi->last_rollback_reason == "Automatic rollback: test");
+  CHECK(parsed_bi->staging_dir == "/var/lib/nxdrop/staging");
+  CHECK(parsed_bi->update_bin_dir == "/var/lib/nxdrop/bin");
+
+  const auto resp_err = supervisor_detail::parse_supervisor_response(supervisor_detail::format_supervisor_response(
+      SupervisorResponse{.ok = false, .payload = {}, .error = "bad file\nline2"}));
+  REQUIRE(resp_err.has_value());
+  CHECK_FALSE(resp_err->ok);
+  CHECK(resp_err->error == "bad file line2");
+
+  // Long rollback reason is clamped to fit kMaxSupervisorWireBytes
+  SupervisorBootInfo long_bi = bi;
+  long_bi.last_rollback_reason = std::string(1024U, 'x');
+  const std::string long_wire = supervisor_detail::format_supervisor_response(
+      SupervisorResponse{.ok = true, .payload = supervisor_detail::format_boot_info_payload(long_bi), .error = {}});
+  CHECK(long_wire.size() <= kMaxSupervisorWireBytes);
+  CHECK(supervisor_detail::parse_supervisor_response(long_wire).has_value());
+}
+
+TEST_CASE("Supervisor binary selection and crash recovery", "[update][supervisor]") {
+  const NXDROP_TU::TempDirGuard tmp("nxdrop_sup_sel");
+  const auto make_fake_bin = [](const std::filesystem::path &path, std::string_view ver) {
+    const std::string script = std::format("#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"nxdrop {}\"; exit "
+                                           "0; fi\nexit 0\n",
+                                           ver);
+    REQUIRE(write_file_atomic(path.string(), script, 0755U).has_value());
+  };
+  const auto make_opts = [&](const std::filesystem::path &case_dir) {
+    std::filesystem::create_directories(case_dir / "bin");
+    std::filesystem::create_directories(case_dir / "staging");
+    return SupervisorOptions{
+        .image_bin_path = (case_dir / "image_nxdrop").string(),
+        .update_bin_dir = (case_dir / "bin").string(),
+        .staging_dir = (case_dir / "staging").string(),
+        .config_path = {},
+        .worker_args = {},
+    };
+  };
+
+  // 1. Fresh boot chooses image binary.
+  {
+    const auto dir = tmp.path / "fresh";
+    const auto opts = make_opts(dir);
+    make_fake_bin(opts.image_bin_path, "0.1.2");
+    const auto sel = supervisor_detail::recover_and_select_binary(opts, "0.1.2");
+    REQUIRE(sel.has_value());
+    CHECK(sel->exec_path == opts.image_bin_path);
+    CHECK_FALSE(sel->using_managed_binary);
+    CHECK_FALSE(sel->recovered_from_crash);
+    CHECK_FALSE(sel->boot_info.rollback_available);
+  }
+
+  // 2. Equal managed binary is selected over image binary.
+  {
+    const auto dir = tmp.path / "equal";
+    const auto opts = make_opts(dir);
+    make_fake_bin(opts.image_bin_path, "0.1.2");
+    make_fake_bin(dir / "bin" / "nxdrop", "0.1.2");
+    const auto sel = supervisor_detail::recover_and_select_binary(opts, "0.1.2");
+    REQUIRE(sel.has_value());
+    CHECK(sel->exec_path == (dir / "bin" / "nxdrop").string());
+    CHECK(sel->using_managed_binary);
+  }
+
+  // 3. Newer managed binary is selected over image binary.
+  {
+    const auto dir = tmp.path / "newer";
+    const auto opts = make_opts(dir);
+    make_fake_bin(opts.image_bin_path, "0.1.2");
+    make_fake_bin(dir / "bin" / "nxdrop", "0.2.0");
+    make_fake_bin(dir / "bin" / "nxdrop.prev", "0.1.2");
+    const auto sel = supervisor_detail::recover_and_select_binary(opts, "0.1.2");
+    REQUIRE(sel.has_value());
+    CHECK(sel->exec_path == (dir / "bin" / "nxdrop").string());
+    CHECK(sel->using_managed_binary);
+    CHECK(sel->boot_info.rollback_available);
+    CHECK(sel->boot_info.rollback_version == "0.1.2");
+  }
+
+  // 4. Newer image binary supersedes older managed binary and cleans stale artifacts.
+  {
+    const auto dir = tmp.path / "img_newer";
+    const auto opts = make_opts(dir);
+    make_fake_bin(opts.image_bin_path, "0.3.0");
+    make_fake_bin(dir / "bin" / "nxdrop", "0.2.0");
+    make_fake_bin(dir / "bin" / "nxdrop.prev", "0.1.2");
+    const auto sel = supervisor_detail::recover_and_select_binary(opts, "0.3.0");
+    REQUIRE(sel.has_value());
+    CHECK(sel->exec_path == opts.image_bin_path);
+    CHECK_FALSE(sel->using_managed_binary);
+    CHECK_FALSE(std::filesystem::exists(dir / "bin" / "nxdrop"));
+    CHECK_FALSE(std::filesystem::exists(dir / "bin" / "nxdrop.prev"));
+  }
+
+  // 5. Crash recovery with pending_update + nxdrop.prev restores nxdrop.prev.
+  {
+    const auto dir = tmp.path / "rec_prev";
+    const auto opts = make_opts(dir);
+    make_fake_bin(opts.image_bin_path, "0.1.2");
+    make_fake_bin(dir / "bin" / "nxdrop", "0.2.0");
+    make_fake_bin(dir / "bin" / "nxdrop.prev", "0.1.5");
+    REQUIRE(write_file_atomic((dir / "bin" / "pending_update").string(), "0.1.5 -> 0.2.0\n", 0644U).has_value());
+    const auto sel = supervisor_detail::recover_and_select_binary(opts, "0.1.2");
+    REQUIRE(sel.has_value());
+    CHECK(sel->recovered_from_crash);
+    CHECK(sel->exec_path == (dir / "bin" / "nxdrop").string());
+    CHECK(sel->using_managed_binary);
+    CHECK_FALSE(std::filesystem::exists(dir / "bin" / "pending_update"));
+    CHECK(sel->boot_info.last_rollback_reason.contains("restored prior binary"));
+    const auto restored = read_file_to_string((dir / "bin" / "nxdrop").string(), 1024U);
+    REQUIRE(restored.has_value());
+    CHECK(restored->contains("nxdrop 0.1.5"));
+  }
+
+  // 6. Crash recovery with pending_update and NO nxdrop.prev falls back to image binary.
+  {
+    const auto dir = tmp.path / "rec_img";
+    const auto opts = make_opts(dir);
+    make_fake_bin(opts.image_bin_path, "0.1.2");
+    make_fake_bin(dir / "bin" / "nxdrop", "0.2.0");
+    REQUIRE(write_file_atomic((dir / "bin" / "pending_update").string(), "0.1.2 -> 0.2.0\n", 0644U).has_value());
+    const auto sel = supervisor_detail::recover_and_select_binary(opts, "0.1.2");
+    REQUIRE(sel.has_value());
+    CHECK(sel->recovered_from_crash);
+    CHECK(sel->exec_path == opts.image_bin_path);
+    CHECK_FALSE(sel->using_managed_binary);
+    CHECK_FALSE(std::filesystem::exists(dir / "bin" / "nxdrop"));
+    CHECK_FALSE(std::filesystem::exists(dir / "bin" / "pending_update"));
+    CHECK(sel->boot_info.last_rollback_reason.contains("container image binary"));
+  }
+
+  // 7. Symlink managed binary is rejected and falls back to image binary.
+  {
+    const auto dir = tmp.path / "symlink";
+    const auto opts = make_opts(dir);
+    make_fake_bin(opts.image_bin_path, "0.1.2");
+    make_fake_bin(dir / "other_bin", "0.9.9");
+    std::filesystem::create_symlink(dir / "other_bin", dir / "bin" / "nxdrop");
+    const auto sel = supervisor_detail::recover_and_select_binary(opts, "0.1.2");
+    REQUIRE(sel.has_value());
+    CHECK(sel->exec_path == opts.image_bin_path);
+    CHECK_FALSE(sel->using_managed_binary);
+  }
+}
+
+TEST_CASE("End-to-end run_supervisor lifecycle, apply, healthy, rollback, and rejections", "[update][supervisor]") {
+  const NXDROP_TU::TempDirGuard tmp("nxdrop_sup_e2e");
+  const std::filesystem::path bin_dir = tmp.path / "bin";
+  const std::filesystem::path staging_dir = tmp.path / "staging";
   std::filesystem::create_directories(bin_dir);
-  const std::string target_bin = (std::filesystem::path(bin_dir) / "nxdrop").string();
-  const std::string prev_bin = (std::filesystem::path(bin_dir) / "nxdrop.prev").string();
-  const std::string pending_marker = (std::filesystem::path(bin_dir) / "pending_update").string();
-  const std::string pid_report = (tmp.path / "exec_report.txt").string();
+  std::filesystem::create_directories(staging_dir);
+  const std::filesystem::path image_bin = tmp.path / "image_nxdrop";
+  const std::filesystem::path config_path = tmp.path / "config.toml";
+  const std::filesystem::path report_path = tmp.path / "sup_report.txt";
+  const std::filesystem::path pending_path = bin_dir / "pending_update";
+
+  REQUIRE(write_file_atomic(
+              config_path.string(),
+              "[server]\nlisten_udp = \"127.0.0.1:5353\"\n[upstreams]\nservers = [\"udp://1.1.1.1:53\"]\n", 0644U)
+              .has_value());
+
+  // Fake v0.2.0 binary that checks pending_update, verifies boot_info, calls HEALTHY, then ROLLBACK.
+  const std::string v020_script = std::format(R"(#! /bin/sh
+if [ "$1" = "--version" ]; then echo "nxdrop 0.2.0"; exit 0; fi
+if [ "$3" = "--validate-config" ]; then exit 0; fi
+exec python3 - <<'PY'
+import os, socket
+fd = int(os.environ['NXDROP_SUPERVISOR_FD'])
+sock = socket.socket(fileno=fd)
+def rpc(msg):
+    sock.sendall(msg.encode())
+    return sock.recv(512).decode()
+assert os.path.exists("{}"), "pending_update must exist on Gen 2 boot"
+bi = rpc("BOOT_INFO")
+assert bi.startswith("OK\n1\t0.1.2\t"), f"unexpected boot info: {{bi!r}}"
+assert rpc("HEALTHY") == "OK"
+assert not os.path.exists("{}"), "pending_update must be removed after HEALTHY"
+assert rpc("ROLLBACK") == "OK"
+with open("{}", "a") as f:
+    f.write("GEN2_OK\n")
+PY
+)",
+                                              pending_path.string(), pending_path.string(), report_path.string());
+
+  const std::filesystem::path v020_payload = tmp.path / "v020_payload.sh";
+  REQUIRE(write_file_atomic(v020_payload.string(), v020_script, 0600U).has_value());
+
+  // Fake v0.1.2 image binary: Gen 1 tests rejections + APPLY; Gen 3 verifies rollback & exits 0.
+  const std::string v012_script = std::format(R"(#! /bin/sh
+if [ "$1" = "--version" ]; then echo "nxdrop 0.1.2"; exit 0; fi
+if [ "$3" = "--validate-config" ]; then exit 0; fi
+exec python3 - <<'PY'
+import os, shutil, socket
+fd = int(os.environ['NXDROP_SUPERVISOR_FD'])
+staging = os.environ['NXDROP_UPDATE_STAGING_DIR']
+report = "{}"
+sock = socket.socket(fileno=fd)
+def rpc(msg):
+    sock.sendall(msg.encode())
+    return sock.recv(512).decode()
+bi = rpc("BOOT_INFO")
+assert bi.startswith("OK\n"), bi
+if not os.path.exists(report):
+    assert rpc("HEALTHY") == "OK"
+    assert rpc("APPLY\n../evil\n0.2.0").startswith("ERR\n")
+    sym = os.path.join(staging, "nxdrop.symlink")
+    if os.path.lexists(sym):
+        os.unlink(sym)
+    os.symlink("{}", sym)
+    assert rpc("APPLY\nnxdrop.symlink\n0.2.0").startswith("ERR\n")
+    assert not os.path.lexists(sym), "supervisor must clean rejected symlink"
+    staged = os.path.join(staging, "nxdrop.staged.1")
+    shutil.copyfile("{}", staged)
+    os.chmod(staged, 0o600)
+    assert rpc("APPLY\nnxdrop.staged.1\n0.2.0") == "OK"
+    with open(report, "a") as f:
+        f.write("GEN1_OK\n")
+else:
+    assert "1\t0.2.0\t" in bi, f"expected rollback_version 0.2.0 in {{bi!r}}"
+    with open(report, "a") as f:
+        f.write("GEN3_OK\n")
+PY
+)",
+                                              report_path.string(), v020_payload.string(), v020_payload.string());
+
+  REQUIRE(write_file_atomic(image_bin.string(), v012_script, 0755U).has_value());
+
+  const SupervisorOptions opts{
+      .image_bin_path = image_bin.string(),
+      .update_bin_dir = bin_dir.string(),
+      .staging_dir = staging_dir.string(),
+      .config_path = config_path.string(),
+      .worker_args = {"--config", config_path.string()},
+  };
+
+  const pid_t sup_pid = ::fork();
+  REQUIRE(sup_pid >= 0);
+  if (sup_pid == 0) {
+    ::_exit(run_supervisor(opts));
+  }
+  int wstatus = 0;
+  REQUIRE(::waitpid(sup_pid, &wstatus, 0) == sup_pid);
+  REQUIRE(WIFEXITED(wstatus));
+  CHECK(WEXITSTATUS(wstatus) == 0);
+
+  const auto report = read_file_to_string(report_path.string(), 4096U);
+  REQUIRE(report.has_value());
+  CHECK(*report == "GEN1_OK\nGEN2_OK\nGEN3_OK\n");
+  CHECK_FALSE(std::filesystem::exists(pending_path));
+  const auto final_bin = read_file_to_string((bin_dir / "nxdrop").string(), 4096U);
+  REQUIRE(final_bin.has_value());
+  CHECK(final_bin->contains("nxdrop 0.1.2"));
+  const auto prev_bin = read_file_to_string((bin_dir / "nxdrop.prev").string(), 4096U);
+  REQUIRE(prev_bin.has_value());
+  CHECK(prev_bin->contains("nxdrop 0.2.0"));
+}
+
+TEST_CASE("Full end-to-end SelfUpdater with SupervisorClient and AdminServer", "[update][integration]") {
+  const NXDROP_TU::TempDirGuard tmp("nxdrop_upd_e2e");
+  const std::filesystem::path bin_dir = tmp.path / "bin";
+  const std::filesystem::path staging_dir = tmp.path / "staging";
+  std::filesystem::create_directories(bin_dir);
+  std::filesystem::create_directories(staging_dir);
   const std::string config_path = (tmp.path / "config.toml").string();
 
   REQUIRE(write_file_atomic(
@@ -499,21 +838,9 @@ TEST_CASE("Full end-to-end self-update, execv restart, and manual rollback", "[u
               0644U)
               .has_value());
 
-  const std::string old_script = "#!/bin/sh\n"
-                                 "if [ \"$1\" = \"--version\" ]; then echo \"nxdrop 0.1.2\"; exit 0; fi\n"
-                                 "if [ \"$3\" = \"--validate-config\" ]; then exit 0; fi\n"
+  const std::string new_script = "#!/bin/sh\n"
+                                 "if [ \"$1\" = \"--version\" ]; then echo \"nxdrop 0.2.0\"; exit 0; fi\n"
                                  "exit 0\n";
-  REQUIRE(write_file_atomic(target_bin, old_script, 0755U).has_value());
-
-  const std::string new_script =
-      std::format("#!/bin/sh\n"
-                  "if [ \"$1\" = \"--version\" ]; then echo \"nxdrop 0.2.0\"; exit 0; fi\n"
-                  "if [ \"$3\" = \"--validate-config\" ]; then exit 0; fi\n"
-                  "printf '%s %s\\n' \"$$\" \"$(test -f '{}' && echo had_pending || echo no_pending)\" > '{}'\n"
-                  "rm -f '{}'\n"
-                  "exit 0\n",
-                  pending_marker, pid_report, pending_marker);
-
   const std::string pkg_name = "nxdrop-v0.2.0-linux-x86_64";
   const std::string archive_name = pkg_name + ".tar.zst";
   std::string tar;
@@ -542,9 +869,73 @@ TEST_CASE("Full end-to-end self-update, execv restart, and manual rollback", "[u
           [&](const httplib::Request &, httplib::Response &res) { res.set_content(sums_bytes, "text/plain"); });
   std::thread server_thread([&] { svr.listen_after_bind(); });
 
-  // Run apply in the parent process (TSan-safe: no threads created after fork),
-  // then fork a child solely to execv() the staged replacement and verify same PID.
-  std::string restart_target;
+  std::array<int, 2> fds{-1, -1};
+  REQUIRE(::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, fds.data()) == 0);
+  auto client_res = SupervisorClient::from_fd(fds[1]);
+  REQUIRE(client_res.has_value());
+  SupervisorClient client = std::move(*client_res);
+  const int peer_fd = fds[0];
+
+  bool saw_healthy = false;
+  bool saw_apply = false;
+  bool saw_rollback = false;
+  mode_t staged_mode = 0;
+  std::string staged_name;
+  std::string staged_version;
+  bool rollback_avail = false;
+  std::string rollback_ver;
+
+  std::thread mock_sup([&] {
+    std::array<char, kMaxSupervisorWireBytes + 1U> buf{};
+    for (;;) {
+      const ssize_t n = ::recv(peer_fd, buf.data(), buf.size(), 0);
+      if (n <= 0) {
+        break;
+      }
+      const auto req =
+          supervisor_detail::parse_supervisor_request(std::string_view(buf.data(), static_cast<std::size_t>(n)));
+      REQUIRE(req.has_value());
+      SupervisorResponse resp{};
+      switch (req->cmd) {
+      case SupervisorCommand::BootInfo:
+        resp.ok = true;
+        resp.payload = supervisor_detail::format_boot_info_payload(SupervisorBootInfo{
+            .rollback_available = rollback_avail,
+            .rollback_version = rollback_ver,
+            .last_rollback_reason = {},
+            .staging_dir = staging_dir.string(),
+            .update_bin_dir = bin_dir.string(),
+        });
+        break;
+      case SupervisorCommand::Healthy:
+        saw_healthy = true;
+        resp.ok = true;
+        break;
+      case SupervisorCommand::Apply: {
+        saw_apply = true;
+        staged_name = req->arg1;
+        staged_version = req->arg2;
+        struct stat st{};
+        const std::string p = (staging_dir / staged_name).string();
+        if (::lstat(p.c_str(), &st) == 0) {
+          staged_mode = st.st_mode & 0777U;
+        }
+        rollback_avail = true;
+        rollback_ver = "0.1.2";
+        resp.ok = true;
+        break;
+      }
+      case SupervisorCommand::Rollback:
+        saw_rollback = true;
+        resp.ok = true;
+        break;
+      }
+      const std::string out = supervisor_detail::format_supervisor_response(resp);
+      (void)::send(peer_fd, out.data(), out.size(), MSG_NOSIGNAL);
+    }
+  });
+
+  // Verify apply stages a 0600 binary and delegates APPLY + HEALTHY over IPC.
   {
     SelfUpdateTestHooks hooks{};
     hooks.releases_url_override = base_url + "/releases";
@@ -552,50 +943,39 @@ TEST_CASE("Full end-to-end self-update, execv restart, and manual rollback", "[u
     hooks.allow_any_host_and_private_ip_for_test = true;
     hooks.current_version_override = "0.1.2";
     hooks.target_override = "linux-x86_64";
-    hooks.bin_dir_override = bin_dir;
     hooks.config_path_override = config_path;
     hooks.disable_env_override = false;
 
-    SelfUpdater updater(UpdatesConfig{}, config_path, [&](const std::string &path) { restart_target = path; }, hooks);
+    std::string restart_target;
+    SelfUpdater updater(
+        UpdatesConfig{}, config_path, [&](const std::string &path) { restart_target = path; }, hooks, &client);
+    updater.mark_startup_healthy();
+    REQUIRE(updater.status().install_mode == InstallMode::ManagedDir);
     REQUIRE(updater.check_for_updates().has_value());
     const auto applied = updater.apply_async();
     REQUIRE(applied.outcome == UpdateActionResult::Outcome::Accepted);
     REQUIRE(NXDROP_TU::wait_until_terminal(updater));
     updater.stop();
-    REQUIRE(updater.status().state == UpdateState::Restarting);
-    REQUIRE_FALSE(restart_target.empty());
+    CHECK(updater.status().state == UpdateState::Restarting);
+    CHECK(saw_healthy);
+    CHECK(saw_apply);
+    CHECK(staged_mode == 0600U);
+    CHECK(staged_version == "0.2.0");
+    CHECK(supervisor_detail::is_safe_staged_filename(staged_name));
+    CHECK(restart_target == (bin_dir / "nxdrop").string());
   }
 
-  const pid_t child = ::fork();
-  REQUIRE(child >= 0);
-  if (child == 0) {
-    std::array<char *, 2> argv{restart_target.data(), nullptr};
-    ::execv(restart_target.c_str(), argv.data());
-    ::_exit(14);
-  }
-
-  int wstatus = 0;
-  REQUIRE(::waitpid(child, &wstatus, 0) == child);
-  REQUIRE(WIFEXITED(wstatus));
-  CHECK(WEXITSTATUS(wstatus) == 0);
-
-  const auto report = read_file_to_string(pid_report, 1024U);
-  REQUIRE(report.has_value());
-  CHECK(*report == std::format("{} had_pending\n", child));
-  CHECK_FALSE(std::filesystem::exists(pending_marker));
-  CHECK(std::filesystem::exists(prev_bin));
-
-  // Verify manual rollback swaps target_bin <-> prev_bin cleanly.
+  // Verify manual rollback delegates ROLLBACK over IPC.
   {
     SelfUpdateTestHooks hooks{};
     hooks.current_version_override = "0.2.0";
     hooks.target_override = "linux-x86_64";
-    hooks.bin_dir_override = bin_dir;
     hooks.config_path_override = config_path;
     hooks.disable_env_override = false;
 
     std::string rb_exec_path;
-    SelfUpdater updater(UpdatesConfig{}, config_path, [&](const std::string &path) { rb_exec_path = path; }, hooks);
+    SelfUpdater updater(
+        UpdatesConfig{}, config_path, [&](const std::string &path) { rb_exec_path = path; }, hooks, &client);
     const auto st = updater.status();
     CHECK(st.rollback_available);
     CHECK(st.rollback_version == "0.1.2");
@@ -605,14 +985,8 @@ TEST_CASE("Full end-to-end self-update, execv restart, and manual rollback", "[u
     REQUIRE(NXDROP_TU::wait_until_terminal(updater));
     updater.stop();
     CHECK(updater.status().state == UpdateState::Restarting);
-    CHECK(rb_exec_path == target_bin);
-
-    const auto restored_content = read_file_to_string(target_bin, 4096U);
-    REQUIRE(restored_content.has_value());
-    CHECK(restored_content->contains("nxdrop 0.1.2"));
-    const auto swapped_prev = read_file_to_string(prev_bin, 4096U);
-    REQUIRE(swapped_prev.has_value());
-    CHECK(swapped_prev->contains("nxdrop 0.2.0"));
+    CHECK(saw_rollback);
+    CHECK(rb_exec_path == (bin_dir / "nxdrop").string());
   }
 
   // Verify AdminServer routes & version-free /api/auth/status
@@ -623,11 +997,10 @@ TEST_CASE("Full end-to-end self-update, execv restart, and manual rollback", "[u
     hooks.allow_any_host_and_private_ip_for_test = true;
     hooks.current_version_override = "0.1.2";
     hooks.target_override = "linux-x86_64";
-    hooks.bin_dir_override = bin_dir;
     hooks.config_path_override = config_path;
     hooks.disable_env_override = false;
 
-    SelfUpdater updater(UpdatesConfig{}, config_path, {}, hooks);
+    SelfUpdater updater(UpdatesConfig{}, config_path, {}, hooks, &client);
     auto admin = AdminServer::create(AdminServerConfig{
         .listen_host = "127.0.0.1",
         .listen_port = 0,
@@ -665,6 +1038,9 @@ TEST_CASE("Full end-to-end self-update, execv restart, and manual rollback", "[u
     (*admin)->stop();
   }
 
+  ::shutdown(peer_fd, SHUT_RDWR);
+  mock_sup.join();
+  ::close(peer_fd);
   svr.stop();
   server_thread.join();
 }

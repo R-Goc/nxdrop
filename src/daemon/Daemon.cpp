@@ -24,6 +24,7 @@
 #include <thread>
 #include <transport/EncryptedListener.hpp>
 #include <update/SelfUpdater.hpp>
+#include <update/Supervisor.hpp>
 #include <utility>
 #include <vector>
 
@@ -382,16 +383,11 @@ int run_daemon(const NxdropConfig &cfg, const std::string &config_path, DaemonSi
     }
   }
   std::atomic<bool> restart_stop{false};
-  std::mutex restart_mu;
-  std::string pending_restart_path;
-  SelfUpdater self_updater(cfg.updates, config_path,
-                           [&restart_stop, &restart_mu, &pending_restart_path](const std::string &exec_path) {
-                             {
-                               const std::scoped_lock lock(restart_mu);
-                               pending_restart_path = exec_path;
-                             }
-                             restart_stop.store(true, std::memory_order_release);
-                           });
+  std::optional<SupervisorClient> supervisor = SupervisorClient::from_env();
+  SelfUpdater self_updater(
+      cfg.updates, config_path,
+      [&restart_stop](const std::string & /*exec_path*/) { restart_stop.store(true, std::memory_order_release); }, {},
+      supervisor ? &*supervisor : nullptr);
   UpdateCheckScheduler update_scheduler(&self_updater, cfg.updates);
 
   ProtectionController protection;
@@ -424,6 +420,10 @@ int run_daemon(const NxdropConfig &cfg, const std::string &config_path, DaemonSi
   }
   std::vector<std::unique_ptr<DnsServer>> workers = std::move(*workers_res);
 
+  // Admin listener and all DNS workers are bound successfully; clear any pending update marker
+  // before spawning worker threads (single-threaded lockdown point).
+  self_updater.mark_startup_healthy();
+
   std::vector<std::thread> worker_threads;
   worker_threads.reserve(workers.size());
   for (const auto &w : workers) {
@@ -439,9 +439,6 @@ int run_daemon(const NxdropConfig &cfg, const std::string &config_path, DaemonSi
                                         .annotator = annotator.get(),
                                     },
                                     cfg.admin.query_log_flush_secs);
-
-  // Admin listener and all DNS workers are bound successfully; clear any pending update marker.
-  self_updater.mark_startup_healthy();
 
   list_scheduler.start();
   update_scheduler.start();
@@ -474,10 +471,6 @@ int run_daemon(const NxdropConfig &cfg, const std::string &config_path, DaemonSi
     }
   }
   self_updater.stop();
-  if (signals.restart_exec_path != nullptr && restart_stop.load(std::memory_order_acquire)) {
-    const std::scoped_lock lock(restart_mu);
-    *signals.restart_exec_path = pending_restart_path;
-  }
   return 0;
 }
 
