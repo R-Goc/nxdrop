@@ -1364,3 +1364,26 @@ code {
   align-items: center;
   gap: 6px;
 }
+
+button.pill {
+  border: 0;
+  cursor: pointer;
+  font-family: inherit;
+}
+
+button.pill:hover {
+  filter: brightness(0.95);
+}
+
+button.pill:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.updates-meta-bar {
+  margin-bottom: 8px;
+}
+
+#updDisabledReason {
+  margin: 0 0 8px;
+}

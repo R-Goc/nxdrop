@@ -22,6 +22,7 @@
       </div>
     </div>
     <div class="topbar-actions">
+      <button type="button" class="pill pill-warn hidden" id="updateAvailableBadge">Update available</button>
       <button type="button" class="btn btn-sec hidden" id="signOutBtn">Sign out</button>
       <button type="button" class="btn btn-sec" id="authToggleBtn">Auth</button>
       <button type="button" class="btn btn-sec" id="themeToggleBtn" title="Toggle light/dark theme">Theme</button>
@@ -606,6 +607,39 @@
 
     <!-- CONFIGURATION -->
     <section class="view" id="view-config" data-view="config">
+      <section class="panel" id="updatesCard" tabindex="-1">
+        <div class="panel-head">
+          <div>
+            <h2>Updates</h2>
+            <span class="meta-text" id="updStateText">Idle</span>
+          </div>
+          <div class="inline-controls">
+            <button type="button" class="btn btn-sec btn-sm" id="updCheckBtn">Check now</button>
+            <button type="button" class="btn btn-pri btn-sm" id="updApplyBtn" disabled>Install update</button>
+            <button type="button" class="btn btn-danger btn-sm hidden" id="updRollbackBtn">Rollback</button>
+          </div>
+        </div>
+        <div class="banner warn hidden" id="updRollbackBanner" role="alert"></div>
+        <div class="banner err hidden" id="updErrorBanner" role="alert"></div>
+        <div class="schedule-bar updates-meta-bar">
+          <span>Current: <strong id="updCurrentVersion">-</strong></span>
+          <span>Target: <strong id="updTarget">-</strong></span>
+          <span>Latest: <strong id="updLatestVersion">-</strong> <a id="updLatestLink" class="catalog-source-link hidden" target="_blank" rel="noopener noreferrer">Release notes</a></span>
+        </div>
+        <p class="meta-text hidden" id="updDisabledReason"></p>
+        <div class="form-grid mt-sm">
+          <label>Release Channel
+            <select id="cfg_upd_channel">
+              <option value="stable">stable</option>
+              <option value="prerelease">prerelease</option>
+            </select>
+          </label>
+          <label class="check-label"><input id="cfg_upd_auto_check" type="checkbox"><span>Auto-check for updates</span></label>
+          <label class="check-label"><input id="cfg_upd_allow_self_update" type="checkbox" checked><span>Allow self-update</span></label>
+          <label>Check Interval (secs)<input id="cfg_upd_check_interval_secs" type="number" min="0" max="2592000" placeholder="86400"></label>
+        </div>
+      </section>
+
       <section class="panel">
         <div class="panel-head">
           <div>
