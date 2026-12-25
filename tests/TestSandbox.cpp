@@ -836,9 +836,9 @@ TEST_CASE("daemon bind-then-sandbox keeps single thread and serves HTTP and DNS 
   REQUIRE(run_forked_pod(res, &run_daemon_integration_child, &ctx));
 
   REQUIRE(res.setup_ok);
-#if defined(__SANITIZE_THREAD__)
+#ifdef __SANITIZE_THREAD__
   constexpr bool kUnderTsan = true;
-#elif defined(__has_feature)
+#elifdef __has_feature
 #if __has_feature(thread_sanitizer)
   constexpr bool kUnderTsan = true;
 #else
