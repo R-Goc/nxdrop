@@ -749,6 +749,30 @@ function defaultFetchRoutes(overrides = {}) {
       safe_search_engines: [],
       safe_search_catalog: []
     }),
+    '/api/update/status': () => jsonResponse({
+      current_version: '0.1.2',
+      target: 'linux-x86_64',
+      channel: 'stable',
+      auto_check: false,
+      allow_self_update: true,
+      check_interval_secs: 86400,
+      install_mode: 'managed_dir',
+      apply_supported: true,
+      apply_disabled_reason: '',
+      state: 'idle',
+      stage_message: '',
+      error: '',
+      update_available: false,
+      latest_version: '',
+      latest_tag: '',
+      latest_prerelease: false,
+      latest_html_url: '',
+      latest_published_at: '',
+      rollback_available: false,
+      rollback_version: '',
+      last_rollback_reason: '',
+      last_check_ms: 0
+    }),
     ...overrides
   };
   return async (url, opts) => {
@@ -1161,8 +1185,91 @@ async function testInFlightConcurrencyAndRecovery() {
   assert.equal(document.querySelector('[data-install-catalog="rec-2"]').textContent, 'Install');
 }
 
+async function testUpdatesCardAndHeaderBadge() {
+  let updateStatus = {
+    current_version: '0.1.2',
+    target: 'linux-x86_64',
+    channel: 'stable',
+    auto_check: false,
+    allow_self_update: true,
+    check_interval_secs: 86400,
+    install_mode: 'check_only',
+    apply_supported: false,
+    apply_disabled_reason: 'disabled by NXDROP_DISABLE_SELF_UPDATE=1',
+    state: 'idle',
+    stage_message: '',
+    error: '',
+    update_available: true,
+    latest_version: '0.2.0',
+    latest_tag: 'v0.2.0',
+    latest_prerelease: false,
+    latest_html_url: 'https://github.com/R-Goc/nxdrop/releases/tag/v0.2.0',
+    latest_published_at: '2026-02-01T00:00:00Z',
+    rollback_available: true,
+    rollback_version: '0.1.1',
+    last_rollback_reason: 'Automatic rollback: previous update crashed before becoming healthy.',
+    last_check_ms: 1700000000000
+  };
+  let reloaded = false;
+  const { document, window } = createHarness(defaultFetchRoutes({
+    'GET /api/update/status': () => jsonResponse(updateStatus),
+    'GET /api/config': () => jsonResponse({
+      config_path: '/etc/nxdrop/config.toml',
+      writable: true,
+      server: { listen_udp: '127.0.0.1:5353', workers: 1, block_mode: 'null_ip' },
+      upstreams: { policy: 'fastest', timeout_ms: 2000, servers: ['udp://1.1.1.1:53'], conditional: [] },
+      cache: { shard_count: 16, max_entries_per_shard: 1024, stale_grace_secs: 30, stale_reply_ttl_secs: 5, min_ttl_secs: 0, max_ttl_secs: 86400 },
+      rules: { update_interval_secs: 3600, lists: [], custom_rules: [] },
+      clients: [],
+      admin: { enabled: true, listen: '127.0.0.1:8080' },
+      updates: { allow_self_update: true, auto_check: true, check_interval_secs: 86400, channel: 'prerelease' }
+    }),
+    'POST /api/update/apply': () => {
+      updateStatus = { ...updateStatus, apply_supported: true, state: 'restarting', stage_message: 'Restarting...' };
+      return jsonResponse(updateStatus, 202);
+    }
+  }));
+  window.location.reload = () => { reloaded = true; };
+  await flushPromises();
+
+  const badge = document.getElementById('updateAvailableBadge');
+  assert.ok(!badge.classList.contains('hidden'), 'update badge should be visible when update_available is true');
+  badge.click();
+  await flushPromises();
+
+  assert.ok(document.getElementById('view-config').classList.contains('active'), 'clicking badge should navigate to config tab');
+  assert.equal(document.getElementById('updCurrentVersion').textContent, '0.1.2');
+  assert.equal(document.getElementById('updTarget').textContent, 'linux-x86_64');
+  assert.equal(document.getElementById('updLatestVersion').textContent, '0.2.0');
+  assert.equal(document.getElementById('updLatestLink').getAttribute('href'), 'https://github.com/R-Goc/nxdrop/releases/tag/v0.2.0');
+  assert.equal(document.getElementById('updApplyBtn').disabled, true, 'apply must be disabled when check_only');
+  assert.ok(document.getElementById('updDisabledReason').textContent.includes('NXDROP_DISABLE_SELF_UPDATE=1'));
+  assert.ok(!document.getElementById('updRollbackBtn').classList.contains('hidden'), 'rollback button should be visible');
+  assert.equal(document.getElementById('updRollbackBtn').textContent, 'Rollback to 0.1.1');
+  assert.ok(document.getElementById('updRollbackBanner').textContent.includes('Automatic rollback'));
+  assert.equal(document.getElementById('cfg_upd_channel').value, 'prerelease');
+  assert.equal(document.getElementById('cfg_upd_auto_check').checked, true);
+
+  // Enable apply and verify restarting state triggers reconnect reload.
+  updateStatus = { ...updateStatus, apply_supported: true, apply_disabled_reason: '', install_mode: 'managed_dir' };
+  document.getElementById('refreshBtn').click();
+  await flushPromises();
+  assert.equal(document.getElementById('updApplyBtn').disabled, false);
+
+  document.getElementById('updApplyBtn').click();
+  await flushPromises();
+  assert.equal(reloaded, false, 'should not reload immediately before reconnect grace/disconnect');
+
+  // Structured update settings must hide in Raw TOML mode.
+  document.getElementById('modeTomlBtn').click();
+  assert.ok(document.getElementById('updSettingsWrap').classList.contains('hidden'), 'update settings should hide in Raw TOML mode');
+  document.getElementById('modeFormBtn').click();
+  assert.ok(!document.getElementById('updSettingsWrap').classList.contains('hidden'), 'update settings should show in Structured Form mode');
+}
+
 await testConfigPreservesRichLists();
 await testRulesListMetadataBadges();
 await testCategorizedCatalogUi();
 await testInFlightConcurrencyAndRecovery();
-console.log('test_web_ui.mjs: all 4 tests passed');
+await testUpdatesCardAndHeaderBadge();
+console.log('test_web_ui.mjs: all 5 tests passed');

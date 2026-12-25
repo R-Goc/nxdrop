@@ -103,10 +103,11 @@ Result<std::vector<ClientDefinition>> build_client_definitions(std::span<const S
 
 ConfigManager::ConfigManager(NxdropConfig initial_cfg, std::string config_path, ForwardingResolver *resolver,
                              RuleManager *rule_manager, RuleStore *rule_store, ListUpdateScheduler *scheduler,
-                             Validator validator, ClientRegistry *client_registry)
+                             Validator validator, ClientRegistry *client_registry,
+                             UpdatesConfigCallback on_updates_config_changed)
     : current_(std::move(initial_cfg)), config_path_(std::move(config_path)), resolver_(resolver),
       rule_manager_(rule_manager), rule_store_(rule_store), scheduler_(scheduler), validator_(std::move(validator)),
-      client_registry_(client_registry) {}
+      client_registry_(client_registry), on_updates_config_changed_(std::move(on_updates_config_changed)) {}
 
 void ConfigManager::persist_rules_snapshot() {
   const std::scoped_lock lock(mu_);
@@ -234,7 +235,7 @@ Result<ConfigSaveResult> ConfigManager::save(std::string_view toml_text) {
     }
   }
 
-  const std::scoped_lock lock(mu_);
+  std::unique_lock<std::mutex> lock(mu_);
   const bool preserved_secrets = preserve_admin_secrets(current_.admin, next_cfg.admin);
   if (!current_.admin.auth_password_hash.empty() &&
       (next_cfg.admin.auth_username != current_.admin.auth_username ||
@@ -286,6 +287,14 @@ Result<ConfigSaveResult> ConfigManager::save(std::string_view toml_text) {
   }
   const bool reloaded_rules = *reloaded_res;
 
+  const bool updates_changed = current_.updates != next_cfg.updates;
+  const UpdatesConfig next_updates = next_cfg.updates;
+  std::uint64_t next_updates_gen = 0;
+  UpdatesConfigCallback updates_cb;
+  if (updates_changed) {
+    next_updates_gen = ++updates_gen_;
+    updates_cb = on_updates_config_changed_;
+  }
   current_ = std::move(next_cfg);
 
   ConfigSaveResult out{
@@ -298,6 +307,14 @@ Result<ConfigSaveResult> ConfigManager::save(std::string_view toml_text) {
     if (const auto snap = rule_store_->load(); snap != nullptr) {
       out.generation = snap->generation;
       out.rule_count = snap->rule_count;
+    }
+  }
+  lock.unlock();
+  if (updates_cb) {
+    const std::scoped_lock cb_lock(updates_cb_mu_);
+    if (next_updates_gen > last_delivered_updates_gen_) {
+      last_delivered_updates_gen_ = next_updates_gen;
+      updates_cb(next_updates);
     }
   }
   return out;

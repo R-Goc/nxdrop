@@ -135,6 +135,20 @@ struct AdminConfig {
   bool operator==(const AdminConfig &) const = default;
 };
 
+enum class UpdateChannel : std::uint8_t {
+  Stable,
+  Prerelease,
+};
+
+struct UpdatesConfig {
+  bool allow_self_update{true};
+  bool auto_check{false};
+  std::uint32_t check_interval_secs{86400};
+  UpdateChannel channel{UpdateChannel::Stable};
+
+  bool operator==(const UpdatesConfig &) const = default;
+};
+
 struct NxdropConfig {
   ServerConfig server{};
   UpstreamsConfig upstreams{};
@@ -142,6 +156,7 @@ struct NxdropConfig {
   RulesConfig rules{};
   std::vector<StaticClientConfig> clients;
   AdminConfig admin{};
+  UpdatesConfig updates{};
 };
 
 [[nodiscard]] std::optional<UpstreamPolicy> parse_upstream_policy(std::string_view text) noexcept;
@@ -183,6 +198,17 @@ struct NxdropConfig {
     return "custom_ip";
   }
   return "null_ip";
+}
+
+[[nodiscard]] std::optional<UpdateChannel> parse_update_channel(std::string_view text) noexcept;
+[[nodiscard]] constexpr std::string_view update_channel_name(UpdateChannel channel) noexcept {
+  switch (channel) {
+  case UpdateChannel::Stable:
+    return "stable";
+  case UpdateChannel::Prerelease:
+    return "prerelease";
+  }
+  return "stable";
 }
 
 [[nodiscard]] Result<std::pair<std::string, std::uint16_t>> split_host_port(std::string_view spec,

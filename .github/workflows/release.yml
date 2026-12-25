@@ -262,15 +262,16 @@ jobs:
           if [[ -f LICENSE ]]; then
             cp LICENSE "$stage_dir/LICENSE"
           fi
-          tar --sort=name --owner=0 --group=0 --numeric-owner -C dist -czf "dist/${pkg_name}.tar.gz" "$pkg_name"
-          (cd dist && sha256sum "${pkg_name}.tar.gz" > "${pkg_name}.tar.gz.sha256")
+          command -v zstd >/dev/null || (sudo apt-get update && sudo apt-get install -y --no-install-recommends zstd)
+          tar --sort=name --owner=0 --group=0 --numeric-owner -C dist --zstd -cf "dist/${pkg_name}.tar.zst" "$pkg_name"
+          (cd dist && sha256sum "${pkg_name}.tar.zst" > "${pkg_name}.tar.zst.sha256")
 
       - name: Upload release archive artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-${{ matrix.arch }}
           path: |
-            dist/*.tar.gz
+            dist/*.tar.zst
             dist/*.sha256
           if-no-files-found: error
 
@@ -404,15 +405,16 @@ jobs:
           if [[ -f LICENSE ]]; then
             cp LICENSE "$stage_dir/LICENSE"
           fi
-          tar --sort=name --owner=0 --group=0 --numeric-owner -C dist -czf "dist/${pkg_name}.tar.gz" "$pkg_name"
-          (cd dist && sha256sum "${pkg_name}.tar.gz" > "${pkg_name}.tar.gz.sha256")
+          command -v zstd >/dev/null || (sudo apt-get update && sudo apt-get install -y --no-install-recommends zstd)
+          tar --sort=name --owner=0 --group=0 --numeric-owner -C dist --zstd -cf "dist/${pkg_name}.tar.zst" "$pkg_name"
+          (cd dist && sha256sum "${pkg_name}.tar.zst" > "${pkg_name}.tar.zst.sha256")
 
       - name: Upload Alpine musl release archive artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-alpine-${{ matrix.arch }}
           path: |
-            dist/*.tar.gz
+            dist/*.tar.zst
             dist/*.sha256
           if-no-files-found: error
 
@@ -817,7 +819,7 @@ jobs:
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
-            dist/nxdrop-*.tar.gz
+            dist/nxdrop-*.tar.zst
             dist/nxdrop-*.apk
 
       - name: Create GitHub Release
@@ -831,7 +833,7 @@ jobs:
           set -euo pipefail
           args=(
             release create "$TAG"
-            dist/nxdrop-*.tar.gz
+            dist/nxdrop-*.tar.zst
             dist/nxdrop-*.apk
             dist/SHA256SUMS.txt
             --verify-tag

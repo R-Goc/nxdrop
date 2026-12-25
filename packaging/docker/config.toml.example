@@ -86,3 +86,9 @@ query_log_compress = true
 query_log_max_bytes = 0
 query_log_retention_days = 30
 stats_path = "/var/lib/nxdrop/stats.bin"
+
+[updates]
+allow_self_update = true
+auto_check = false
+check_interval_secs = 86400
+channel = "stable"

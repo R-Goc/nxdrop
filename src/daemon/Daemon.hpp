@@ -12,6 +12,7 @@ namespace nxdrop {
 struct DaemonSignals {
   volatile sig_atomic_t *stop_requested{nullptr};
   volatile sig_atomic_t *reload_requested{nullptr};
+  std::string *restart_exec_path{nullptr};
 };
 
 [[nodiscard]] Status validate_daemon_config(const NxdropConfig &cfg);

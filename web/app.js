@@ -83,6 +83,11 @@
     servicesBusy: false,
     clientsData: { clients: [], leases: [] },
     dashInFlight: false,
+    updateStatus: null,
+    updatePollTimer: null,
+    updateRestartTimer: null,
+    updateSawDisconnect: false,
+    updateRestartStartedMs: 0,
     toastTimer: null,
     searchTimer: null
   };
@@ -329,6 +334,7 @@
         hideAuthGate();
         const initialTab = VALID_TABS.has(state.tab) ? state.tab : 'dashboard';
         setTab(initialTab, false);
+        refreshUpdateStatus();
         return true;
       }
 
@@ -400,6 +406,7 @@
       showToast('Admin account created', 'ok');
       const initialTab = VALID_TABS.has(state.tab) ? state.tab : 'dashboard';
       setTab(initialTab, false);
+      refreshUpdateStatus();
       return true;
     } catch (err) {
       await checkAuthStatus();
@@ -439,6 +446,7 @@
       showToast('Signed in as ' + state.username, 'ok');
       const initialTab = VALID_TABS.has(state.tab) ? state.tab : 'dashboard';
       setTab(initialTab, false);
+      refreshUpdateStatus();
       return true;
     } catch (err) {
       setConnState('err', 'Offline', 'Cannot reach admin server');
@@ -507,6 +515,7 @@
       if (userSubmitted) showToast('Signed in', 'ok');
       const initialTab = VALID_TABS.has(state.tab) ? state.tab : 'dashboard';
       setTab(initialTab, false);
+      refreshUpdateStatus();
       return true;
     } catch (err) {
       setConnState('err', 'Offline', 'Cannot reach admin server');
@@ -685,7 +694,10 @@
     } else if (target === 'rules') refreshRules();
     else if (target === 'rewrites') refreshRewrites();
     else if (target === 'clients') refreshClients();
-    else if (target === 'config' && !state.cfgLoaded) loadConfig();
+    else if (target === 'config') {
+      if (!state.cfgLoaded) loadConfig();
+      refreshUpdateStatus();
+    }
   }
 
   // --- Dashboard ---
@@ -2410,6 +2422,17 @@
     if (a.stats_path) {
       lines.push('stats_path = ' + tomlQuote(a.stats_path));
     }
+
+    const upd = cfg.updates || {};
+    lines.push('');
+    lines.push('[updates]');
+    lines.push('allow_self_update = ' + (upd.allow_self_update === false ? 'false' : 'true'));
+    lines.push('auto_check = ' + (upd.auto_check ? 'true' : 'false'));
+    const updInterval = (upd.check_interval_secs === undefined || upd.check_interval_secs === null)
+      ? 86400
+      : Math.max(0, Number(upd.check_interval_secs));
+    lines.push('check_interval_secs = ' + updInterval);
+    lines.push('channel = ' + tomlQuote(upd.channel === 'prerelease' ? 'prerelease' : 'stable'));
     return lines.join('\n') + '\n';
   }
 
@@ -2587,6 +2610,12 @@
     state.cfgAuthTokenSet = Boolean(a.auth_token_set);
     $('cfgTokenHint').textContent = state.cfgAuthTokenSet ? '(currently set)' : '(not set)';
 
+    const upd = data.updates || {};
+    $('cfg_upd_channel').value = upd.channel === 'prerelease' ? 'prerelease' : 'stable';
+    $('cfg_upd_auto_check').checked = Boolean(upd.auto_check);
+    $('cfg_upd_allow_self_update').checked = upd.allow_self_update !== false;
+    $('cfg_upd_check_interval_secs').value = upd.check_interval_secs ?? 86400;
+
     $('cfgTomlEditor').value = data.toml || buildTomlFromConfig(readConfigForm());
     state.cfgRawDirty = false;
   }
@@ -2713,6 +2742,14 @@
           ? 30
           : Math.max(0, Number($('cfg_admin_qlog_retention_days').value)),
         stats_path: $('cfg_admin_stats_path').value.trim()
+      },
+      updates: {
+        allow_self_update: $('cfg_upd_allow_self_update').checked,
+        auto_check: $('cfg_upd_auto_check').checked,
+        check_interval_secs: $('cfg_upd_check_interval_secs').value === ''
+          ? 86400
+          : Math.max(0, Number($('cfg_upd_check_interval_secs').value)),
+        channel: $('cfg_upd_channel').value === 'prerelease' ? 'prerelease' : 'stable'
       }
     };
   }
@@ -2737,6 +2774,8 @@
     $('modeTomlBtn').classList.toggle('active', mode === 'toml');
     $('cfgFormWrap').classList.toggle('hidden', mode !== 'form');
     $('cfgTomlWrap').classList.toggle('hidden', mode !== 'toml');
+    const updSettingsWrap = $('updSettingsWrap');
+    if (updSettingsWrap) updSettingsWrap.classList.toggle('hidden', mode !== 'form');
   }
 
   async function loadConfig() {
@@ -2848,6 +2887,7 @@
       setCfgBanner(notes.join(' '), r.restart_required ? 'warn' : 'ok');
       showToast('Configuration saved', 'ok');
       await loadConfig();
+      await refreshUpdateStatus();
     } catch (err) {
       if (err.status !== 401) {
         setCfgBanner('Save failed: ' + err.message, 'err');
@@ -2876,9 +2916,261 @@
     }
   }
 
+  // --- Self-updates ---
+  function isUpdateBusyState(st) {
+    return st === 'checking' || st === 'downloading' || st === 'verifying' || st === 'preflight' || st === 'restarting';
+  }
+
+  function stopUpdatePolling() {
+    if (state.updatePollTimer !== null) {
+      clearTimeout(state.updatePollTimer);
+      state.updatePollTimer = null;
+    }
+  }
+
+  function stopRestartWatch() {
+    if (state.updateRestartTimer !== null) {
+      clearTimeout(state.updateRestartTimer);
+      state.updateRestartTimer = null;
+    }
+  }
+
+  function scheduleRestartReconnectPoll() {
+    stopRestartWatch();
+    state.updateRestartTimer = setTimeout(async () => {
+      state.updateRestartTimer = null;
+      try {
+        const res = await fetch('/api/auth/status', { credentials: 'same-origin' });
+        if (res.ok && state.updateSawDisconnect) {
+          if (typeof window.location.reload === 'function') {
+            window.location.reload();
+          }
+          return;
+        }
+        if (res.ok) {
+          const headers = state.token ? { Authorization: 'Bearer ' + state.token } : {};
+          const stRes = await fetch('/api/update/status', { credentials: 'same-origin', headers });
+          if (stRes.status === 401 || stRes.status === 403) {
+            if (typeof window.location.reload === 'function') {
+              window.location.reload();
+            }
+            return;
+          }
+          if (stRes.ok) {
+            const stData = await stRes.json();
+            if (stData && stData.state !== 'restarting') {
+              if (typeof window.location.reload === 'function') {
+                window.location.reload();
+              }
+              return;
+            }
+          }
+        }
+      } catch (_) {
+        state.updateSawDisconnect = true;
+      }
+      scheduleRestartReconnectPoll();
+    }, 500);
+  }
+
+  function renderUpdateStatus(data) {
+    if (!data || typeof data !== 'object') return;
+    state.updateStatus = data;
+
+    const badge = $('updateAvailableBadge');
+    const available = Boolean(data.update_available);
+    badge.classList.toggle('hidden', !available);
+    if (available && data.latest_version) {
+      badge.textContent = 'Update ' + data.latest_version;
+    } else {
+      badge.textContent = 'Update available';
+    }
+
+    $('updCurrentVersion').textContent = data.current_version || '-';
+    $('updTarget').textContent = data.target || 'unsupported';
+    if (data.latest_version) {
+      const suffix = data.latest_prerelease ? ' (prerelease)' : '';
+      $('updLatestVersion').textContent = data.latest_version + suffix;
+    } else {
+      $('updLatestVersion').textContent = data.last_check_ms ? 'Up to date' : '-';
+    }
+
+    const link = $('updLatestLink');
+    const htmlUrl = String(data.latest_html_url || '');
+    if (htmlUrl.startsWith('https://')) {
+      link.setAttribute('href', htmlUrl);
+      link.classList.remove('hidden');
+    } else {
+      link.removeAttribute('href');
+      link.classList.add('hidden');
+    }
+
+    const st = String(data.state || 'idle');
+    const busy = isUpdateBusyState(st);
+    const labelMap = {
+      idle: 'Idle',
+      checking: 'Checking for updates...',
+      downloading: 'Downloading...',
+      verifying: 'Verifying checksum and extracting...',
+      preflight: 'Running pre-flight checks...',
+      restarting: 'Restarting into new version...',
+      error: 'Error'
+    };
+    $('updStateText').textContent = data.stage_message || labelMap[st] || st;
+
+    const errBanner = $('updErrorBanner');
+    if (data.error) {
+      errBanner.textContent = data.error;
+      errBanner.classList.remove('hidden');
+    } else {
+      errBanner.textContent = '';
+      errBanner.classList.add('hidden');
+    }
+
+    const rbBanner = $('updRollbackBanner');
+    if (data.last_rollback_reason) {
+      rbBanner.textContent = data.last_rollback_reason;
+      rbBanner.classList.remove('hidden');
+    } else {
+      rbBanner.textContent = '';
+      rbBanner.classList.add('hidden');
+    }
+
+    const reasonEl = $('updDisabledReason');
+    if (!data.apply_supported && data.apply_disabled_reason) {
+      reasonEl.textContent = 'Check-only mode: ' + data.apply_disabled_reason;
+      reasonEl.classList.remove('hidden');
+    } else {
+      reasonEl.textContent = '';
+      reasonEl.classList.add('hidden');
+    }
+
+    $('updCheckBtn').disabled = busy;
+    $('updApplyBtn').disabled = busy || !data.apply_supported || !available;
+
+    const rbBtn = $('updRollbackBtn');
+    const canRollback = Boolean(data.rollback_available);
+    rbBtn.classList.toggle('hidden', !canRollback);
+    rbBtn.disabled = busy || !data.apply_supported;
+    rbBtn.textContent = data.rollback_version ? ('Rollback to ' + data.rollback_version) : 'Rollback';
+
+    stopUpdatePolling();
+    if (st === 'restarting') {
+      if (!state.updateRestartStartedMs) {
+        state.updateRestartStartedMs = Date.now();
+        state.updateSawDisconnect = false;
+      }
+      scheduleRestartReconnectPoll();
+    } else {
+      state.updateRestartStartedMs = 0;
+      state.updateSawDisconnect = false;
+      stopRestartWatch();
+      if (busy) {
+        state.updatePollTimer = setTimeout(() => {
+          state.updatePollTimer = null;
+          refreshUpdateStatus();
+        }, 1000);
+      }
+    }
+  }
+
+  async function refreshUpdateStatus() {
+    try {
+      const data = await apiFetch('/api/update/status');
+      renderUpdateStatus(data);
+    } catch (err) {
+      if (err && err.status === 401) {
+        stopUpdatePolling();
+        return;
+      }
+      if (state.updateStatus && isUpdateBusyState(state.updateStatus.state) && state.updateStatus.state !== 'restarting' && state.updatePollTimer === null) {
+        state.updatePollTimer = setTimeout(() => {
+          state.updatePollTimer = null;
+          refreshUpdateStatus();
+        }, 1000);
+      }
+    }
+  }
+
+  async function checkForSelfUpdate() {
+    const btn = $('updCheckBtn');
+    btn.disabled = true;
+    try {
+      const data = await apiJson('/api/update/check', 'POST', {});
+      renderUpdateStatus(data);
+      if (data.update_available) {
+        showToast('Update available: ' + data.latest_version, 'ok');
+      } else {
+        showToast('You are running the latest version', 'ok');
+      }
+    } catch (err) {
+      if (err.data) renderUpdateStatus(err.data);
+      if (err.status !== 401) showToast('Update check failed: ' + err.message, 'err');
+    } finally {
+      if (!state.updateStatus || !isUpdateBusyState(state.updateStatus.state)) {
+        btn.disabled = false;
+      }
+    }
+  }
+
+  async function applySelfUpdate() {
+    const btn = $('updApplyBtn');
+    btn.disabled = true;
+    try {
+      const data = await apiJson('/api/update/apply', 'POST', {});
+      renderUpdateStatus(data);
+      showToast('Update started', 'ok');
+    } catch (err) {
+      if (err.data) {
+        renderUpdateStatus(err.data);
+      } else if (err.status !== 401) {
+        await refreshUpdateStatus();
+        if (state.updateStatus && !isUpdateBusyState(state.updateStatus.state)) {
+          renderUpdateStatus(state.updateStatus);
+        }
+      }
+      if (err.status !== 401) showToast('Update failed: ' + err.message, 'err');
+    }
+  }
+
+  async function rollbackSelfUpdate() {
+    const btn = $('updRollbackBtn');
+    btn.disabled = true;
+    try {
+      const data = await apiJson('/api/update/rollback', 'POST', {});
+      renderUpdateStatus(data);
+      showToast('Rollback started', 'ok');
+    } catch (err) {
+      if (err.data) {
+        renderUpdateStatus(err.data);
+      } else if (err.status !== 401) {
+        await refreshUpdateStatus();
+        if (state.updateStatus && !isUpdateBusyState(state.updateStatus.state)) {
+          renderUpdateStatus(state.updateStatus);
+        }
+      }
+      if (err.status !== 401) showToast('Rollback failed: ' + err.message, 'err');
+    }
+  }
+
   // --- Event wiring ---
   function initEvents() {
     $('themeToggleBtn').addEventListener('click', toggleTheme);
+    $('updateAvailableBadge').addEventListener('click', () => {
+      setTab('config');
+      const card = $('updatesCard');
+      if (card) {
+        if (typeof card.scrollIntoView === 'function') {
+          card.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }
+        if (typeof card.focus === 'function') {
+          card.focus();
+        }
+      }
+    });
+    $('updCheckBtn').addEventListener('click', checkForSelfUpdate);
+    $('updApplyBtn').addEventListener('click', applySelfUpdate);
+    $('updRollbackBtn').addEventListener('click', rollbackSelfUpdate);
 
     $('signOutBtn').addEventListener('click', () => {
       signOut();
@@ -3470,7 +3762,10 @@
     else if (state.tab === 'rules') refreshRules();
     else if (state.tab === 'rewrites') refreshRewrites();
     else if (state.tab === 'clients') refreshClients();
-    else if (state.tab === 'config') loadConfig();
+    else if (state.tab === 'config') {
+      loadConfig();
+      refreshUpdateStatus();
+    }
   }
 
   // --- Boot ---

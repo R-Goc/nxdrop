@@ -23,6 +23,7 @@
 #include <string_view>
 #include <thread>
 #include <transport/EncryptedListener.hpp>
+#include <update/SelfUpdater.hpp>
 #include <utility>
 #include <vector>
 
@@ -98,7 +99,7 @@ void maybe_reload_dhcp_leases(ClientRegistry &registry, const std::string &path)
 start_admin_server(const AdminConfig &admin_cfg, const std::string &config_path, Metrics &metrics, QueryLog &query_log,
                    StatsCollector &stats_collector, RuleAnnotator *annotator, RuleStore &rule_store,
                    ForwardingResolver *resolver, ProtectionController *protection, RuleManager &rule_manager,
-                   ConfigManager &config_manager, ClientRegistry &client_registry) {
+                   ConfigManager &config_manager, ClientRegistry &client_registry, SelfUpdater &self_updater) {
   auto hp = split_host_port(admin_cfg.listen, 8080);
   if (!hp) {
     std::println(stderr, "nxdrop: invalid admin.listen: {}", hp.error().message);
@@ -164,6 +165,10 @@ start_admin_server(const AdminConfig &admin_cfg, const std::string &config_path,
         }
         return ClientsOverview{.clients = std::move(*updated), .leases = client_registry.list_leases()};
       },
+      .on_get_update_status = [&self_updater] { return self_updater.status(); },
+      .on_check_self_update = [&self_updater] { return self_updater.check_for_updates(); },
+      .on_apply_self_update = [&self_updater] { return self_updater.apply_async(); },
+      .on_rollback_self_update = [&self_updater] { return self_updater.rollback_async(); },
   });
   if (!admin_res) {
     std::println(stderr, "nxdrop: failed to create AdminServer: {}", admin_res.error().message);
@@ -182,12 +187,53 @@ start_admin_server(const AdminConfig &admin_cfg, const std::string &config_path,
   return std::move(*admin_res);
 }
 
-void run_signal_and_dhcp_loop(DaemonSignals signals, ClientRegistry &client_registry, const std::string &dhcp_path,
-                              RuleManager &rule_manager, const RuleStore &rule_store,
-                              const StatsCollector &stats_collector, const std::string &stats_path) {
+[[nodiscard]] Result<std::vector<std::unique_ptr<DnsServer>>>
+create_dns_workers(const NxdropConfig &cfg, std::uint32_t worker_count, const SocketAddr &udp_addr,
+                   const std::vector<EncryptedListenerConfig> &enc_listeners, Metrics &metrics, QueryLog &query_log,
+                   StatsCollector &stats_collector, ProtectionController &protection, ForwardingResolver &resolver,
+                   RuleStore &rule_store, ClientRegistry &client_registry) {
+  std::vector<std::unique_ptr<DnsServer>> workers;
+  workers.reserve(worker_count);
+  for (std::uint32_t i = 0; i < worker_count; ++i) {
+    DnsServerConfig scfg{};
+    scfg.bind_addr = udp_addr;
+    scfg.reuse_port = cfg.server.reuse_port || worker_count > 1U;
+    scfg.io_config.preference = cfg.server.io_backend;
+    scfg.io_config.prefer_io_uring = (cfg.server.io_backend != IoBackendPreference::Epoll);
+    scfg.block_mode = cfg.server.block_mode;
+    scfg.block_ipv4 = cfg.server.block_ipv4;
+    scfg.block_ipv6 = cfg.server.block_ipv6;
+    scfg.blocked_response_ttl = cfg.server.blocked_response_ttl;
+    scfg.ratelimit_qps = cfg.server.ratelimit_qps;
+    scfg.allowed_clients = cfg.server.allowed_clients;
+    scfg.disallowed_clients = cfg.server.disallowed_clients;
+    scfg.disallowed_domains = cfg.server.disallowed_domains;
+    scfg.metrics = &metrics;
+    scfg.query_log = &query_log;
+    scfg.stats_collector = &stats_collector;
+    scfg.protection = &protection;
+    scfg.worker_id = i;
+    if (i == 0) {
+      scfg.encrypted_listeners = enc_listeners;
+    }
+    auto srv = DnsServer::create(scfg, resolver.backend(), &rule_store, &client_registry);
+    if (!srv) {
+      std::println(stderr, "nxdrop: failed to create DNS worker {}: {}", i, srv.error().message);
+      return std::unexpected(srv.error());
+    }
+    workers.push_back(std::move(*srv));
+  }
+  return workers;
+}
+
+void run_signal_and_dhcp_loop(DaemonSignals signals, const std::atomic<bool> &restart_stop,
+                              ClientRegistry &client_registry, const std::string &dhcp_path, RuleManager &rule_manager,
+                              const RuleStore &rule_store, const StatsCollector &stats_collector,
+                              const std::string &stats_path) {
   auto last_dhcp_check = std::chrono::steady_clock::now();
   auto last_stats_save = last_dhcp_check;
-  while (signals.stop_requested == nullptr || *signals.stop_requested == 0) {
+  while ((signals.stop_requested == nullptr || *signals.stop_requested == 0) &&
+         !restart_stop.load(std::memory_order_acquire)) {
     if (signals.reload_requested != nullptr && *signals.reload_requested != 0) {
       *signals.reload_requested = 0;
       maybe_reload_dhcp_leases(client_registry, dhcp_path);
@@ -335,56 +381,48 @@ int run_daemon(const NxdropConfig &cfg, const std::string &config_path, DaemonSi
                    st.error().message);
     }
   }
+  std::atomic<bool> restart_stop{false};
+  std::mutex restart_mu;
+  std::string pending_restart_path;
+  SelfUpdater self_updater(cfg.updates, config_path,
+                           [&restart_stop, &restart_mu, &pending_restart_path](const std::string &exec_path) {
+                             {
+                               const std::scoped_lock lock(restart_mu);
+                               pending_restart_path = exec_path;
+                             }
+                             restart_stop.store(true, std::memory_order_release);
+                           });
+  UpdateCheckScheduler update_scheduler(&self_updater, cfg.updates);
+
   ProtectionController protection;
   ConfigManager config_manager(cfg, config_path, resolver.get(), &rule_manager, &rule_store, &list_scheduler,
-                               &validate_daemon_config, &client_registry);
+                               &validate_daemon_config, &client_registry,
+                               [&self_updater, &update_scheduler](const UpdatesConfig &next_updates) {
+                                 self_updater.apply_config(next_updates);
+                                 update_scheduler.apply_config(next_updates);
+                               });
   rule_manager.set_persist_callback([&config_manager] { config_manager.persist_rules_snapshot(); });
 
   std::unique_ptr<AdminServer> admin_server;
   if (cfg.admin.enabled) {
     auto admin_res = NXDROP_TU::start_admin_server(cfg.admin, config_path, metrics, query_log, stats_collector,
                                                    annotator.get(), rule_store, resolver.get(), &protection,
-                                                   rule_manager, config_manager, client_registry);
+                                                   rule_manager, config_manager, client_registry, self_updater);
     if (!admin_res) {
       return 1;
     }
     admin_server = std::move(*admin_res);
   }
 
-  std::vector<std::unique_ptr<DnsServer>> workers;
-  workers.reserve(worker_count);
-  for (std::uint32_t i = 0; i < worker_count; ++i) {
-    DnsServerConfig scfg{};
-    scfg.bind_addr = *udp_addr;
-    scfg.reuse_port = cfg.server.reuse_port || worker_count > 1U;
-    scfg.io_config.preference = cfg.server.io_backend;
-    scfg.io_config.prefer_io_uring = (cfg.server.io_backend != IoBackendPreference::Epoll);
-    scfg.block_mode = cfg.server.block_mode;
-    scfg.block_ipv4 = cfg.server.block_ipv4;
-    scfg.block_ipv6 = cfg.server.block_ipv6;
-    scfg.blocked_response_ttl = cfg.server.blocked_response_ttl;
-    scfg.ratelimit_qps = cfg.server.ratelimit_qps;
-    scfg.allowed_clients = cfg.server.allowed_clients;
-    scfg.disallowed_clients = cfg.server.disallowed_clients;
-    scfg.disallowed_domains = cfg.server.disallowed_domains;
-    scfg.metrics = &metrics;
-    scfg.query_log = &query_log;
-    scfg.stats_collector = &stats_collector;
-    scfg.protection = &protection;
-    scfg.worker_id = i;
-    if (i == 0) {
-      scfg.encrypted_listeners = *enc_listeners;
+  auto workers_res = NXDROP_TU::create_dns_workers(cfg, worker_count, *udp_addr, *enc_listeners, metrics, query_log,
+                                                   stats_collector, protection, *resolver, rule_store, client_registry);
+  if (!workers_res) {
+    if (admin_server) {
+      admin_server->stop();
     }
-    auto srv = DnsServer::create(scfg, resolver->backend(), &rule_store, &client_registry);
-    if (!srv) {
-      std::println(stderr, "nxdrop: failed to create DNS worker {}: {}", i, srv.error().message);
-      if (admin_server) {
-        admin_server->stop();
-      }
-      return 1;
-    }
-    workers.push_back(std::move(*srv));
+    return 1;
   }
+  std::vector<std::unique_ptr<DnsServer>> workers = std::move(*workers_res);
 
   std::vector<std::thread> worker_threads;
   worker_threads.reserve(workers.size());
@@ -402,15 +440,20 @@ int run_daemon(const NxdropConfig &cfg, const std::string &config_path, DaemonSi
                                     },
                                     cfg.admin.query_log_flush_secs);
 
+  // Admin listener and all DNS workers are bound successfully; clear any pending update marker.
+  self_updater.mark_startup_healthy();
+
   list_scheduler.start();
+  update_scheduler.start();
   query_log_flusher.start();
 
   std::println("nxdrop {} running (workers={}, udp={}, io_backend={}, rules={})", kVersion, worker_count,
                cfg.server.listen_udp, workers.front()->io_backend_name(), rule_store.load()->rule_count);
 
-  NXDROP_TU::run_signal_and_dhcp_loop(signals, client_registry, cfg.rules.dhcp_leases_path, rule_manager, rule_store,
-                                      stats_collector, cfg.admin.stats_path);
+  NXDROP_TU::run_signal_and_dhcp_loop(signals, restart_stop, client_registry, cfg.rules.dhcp_leases_path, rule_manager,
+                                      rule_store, stats_collector, cfg.admin.stats_path);
 
+  update_scheduler.stop();
   list_scheduler.stop();
   if (admin_server) {
     admin_server->stop();
@@ -429,6 +472,11 @@ int run_daemon(const NxdropConfig &cfg, const std::string &config_path, DaemonSi
       std::println(stderr, "nxdrop: warning: failed to save stats on shutdown to '{}': {}", cfg.admin.stats_path,
                    st.error().message);
     }
+  }
+  self_updater.stop();
+  if (signals.restart_exec_path != nullptr && restart_stop.load(std::memory_order_acquire)) {
+    const std::scoped_lock lock(restart_mu);
+    *signals.restart_exec_path = pending_restart_path;
   }
   return 0;
 }

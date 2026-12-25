@@ -32,6 +32,7 @@ TARGETS: dict[str, FuzzTarget] = {
     "rules": FuzzTarget("rules", "fuzz_rule_engine", "corpus_rules", "rules.dict"),
     "fetcher": FuzzTarget("fetcher", "fuzz_list_fetcher", "corpus_fetcher", "fetcher.dict"),
     "transport": FuzzTarget("transport", "fuzz_transport_and_stats", "corpus_transport", "transport_stats.dict"),
+    "self_update": FuzzTarget("self_update", "fuzz_self_update", "corpus_self_update", ""),
 }
 
 
@@ -113,6 +114,16 @@ def ensure_seed_corpora() -> None:
         # Mode 4: Upstream URL.
         (transport_dir / "upstream_url.bin").write_bytes(b"\x04https://[2606:4700:4700::1111]:443/dns-query")
 
+    upd_dir = BUILD_DIR / TARGETS["self_update"].corpus
+    if not any(upd_dir.iterdir()):
+        (upd_dir / "semver.bin").write_bytes(b"\x00v0.2.0-rc.1+build.42")
+        (upd_dir / "releases_json.bin").write_bytes(
+            b'\x01[{"tag_name":"v0.2.0","draft":false,"prerelease":false,"assets":[{"name":"nxdrop-v0.2.0-linux-x86_64.tar.zst","browser_download_url":"https://github.com/a.tar.zst"}]}]'
+        )
+        (upd_dir / "sha256sums.bin").write_bytes(
+            b"\x02" + (b"0123456789abcdef" * 4) + b" *nxdrop-v0.2.0-linux-x86_64.tar.zst\n"
+        )
+
 
 def build_targets(selected: list[FuzzTarget]) -> None:
     if not (BUILD_DIR / "build.ninja").exists():
@@ -132,7 +143,7 @@ def run_target(target: FuzzTarget, args: argparse.Namespace) -> None:
         f"-artifact_prefix={ART_DIR / (target.binary + '-')}",
         "-print_final_stats=1",
     ]
-    if dict_path.is_file():
+    if target.dictionary and dict_path.is_file():
         cmd.append(f"-dict={dict_path}")
     if args.time > 0:
         cmd.append(f"-max_total_time={args.time}")
@@ -151,7 +162,7 @@ def parse_args() -> argparse.Namespace:
         "target",
         nargs="?",
         default="all",
-        choices=["all", "dns", "rules", "fetcher", "transport", "build-only"],
+        choices=["all", "dns", "rules", "fetcher", "transport", "self_update", "build-only"],
         help="Fuzzer target to build and run (default: all)",
     )
     parser.add_argument("--runs", type=int, default=int(os.environ.get("NXDROP_FUZZ_RUNS", "200000")))

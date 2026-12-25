@@ -18,8 +18,8 @@ Download the release tarball for glibc (`linux-x86_64` / `linux-arm64`) or Alpin
 
 ```bash
 sha256sum -c --ignore-missing SHA256SUMS.txt
-gh attestation verify nxdrop-v0.1.0-linux-x86_64.tar.gz --repo R-Goc/nxdrop
-tar -xzf nxdrop-v0.1.0-linux-x86_64.tar.gz
+gh attestation verify nxdrop-v0.1.0-linux-x86_64.tar.zst --repo R-Goc/nxdrop
+tar --zstd -xf nxdrop-v0.1.0-linux-x86_64.tar.zst
 ```
 
 Release binaries target Linux with OpenSSL 3.5+ (glibc) or Alpine 3.23+ (musl) and ship with ThinLTO, forward-edge CFI, PIE, stack-protector-strong, stack-clash protection, CET or PAC/BTI, `_FORTIFY_SOURCE=3`, `_GLIBCXX_ASSERTIONS`, full RELRO, and `mimalloc` by default.

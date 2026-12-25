@@ -133,3 +133,9 @@ query_log_compress = true     # true = zstd-compressed TSV frames (.zst appended
 query_log_max_bytes = 0       # 0 = unlimited (daily UTC rotation only), >0 = also rotate at size cap
 query_log_retention_days = 30 # 0 = keep forever, default 30, max 3650
 # stats_path = "/var/lib/nxdrop/stats.bin" # persist 24h time-series & Top-N stats across restarts
+
+[updates]
+allow_self_update = true
+auto_check = false
+check_interval_secs = 86400
+channel = "stable"
