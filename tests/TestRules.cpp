@@ -1184,6 +1184,7 @@ TEST_CASE("RuleManager::add_filter_list rejects destination path owned by anothe
     ServerGuard(ServerGuard &&) = delete;
     ServerGuard &operator=(ServerGuard &&) = delete;
     ~ServerGuard() {
+      svr->wait_until_ready();
       svr->stop();
       if (t->joinable()) {
         t->join();
@@ -1191,6 +1192,7 @@ TEST_CASE("RuleManager::add_filter_list rejects destination path owned by anothe
     }
   };
   const ServerGuard guard(&remote_svr, &svr_thread);
+  remote_svr.wait_until_ready();
 
   const std::vector<FilterListConfig> initial_lists{
       FilterListConfig{
