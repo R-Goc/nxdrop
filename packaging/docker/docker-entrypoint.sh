@@ -23,7 +23,7 @@ for arg in "$@"; do
   esac
 done
 
-if [ "$has_supervise" = "0" ] && [ "${NXDROP_DISABLE_SELF_UPDATE:-0}" != "1" ]; then
+if [ "$has_supervise" = "0" ]; then
   set -- --supervise "$@"
 fi
 
@@ -60,7 +60,7 @@ if [ "$(id -u)" = "0" ]; then
     fi
   fi
   if [ "${NXDROP_ALLOW_ROOT:-0}" != "1" ]; then
-    echo "nxdrop: unable to drop privileges to 'nxdrop' with writable $data_dir and accessible /etc/nxdrop (writable or readable /etc/nxdrop/config.toml); run with --user and writable volumes, allow CAP_SETUID/CAP_SETGID/CAP_CHOWN, or set NXDROP_ALLOW_ROOT=1" >&2
+    echo "nxdrop: unable to drop privileges to 'nxdrop' with writable $data_dir and accessible /etc/nxdrop (writable or readable /etc/nxdrop/config.toml); run with --user (and --sysctl net.ipv4.ip_unprivileged_port_start=53 or unprivileged ports) and writable volumes, allow CAP_SETUID/CAP_SETGID/CAP_CHOWN, or set NXDROP_ALLOW_ROOT=1" >&2
     exit 1
   fi
 else

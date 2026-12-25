@@ -86,7 +86,9 @@ void strip_trailing_separators(std::filesystem::path &path) {
 }
 
 [[nodiscard]] Result<std::filesystem::path> canonicalize_with_tail(const std::filesystem::path &cur,
-                                                                   const std::vector<std::filesystem::path> &tail) {
+                                                                   const std::vector<std::filesystem::path> &tail,
+                                                                   bool &had_dotdot) {
+  had_dotdot = false;
   std::error_code ec;
   std::filesystem::path resolved = std::filesystem::canonical(cur, ec);
   if (ec) {
@@ -98,6 +100,7 @@ void strip_trailing_separators(std::filesystem::path &path) {
   std::int64_t depth = 0;
   for (const auto &seg : tail | std::views::reverse) {
     if (seg == "..") {
+      had_dotdot = true;
       if (depth == 0) {
         return std::unexpected(
             Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "path escapes existing directory"});
@@ -114,6 +117,20 @@ void strip_trailing_separators(std::filesystem::path &path) {
   return normalized;
 }
 
+[[nodiscard]] bool is_descendant_path(const std::filesystem::path &candidate, const std::filesystem::path &base,
+                                      bool allow_equal) {
+  auto base_it = base.begin();
+  const auto base_end = base.end();
+  auto cand_it = candidate.begin();
+  const auto cand_end = candidate.end();
+  for (; base_it != base_end; ++base_it, ++cand_it) {
+    if (cand_it == cand_end || *cand_it != *base_it) {
+      return false;
+    }
+  }
+  return allow_equal || cand_it != cand_end;
+}
+
 [[nodiscard]] Result<std::filesystem::path> resolve_path_for_containment(std::string_view raw) {
   std::error_code ec;
   std::filesystem::path cur = std::filesystem::absolute(std::filesystem::path(raw), ec);
@@ -123,6 +140,7 @@ void strip_trailing_separators(std::filesystem::path &path) {
   }
   strip_trailing_separators(cur);
 
+  constexpr int kMaxSymlinkHops = 40;
   int symlink_hops = 0;
   std::vector<std::filesystem::path> tail;
 
@@ -136,7 +154,18 @@ void strip_trailing_separators(std::filesystem::path &path) {
         }
         continue;
       }
-      return canonicalize_with_tail(cur, tail);
+      bool had_dotdot = false;
+      auto normalized = canonicalize_with_tail(cur, tail, had_dotdot);
+      if (!normalized || !had_dotdot) {
+        return normalized;
+      }
+      if (++symlink_hops > kMaxSymlinkHops) {
+        return std::unexpected(
+            Error{.code = ErrorCode::InvalidArgument, .sys_errno = ELOOP, .message = "too many symlink levels"});
+      }
+      cur = std::move(*normalized);
+      tail.clear();
+      continue;
     }
 
     if (ec != std::errc::no_such_file_or_directory) {
@@ -289,17 +318,28 @@ Result<bool> is_path_within_directory(std::string_view candidate_path, std::stri
   if (!resolved_candidate) {
     return std::unexpected(resolved_candidate.error());
   }
-
-  auto base_it = resolved_base->begin();
-  const auto base_end = resolved_base->end();
-  auto cand_it = resolved_candidate->begin();
-  const auto cand_end = resolved_candidate->end();
-  for (; base_it != base_end; ++base_it, ++cand_it) {
-    if (cand_it == cand_end || *cand_it != *base_it) {
-      return false;
-    }
+  if (!NXDROP_TU::is_descendant_path(*resolved_candidate, *resolved_base, false)) {
+    return false;
   }
-  return cand_it != cand_end;
+
+  // Also ensure the destination parent directory itself resolves inside (or equal to) base_dir
+  // so atomic temp-file + rename over an outside symlink pointing inside base_dir is rejected.
+  std::error_code ec;
+  std::filesystem::path abs_cand = std::filesystem::absolute(std::filesystem::path(candidate_path), ec);
+  if (ec) {
+    return std::unexpected(
+        Error{.code = ErrorCode::IoError, .sys_errno = ec.value(), .message = "failed to resolve path"});
+  }
+  NXDROP_TU::strip_trailing_separators(abs_cand);
+  const std::filesystem::path cand_parent = abs_cand.parent_path();
+  if (cand_parent.empty() || cand_parent == abs_cand) {
+    return false;
+  }
+  const auto resolved_parent = NXDROP_TU::resolve_path_for_containment(cand_parent.string());
+  if (!resolved_parent) {
+    return std::unexpected(resolved_parent.error());
+  }
+  return NXDROP_TU::is_descendant_path(*resolved_parent, *resolved_base, true);
 }
 
 } // namespace nxdrop

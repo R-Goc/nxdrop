@@ -1511,6 +1511,19 @@ TEST_CASE("is_path_within_directory enforces strict containment across missing s
   REQUIRE(sym_dir_res.has_value());
   CHECK_FALSE(*sym_dir_res);
 
+  // Missing component followed by '..' exposing a symlink must still resolve the symlink and fail containment.
+  const auto missing_dotdot_sym =
+      is_path_within_directory((base / "missing" / ".." / "escape_dir" / "payload.txt").string(), base.string());
+  REQUIRE(missing_dotdot_sym.has_value());
+  CHECK_FALSE(*missing_dotdot_sym);
+
+  // An outside symlink pointing inside base_dir must be rejected so atomic rename cannot replace it outside base_dir.
+  const auto outside_link_to_inside = outside / "link_to_inside.txt";
+  std::filesystem::create_symlink(base / "sub" / "ok.txt", outside_link_to_inside);
+  const auto outside_link_res = is_path_within_directory(outside_link_to_inside.string(), base.string());
+  REQUIRE(outside_link_res.has_value());
+  CHECK_FALSE(*outside_link_res);
+
   std::filesystem::remove_all(root);
 }
 
@@ -1536,6 +1549,10 @@ TEST_CASE("RuleManager::add_filter_list rejects paths outside lists_dir and acce
   }
   const auto symlink_escape = lists_dir / "escape.txt";
   std::filesystem::create_symlink(outside_file, symlink_escape);
+  const auto symlink_escape_dir = lists_dir / "escape_dir";
+  std::filesystem::create_symlink(outside_dir, symlink_escape_dir);
+  const auto outside_link_to_inside = outside_dir / "outside_link.txt";
+  std::filesystem::create_symlink(valid_file, outside_link_to_inside);
 
   RuleStore store;
   RuleManager mgr({}, {}, lists_dir.string(), 0, &store, nullptr);
@@ -1579,6 +1596,30 @@ TEST_CASE("RuleManager::add_filter_list rejects paths outside lists_dir and acce
   REQUIRE_FALSE(sym_escape.has_value());
   CHECK(sym_escape.error().code == ErrorCode::InvalidArgument);
   CHECK(sym_escape.error().message == "filter list path must be inside lists_dir");
+
+  const auto missing_dotdot_escape = mgr.add_filter_list(FilterListConfig{
+      .name = "missing-dotdot-escape",
+      .path = (lists_dir / "missing" / ".." / "escape_dir" / "payload.txt").string(),
+      .url = "",
+      .enabled = true,
+      .whitelist = false,
+      .clients = {},
+      .tags = {},
+  });
+  REQUIRE_FALSE(missing_dotdot_escape.has_value());
+  CHECK(missing_dotdot_escape.error().code == ErrorCode::InvalidArgument);
+
+  const auto outside_link_escape = mgr.add_filter_list(FilterListConfig{
+      .name = "outside-link-escape",
+      .path = outside_link_to_inside.string(),
+      .url = "",
+      .enabled = true,
+      .whitelist = false,
+      .clients = {},
+      .tags = {},
+  });
+  REQUIRE_FALSE(outside_link_escape.has_value());
+  CHECK(outside_link_escape.error().code == ErrorCode::InvalidArgument);
 
   const auto ok = mgr.add_filter_list(FilterListConfig{
       .name = "valid-contained",

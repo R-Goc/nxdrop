@@ -20,10 +20,16 @@ start_service() {
 	procd_set_param command "$PROG" --config "$CONF"
 	procd_set_param user nxdrop
 	procd_set_param group nxdrop
-	if [ -f "$CAP_FILE" ]; then
-		procd_set_param capabilities "$CAP_FILE"
-	fi
 	procd_set_param no_new_privs 1
+	if [ -x /sbin/ujail ] && [ -f "$CAP_FILE" ]; then
+		procd_add_jail nxdrop log
+		procd_set_param capabilities "$CAP_FILE"
+		procd_add_jail_mount "$CONF" /etc/hosts /etc/resolv.conf
+		[ -d /etc/ssl ] && procd_add_jail_mount /etc/ssl
+		[ -d /tmp/resolv.conf.d ] && procd_add_jail_mount /tmp/resolv.conf.d
+		[ -f /tmp/dhcp.leases ] && procd_add_jail_mount /tmp/dhcp.leases
+		procd_add_jail_mount_rw /etc/nxdrop /var/lib/nxdrop
+	fi
 	procd_set_param file "$CONF"
 	procd_set_param respawn 3600 5 5
 	procd_set_param stdout 1

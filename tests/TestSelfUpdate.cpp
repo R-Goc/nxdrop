@@ -585,13 +585,20 @@ TEST_CASE("Supervisor filename validation and wire protocol", "[update][supervis
   CHECK_FALSE(resp_err->ok);
   CHECK(resp_err->error == "bad file line2");
 
-  // Long rollback reason is clamped to fit kMaxSupervisorWireBytes
+  // Long rollback reason is clamped to fit kMaxSupervisorWireBytes, while long paths (>512B combined) stay intact.
   SupervisorBootInfo long_bi = bi;
-  long_bi.last_rollback_reason = std::string(1024U, 'x');
+  long_bi.staging_dir = "/" + std::string(300U, 's') + "/staging";
+  long_bi.update_bin_dir = "/" + std::string(300U, 'b') + "/bin";
+  long_bi.last_rollback_reason = std::string(kMaxSupervisorWireBytes, 'x');
   const std::string long_wire = supervisor_detail::format_supervisor_response(
       SupervisorResponse{.ok = true, .payload = supervisor_detail::format_boot_info_payload(long_bi), .error = {}});
   CHECK(long_wire.size() <= kMaxSupervisorWireBytes);
-  CHECK(supervisor_detail::parse_supervisor_response(long_wire).has_value());
+  const auto long_resp = supervisor_detail::parse_supervisor_response(long_wire);
+  REQUIRE(long_resp.has_value());
+  const auto long_parsed = supervisor_detail::parse_boot_info_payload(long_resp->payload);
+  REQUIRE(long_parsed.has_value());
+  CHECK(long_parsed->staging_dir == long_bi.staging_dir);
+  CHECK(long_parsed->update_bin_dir == long_bi.update_bin_dir);
 }
 
 TEST_CASE("Supervisor binary selection and crash recovery", "[update][supervisor]") {
@@ -746,7 +753,7 @@ fd = int(os.environ['NXDROP_SUPERVISOR_FD'])
 sock = socket.socket(fileno=fd)
 def rpc(msg):
     sock.sendall(msg.encode())
-    return sock.recv(512).decode()
+    return sock.recv(9216).decode()
 assert os.path.exists("{}"), "pending_update must exist on Gen 2 boot"
 bi = rpc("BOOT_INFO")
 assert bi.startswith("OK\n1\t0.1.2\t"), f"unexpected boot info: {{bi!r}}"
@@ -774,7 +781,7 @@ report = "{}"
 sock = socket.socket(fileno=fd)
 def rpc(msg):
     sock.sendall(msg.encode())
-    return sock.recv(512).decode()
+    return sock.recv(9216).decode()
 bi = rpc("BOOT_INFO")
 assert bi.startswith("OK\n"), bi
 if not os.path.exists(report):
@@ -790,6 +797,10 @@ if not os.path.exists(report):
     shutil.copyfile("{}", staged)
     os.chmod(staged, 0o600)
     assert rpc("APPLY\nnxdrop.staged.1\n0.2.0") == "OK"
+    pending = os.path.join(os.environ['NXDROP_UPDATE_BIN_DIR'], "pending_update")
+    assert os.path.exists(pending), "pending_update must be persisted before APPLY returns OK"
+    assert rpc("HEALTHY").startswith("ERR\n"), "retiring worker must not clear candidate pending_update"
+    assert os.path.exists(pending), "pending_update must survive retiring worker HEALTHY"
     with open(report, "a") as f:
         f.write("GEN1_OK\n")
 else:

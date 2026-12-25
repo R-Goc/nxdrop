@@ -18,6 +18,7 @@
 #include <filesystem>
 #include <httplib.h>
 #include <io/SocketUtil.hpp>
+#include <linux/landlock.h>
 #include <linux/sched.h>
 #include <netinet/in.h>
 #include <obs/Metrics.hpp>
@@ -61,6 +62,37 @@ struct TempDir {
   TempDir(const TempDir &) = delete;
   TempDir &operator=(const TempDir &) = delete;
 };
+
+[[nodiscard]] constexpr bool test_under_sanitizer() noexcept {
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+  return true;
+#elifdef __has_feature
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer) || __has_feature(memory_sanitizer)
+  return true;
+#else
+  return false;
+#endif
+#else
+  return false;
+#endif
+}
+
+[[nodiscard]] bool host_supports_landlock() noexcept {
+#ifdef SYS_landlock_create_ruleset
+  return ::syscall(SYS_landlock_create_ruleset, nullptr, std::size_t{0}, LANDLOCK_CREATE_RULESET_VERSION) >= 1;
+#else
+  return false;
+#endif
+}
+
+[[nodiscard]] bool host_supports_seccomp() noexcept {
+#if defined(__x86_64__) || defined(__aarch64__) || defined(__arm__) || defined(__i386__) ||                            \
+    (defined(__riscv) && defined(__riscv_xlen) && (__riscv_xlen == 64)) || defined(__mips__)
+  return ::prctl(PR_GET_SECCOMP, 0, 0, 0, 0) >= 0;
+#else
+  return false;
+#endif
+}
 
 const LandlockRule *find_rule(const SandboxPlan &plan, std::string_view path) {
   for (const LandlockRule &rule : plan.fs_rules) {
@@ -778,34 +810,44 @@ TEST_CASE("apply_sandbox enforces dumpable, cap-drop, no_new_privs, Landlock, an
   CHECK(res.get_no_new_privs == 1);
   CHECK(res.caps_all_zero);
 
-  if (res.dumpable_cleared) {
+  if constexpr (!test_under_sanitizer()) {
+    REQUIRE(res.dumpable_cleared);
     CHECK(res.get_dumpable == 0);
+  } else {
+    CHECK_FALSE(res.dumpable_cleared);
   }
 
   CHECK(res.rw_write_rename_ok);
   CHECK(res.ro_read_ok);
 
-  if (res.landlock_applied) {
-    INFO("Landlock ABI: " << res.landlock_abi);
-    CHECK(res.landlock_abi >= 1);
-    CHECK(res.ro_write_errno == EACCES);
-    CHECK(res.forbidden_read_errno == EACCES);
-    CHECK(res.forbidden_write_errno == EACCES);
-  }
+  if constexpr (!test_under_sanitizer()) {
+    if (host_supports_landlock()) {
+      REQUIRE(res.landlock_applied);
+      INFO("Landlock ABI: " << res.landlock_abi);
+      CHECK(res.landlock_abi >= 1);
+      CHECK(res.ro_write_errno == EACCES);
+      CHECK(res.forbidden_read_errno == EACCES);
+      CHECK(res.forbidden_write_errno == EACCES);
+    }
 
-  if (res.seccomp_applied) {
-    CHECK(res.execve_errno == EPERM);
+    if (host_supports_seccomp()) {
+      REQUIRE(res.seccomp_applied);
+      CHECK(res.execve_errno == EPERM);
 #ifdef SYS_fork
-    CHECK(res.sys_fork_errno == EPERM);
+      CHECK(res.sys_fork_errno == EPERM);
 #endif
-    CHECK(res.libc_fork_errno == EPERM);
+      CHECK(res.libc_fork_errno == EPERM);
 #ifdef SYS_clone
-    CHECK(res.clone_newuser_errno == EPERM);
+      CHECK(res.clone_newuser_errno == EPERM);
 #endif
 #ifdef __x86_64__
-    CHECK(res.x32_syscall_errno == EPERM);
+      CHECK(res.x32_syscall_errno == EPERM);
 #endif
-    CHECK(res.ptrace_errno == EPERM);
+      CHECK(res.ptrace_errno == EPERM);
+    }
+  } else {
+    CHECK_FALSE(res.landlock_applied);
+    CHECK_FALSE(res.seccomp_applied);
   }
 
   CHECK(res.thread_ok);
@@ -856,8 +898,13 @@ TEST_CASE("daemon bind-then-sandbox keeps single thread and serves HTTP and DNS 
   REQUIRE(res.apply_ok);
   CHECK(res.http_status == 200);
   CHECK(res.dns_blocked_ok);
-  if (res.landlock_applied) {
-    CHECK(res.forbidden_open_errno == EACCES);
+  if constexpr (!test_under_sanitizer()) {
+    if (host_supports_landlock()) {
+      REQUIRE(res.landlock_applied);
+      CHECK(res.forbidden_open_errno == EACCES);
+    }
+  } else {
+    CHECK_FALSE(res.landlock_applied);
   }
 }
 

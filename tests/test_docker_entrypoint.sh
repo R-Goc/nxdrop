@@ -19,7 +19,7 @@ if [ "\${1:-}" = "--version" ]; then
   echo "nxdrop $_ver"
   exit 0
 fi
-printf 'IMAGE_BIN=%s DATA_DIR=%s UPDATE_BIN_DIR=%s STAGING_DIR=%s ARGS=%s\n' "\${NXDROP_IMAGE_BIN:-}" "\${NXDROP_DATA_DIR:-}" "\${NXDROP_UPDATE_BIN_DIR:-}" "\${NXDROP_UPDATE_STAGING_DIR:-}" "\$*"
+printf 'IMAGE_BIN=%s DATA_DIR=%s UPDATE_BIN_DIR=%s STAGING_DIR=%s DISABLE_SELF_UPDATE=%s ARGS=%s\n' "\${NXDROP_IMAGE_BIN:-}" "\${NXDROP_DATA_DIR:-}" "\${NXDROP_UPDATE_BIN_DIR:-}" "\${NXDROP_UPDATE_STAGING_DIR:-}" "\${NXDROP_DISABLE_SELF_UPDATE:-}" "\$*"
 EOF
   chmod 0755 "$_path"
 }
@@ -69,14 +69,15 @@ assert_contains "$out" "IMAGE_BIN=$NXDROP_IMAGE_BIN" "entrypoint must export NXD
 assert_contains "$out" "UPDATE_BIN_DIR=$NXDROP_UPDATE_BIN_DIR" "entrypoint must export NXDROP_UPDATE_BIN_DIR"
 assert_contains "$out" "ARGS=--supervise --config /etc/nxdrop/config.toml" "default launch should prepend --supervise"
 
-# 2. NXDROP_DISABLE_SELF_UPDATE=1 omits --supervise while still exporting env vars.
+# 2. NXDROP_DISABLE_SELF_UPDATE=1 still wraps with --supervise so managed-binary selection
+#    and pending_update crash recovery remain active, while preserving the kill-switch env var.
 run_case disable_self_update "0.1.2"
 export NXDROP_DISABLE_SELF_UPDATE=1
 out="$(sh "$ENTRYPOINT" --config /etc/nxdrop/config.toml)"
 assert_contains "$out" "IMAGE_BIN=$NXDROP_IMAGE_BIN" "disabled launch must still export NXDROP_IMAGE_BIN"
 assert_contains "$out" "UPDATE_BIN_DIR=$NXDROP_UPDATE_BIN_DIR" "disabled launch must still export NXDROP_UPDATE_BIN_DIR"
-assert_contains "$out" "ARGS=--config /etc/nxdrop/config.toml" "disabled launch should pass original args"
-assert_not_contains "$out" "--supervise" "disabled launch must omit --supervise"
+assert_contains "$out" "DISABLE_SELF_UPDATE=1" "disabled launch must preserve NXDROP_DISABLE_SELF_UPDATE=1"
+assert_contains "$out" "ARGS=--supervise --config /etc/nxdrop/config.toml" "disabled launch must keep --supervise for binary selection and recovery"
 
 # 3. CLI fast-path --version bypasses wrapping cleanly.
 run_case fastpath_version "0.1.2"

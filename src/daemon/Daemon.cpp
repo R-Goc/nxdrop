@@ -520,15 +520,19 @@ int run_daemon(const NxdropConfig &cfg, const std::string &config_path, DaemonSi
     return 1;
   }
 
-  // Admin listener, DNS workers, and in-process sandbox are all up; clear any pending update marker
-  // so any earlier startup or sandbox failure triggers automatic supervisor rollback.
-  self_updater.mark_startup_healthy();
+  for (const auto &w : workers) {
+    w->ensure_async_workers_started();
+  }
 
   std::vector<std::thread> worker_threads;
   worker_threads.reserve(workers.size());
   for (const auto &w : workers) {
     worker_threads.emplace_back([ptr = w.get()] { ptr->run(); });
   }
+
+  // Admin listener, in-process sandbox, and DNS workers (including async pools) are all up;
+  // clear any pending update marker only after startup succeeds so failures trigger rollback.
+  self_updater.mark_startup_healthy();
 
   QueryLogFlusher query_log_flusher(query_log,
                                     QueryLogFlushOptions{

@@ -185,9 +185,9 @@ namespace {
 }
 
 [[nodiscard]] Result<bool> apply_rule_manager_updates(const NxdropConfig &cur, const NxdropConfig &next,
-                                                      const std::string &config_path, bool rules_changed,
-                                                      bool services_changed, RuleManager *rule_manager,
-                                                      ListUpdateScheduler *scheduler) {
+                                                      const std::string &config_path, bool list_grant_restart,
+                                                      bool rules_changed, bool services_changed,
+                                                      RuleManager *rule_manager, ListUpdateScheduler *scheduler) {
   if (cur.rules.update_interval_secs != next.rules.update_interval_secs) {
     if (rule_manager != nullptr) {
       rule_manager->set_update_interval_secs(next.rules.update_interval_secs);
@@ -196,7 +196,7 @@ namespace {
       scheduler->set_interval_secs(next.rules.update_interval_secs);
     }
   }
-  if (cur.rules.lists_dir != next.rules.lists_dir && rule_manager != nullptr) {
+  if (!list_grant_restart && cur.rules.lists_dir != next.rules.lists_dir && rule_manager != nullptr) {
     rule_manager->set_lists_dir(resolve_lists_dir(next.rules.lists_dir, config_path));
   }
   bool reloaded_rules = false;
@@ -230,7 +230,7 @@ namespace {
       continue;
     }
     const bool already_present = std::ranges::any_of(current.rules.lists, [&](const FilterListConfig &cur_fl) {
-      return !cur_fl.url.empty() && cur_fl.path == fl.path;
+      return !cur_fl.url.empty() && cur_fl.url == fl.url && cur_fl.path == fl.path;
     });
     if (lists_dir_changed || !already_present) {
       const auto within = is_path_within_directory(fl.path, next_lists_dir);
@@ -242,6 +242,29 @@ namespace {
     }
   }
   return {};
+}
+
+[[nodiscard]] bool list_paths_require_restart(const NxdropConfig &current, const NxdropConfig &next,
+                                              const std::string &config_path) {
+  if (current.rules.lists_dir != next.rules.lists_dir) {
+    return true;
+  }
+  const std::string cur_lists_dir = resolve_lists_dir(current.rules.lists_dir, config_path);
+  for (const FilterListConfig &fl : next.rules.lists) {
+    if (fl.path.empty()) {
+      continue;
+    }
+    const bool already_present = std::ranges::any_of(
+        current.rules.lists, [&](const FilterListConfig &cur_fl) { return cur_fl.path == fl.path; });
+    if (already_present) {
+      continue;
+    }
+    const auto within = is_path_within_directory(fl.path, cur_lists_dir);
+    if (!within || !*within) {
+      return true;
+    }
+  }
+  return false;
 }
 
 } // namespace
@@ -290,11 +313,12 @@ Result<ConfigSaveResult> ConfigManager::save(std::string_view toml_text) {
     next_client_defs = std::move(*defs);
   }
 
+  const bool list_grant_restart = list_paths_require_restart(current_, next_cfg, config_path_);
   const bool restart_required =
-      config_requires_restart(current_, next_cfg, clients_changed, client_registry_ != nullptr);
+      list_grant_restart || config_requires_restart(current_, next_cfg, clients_changed, client_registry_ != nullptr);
 
-  const bool rules_changed =
-      current_.rules.lists != next_cfg.rules.lists || current_.rules.custom_rules != next_cfg.rules.custom_rules;
+  const bool rules_changed = !list_grant_restart && (current_.rules.lists != next_cfg.rules.lists ||
+                                                     current_.rules.custom_rules != next_cfg.rules.custom_rules);
   const bool services_changed = current_.rules.blocked_services != next_cfg.rules.blocked_services ||
                                 current_.rules.safe_search_enabled != next_cfg.rules.safe_search_enabled ||
                                 current_.rules.safe_search_engines != next_cfg.rules.safe_search_engines ||
@@ -308,8 +332,8 @@ Result<ConfigSaveResult> ConfigManager::save(std::string_view toml_text) {
     resolver_->set_policy(next_cfg.upstreams.policy);
   }
 
-  const auto reloaded_res = apply_rule_manager_updates(current_, next_cfg, config_path_, rules_changed,
-                                                       services_changed, rule_manager_, scheduler_);
+  const auto reloaded_res = apply_rule_manager_updates(current_, next_cfg, config_path_, list_grant_restart,
+                                                       rules_changed, services_changed, rule_manager_, scheduler_);
   if (!reloaded_res) {
     return std::unexpected(reloaded_res.error());
   }

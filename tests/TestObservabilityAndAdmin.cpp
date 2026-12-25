@@ -4944,6 +4944,74 @@ enabled = true
                                             lists_dir, inside_path);
   const auto good_res = config_manager.save(good_toml);
   REQUIRE(good_res.has_value());
+  CHECK_FALSE(good_res->restart_required);
+
+  // Adding a local list outside lists_dir marks restart_required so Landlock grants can update cleanly.
+  const std::string local_outside_toml = std::format(R"(
+[server]
+listen_udp = "127.0.0.1:5353"
+
+[upstreams]
+servers = ["udp://1.1.1.1:53"]
+
+[rules]
+lists_dir = "{}"
+
+[[rules.lists]]
+name = "local-outside"
+path = "{}"
+enabled = true
+)",
+                                                     lists_dir, outside_path);
+  const auto local_outside_res = config_manager.save(local_outside_toml);
+  REQUIRE(local_outside_res.has_value());
+  CHECK(local_outside_res->restart_required);
+  CHECK_FALSE(local_outside_res->reloaded_rules);
+
+  // Legacy outside-path URL-backed list is only exempt if BOTH path and URL stay unchanged.
+  const std::string legacy_toml = std::format(R"(
+[server]
+listen_udp = "127.0.0.1:5353"
+
+[upstreams]
+servers = ["udp://1.1.1.1:53"]
+
+[rules]
+lists_dir = "{}"
+
+[[rules.lists]]
+name = "legacy"
+path = "{}"
+url = "https://lists.example.com/original.txt"
+enabled = true
+)",
+                                              lists_dir, outside_path);
+  REQUIRE(nxdrop::save_config_to_file(cfg_path.string(), legacy_toml).has_value());
+  auto legacy_cfg_res = nxdrop::load_config_from_file(cfg_path.string());
+  REQUIRE(legacy_cfg_res.has_value());
+  nxdrop::ConfigManager legacy_mgr(*legacy_cfg_res, cfg_path.string(), nullptr, nullptr, nullptr, nullptr);
+  CHECK(legacy_mgr.save(legacy_toml).has_value());
+
+  const std::string legacy_changed_url_toml = std::format(R"(
+[server]
+listen_udp = "127.0.0.1:5353"
+
+[upstreams]
+servers = ["udp://1.1.1.1:53"]
+
+[rules]
+lists_dir = "{}"
+
+[[rules.lists]]
+name = "legacy"
+path = "{}"
+url = "https://lists.example.com/attacker.txt"
+enabled = true
+)",
+                                                          lists_dir, outside_path);
+  const auto changed_url_res = legacy_mgr.save(legacy_changed_url_toml);
+  REQUIRE_FALSE(changed_url_res.has_value());
+  CHECK(changed_url_res.error().code == nxdrop::ErrorCode::InvalidArgument);
 
   std::filesystem::remove_all(tmp_dir, ec);
 }

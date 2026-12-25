@@ -13,7 +13,8 @@
 
 namespace nxdrop {
 
-inline constexpr std::size_t kMaxSupervisorWireBytes = 512U;
+inline constexpr std::size_t kMaxSupervisorPathBytes = 4096U;
+inline constexpr std::size_t kMaxSupervisorWireBytes = (kMaxSupervisorPathBytes * 2U) + 1024U;
 inline constexpr std::size_t kMaxStagedFilenameBytes = 128U;
 
 struct SupervisorOptions {

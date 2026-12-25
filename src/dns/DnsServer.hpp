@@ -115,6 +115,7 @@ public:
   DnsServer &operator=(DnsServer &&) = delete;
 
   [[nodiscard]] Status poll_once(int timeout_ms);
+  void ensure_async_workers_started();
   void run();
   void stop() noexcept;
 
@@ -174,7 +175,6 @@ private:
   void enqueue_background_refresh(std::span<const std::byte> query_wire, const SocketAddr &peer,
                                   const DnsQuestion &question, const ClientContext &client_ctx,
                                   std::shared_ptr<const RuleSnapshot> snapshot);
-  void ensure_async_workers_started();
   void async_worker_loop();
   [[nodiscard]] Result<std::size_t>
   finalize_resolved_response(std::span<const std::byte> query_wire, const DnsQuestion &question,

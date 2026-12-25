@@ -569,6 +569,7 @@ void DnsServer::drain_completed_replies() {
 void DnsServer::enqueue_background_refresh(std::span<const std::byte> query_wire, const SocketAddr &peer,
                                            const DnsQuestion &question, const ClientContext &client_ctx,
                                            std::shared_ptr<const RuleSnapshot> snapshot) {
+  ensure_async_workers_started();
   {
     const std::scoped_lock lock(job_mu_);
     if (workers_stopping_) {

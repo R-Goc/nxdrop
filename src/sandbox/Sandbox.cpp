@@ -388,9 +388,9 @@ void strip_trailing_separators(std::filesystem::path &path) {
   return AUDIT_ARCH_MIPSEL64;
 #elif defined(__mips__) && !defined(__MIPSEL__) && defined(_LP64)
   return AUDIT_ARCH_MIPS64;
-#elif defined(__mips__) && defined(__MIPSEL__) && defined(_ABIN32)
+#elif defined(__mips__) && defined(__MIPSEL__) && defined(_MIPS_SIM) && defined(_ABIN32) && (_MIPS_SIM == _ABIN32)
   return AUDIT_ARCH_MIPSEL64N32;
-#elif defined(__mips__) && !defined(__MIPSEL__) && defined(_ABIN32)
+#elif defined(__mips__) && !defined(__MIPSEL__) && defined(_MIPS_SIM) && defined(_ABIN32) && (_MIPS_SIM == _ABIN32)
   return AUDIT_ARCH_MIPS64N32;
 #elif defined(__mips__) && defined(__MIPSEL__)
   return AUDIT_ARCH_MIPSEL;

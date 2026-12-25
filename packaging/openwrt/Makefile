@@ -31,7 +31,7 @@ define Package/nxdrop
   SUBMENU:=IP Addresses and Names
   TITLE:=High-performance C++23 DNS ad and threat blocker
   URL:=https://github.com/R-Goc/nxdrop
-  DEPENDS:=+libstdcpp +libpcre2 +libopenssl +libzstd +libnghttp2 +libnghttp3 +libngtcp2
+  DEPENDS:=+libstdcpp +libpcre2 +libopenssl +libzstd +libnghttp2 +libnghttp3 +libngtcp2 +procd-ujail
   USERID:=nxdrop:nxdrop
 endef
 

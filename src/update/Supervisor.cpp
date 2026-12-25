@@ -160,6 +160,11 @@ void reset_child_signals() noexcept {
   return {val};
 }
 
+[[nodiscard]] bool is_self_update_disabled_env() {
+  const std::string raw = read_env_nonempty("NXDROP_DISABLE_SELF_UPDATE");
+  return raw == "1" || raw == "true" || raw == "TRUE" || raw == "yes" || raw == "YES";
+}
+
 [[nodiscard]] SupervisorOptions resolve_effective_options(const SupervisorOptions &opts) {
   SupervisorOptions out = opts;
   if (out.image_bin_path.empty()) {
@@ -462,8 +467,11 @@ void apply_supervisor_hardening() noexcept {
 }
 
 [[nodiscard]] SupervisorResponse handle_apply_request(const SupervisorOptions &opts, const SelectedBinaryInfo &selected,
-                                                      const SupervisorRequest &req, SupervisorChildState &child_state,
-                                                      std::optional<std::string> &pending_marker_body_out) {
+                                                      const SupervisorRequest &req, SupervisorChildState &child_state) {
+  if (is_self_update_disabled_env()) {
+    return SupervisorResponse{
+        .ok = false, .payload = {}, .error = "self-update disabled by NXDROP_DISABLE_SELF_UPDATE"};
+  }
   if (child_state != SupervisorChildState::Running) {
     return SupervisorResponse{.ok = false, .payload = {}, .error = "update or rollback already pending restart"};
   }
@@ -479,6 +487,7 @@ void apply_supervisor_hardening() noexcept {
   const std::string staged_path = (std::filesystem::path(opts.staging_dir) / req.arg1).string();
   const std::string managed_bin = (bin_dir / kManagedBinName).string();
   const std::string prev_bin = (bin_dir / kPrevBinName).string();
+  const std::string pending_marker = (bin_dir / kPendingMarkerName).string();
 
   const auto cleanup_staged = [&] { (void)::unlink(staged_path.c_str()); };
 
@@ -532,14 +541,23 @@ void apply_supervisor_hardening() noexcept {
     return SupervisorResponse{
         .ok = false, .payload = {}, .error = std::format("failed to commit backup binary: errno {}", err)};
   }
+  // Persist and sync pending_update BEFORE installing the candidate so power loss or SIGTERM
+  // cannot leave an unconfirmed candidate on disk without automatic rollback protection.
+  if (const auto mk = write_file_atomic(pending_marker, marker_body, 0644U); !mk) {
+    (void)::unlink(private_copy.c_str());
+    return SupervisorResponse{
+        .ok = false, .payload = {}, .error = std::format("failed to persist pending_update: {}", mk.error().message)};
+  }
+  update_detail::fsync_parent_dir(pending_marker);
   if (::rename(private_copy.c_str(), managed_bin.c_str()) != 0) {
     const int err = errno;
+    (void)::unlink(pending_marker.c_str());
     (void)::unlink(private_copy.c_str());
+    update_detail::fsync_parent_dir(pending_marker);
     return SupervisorResponse{
         .ok = false, .payload = {}, .error = std::format("failed to install updated binary: errno {}", err)};
   }
   update_detail::fsync_parent_dir(managed_bin);
-  pending_marker_body_out = marker_body;
   child_state = SupervisorChildState::RespawnRequested;
   return SupervisorResponse{.ok = true, .payload = {}, .error = {}};
 }
@@ -594,13 +612,17 @@ void apply_supervisor_hardening() noexcept {
 }
 
 [[nodiscard]] SupervisorResponse handle_ipc_request(const SupervisorOptions &opts, const SelectedBinaryInfo &selected,
-                                                    const SupervisorRequest &req, SupervisorChildState &child_state,
-                                                    std::optional<std::string> &pending_marker_body_out) {
+                                                    const SupervisorRequest &req, SupervisorChildState &child_state) {
   switch (req.cmd) {
   case SupervisorCommand::BootInfo:
     return SupervisorResponse{
         .ok = true, .payload = supervisor_detail::format_boot_info_payload(selected.boot_info), .error = {}};
   case SupervisorCommand::Healthy: {
+    // Reject late HEALTHY from a retiring worker so it cannot clear the newly installed candidate's marker.
+    if (child_state != SupervisorChildState::Running) {
+      return SupervisorResponse{
+          .ok = false, .payload = {}, .error = "cannot mark retiring worker healthy while restart is pending"};
+    }
     const std::string pending_marker = (std::filesystem::path(opts.update_bin_dir) / kPendingMarkerName).string();
     if (::unlink(pending_marker.c_str()) == 0) {
       update_detail::fsync_parent_dir(pending_marker);
@@ -608,7 +630,7 @@ void apply_supervisor_hardening() noexcept {
     return SupervisorResponse{.ok = true, .payload = {}, .error = {}};
   }
   case SupervisorCommand::Apply:
-    return handle_apply_request(opts, selected, req, child_state, pending_marker_body_out);
+    return handle_apply_request(opts, selected, req, child_state);
   case SupervisorCommand::Rollback:
     return handle_rollback_request(opts, child_state);
   }
@@ -746,11 +768,15 @@ std::string format_boot_info_payload(const SupervisorBootInfo &info) {
   std::string reason = NXDROP_TU::sanitize_tab_field(info.last_rollback_reason);
   const std::string staging = NXDROP_TU::sanitize_tab_field(info.staging_dir);
   const std::string bin_dir = NXDROP_TU::sanitize_tab_field(info.update_bin_dir);
-  const std::string disabled = NXDROP_TU::sanitize_tab_field(info.apply_disabled_reason);
+  std::string disabled = NXDROP_TU::sanitize_tab_field(info.apply_disabled_reason);
 
-  // Reserve 3 bytes for "OK\n" and 5 bytes for '\t' delimiters.
-  const std::size_t fixed_len = 3U + 5U + flag.size() + ver.size() + staging.size() + bin_dir.size() + disabled.size();
-  const std::size_t max_reason = (fixed_len < kMaxSupervisorWireBytes) ? (kMaxSupervisorWireBytes - fixed_len) : 0U;
+  // Reserve 3 bytes for "OK\n" and 5 bytes for '\t' delimiters; never truncate filesystem paths.
+  const std::size_t core_len = 3U + 5U + flag.size() + ver.size() + staging.size() + bin_dir.size();
+  const std::size_t budget = (core_len < kMaxSupervisorWireBytes) ? (kMaxSupervisorWireBytes - core_len) : 0U;
+  if (disabled.size() > budget) {
+    disabled.resize(budget);
+  }
+  const std::size_t max_reason = (disabled.size() < budget) ? (budget - disabled.size()) : 0U;
   if (reason.size() > max_reason) {
     reason.resize(max_reason);
   }
@@ -799,9 +825,13 @@ Result<SupervisorBootInfo> parse_boot_info_payload(std::string_view payload) {
 Result<SelectedBinaryInfo> recover_and_select_binary(const SupervisorOptions &opts,
                                                      std::string_view image_version_override) {
   const SupervisorOptions eff = NXDROP_TU::resolve_effective_options(opts);
-  if (!update_detail::is_safe_abs_path(eff.update_bin_dir)) {
+  if (!update_detail::is_safe_abs_path(eff.update_bin_dir) || eff.update_bin_dir.size() > kMaxSupervisorPathBytes) {
     return std::unexpected(
         Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "update_bin_dir must be absolute path"});
+  }
+  if (!eff.staging_dir.empty() && eff.staging_dir.size() > kMaxSupervisorPathBytes) {
+    return std::unexpected(Error{
+        .code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "staging_dir exceeds maximum path length"});
   }
 
   const std::filesystem::path bin_dir(eff.update_bin_dir);
@@ -1104,25 +1134,29 @@ void drain_supervisor_signals(int sig_read_fd, pid_t child_pid, SupervisorChildS
   }
 }
 
-void handle_supervisor_ipc_event(short rev, NXDROP_TU::UniqueFd &sup_fd, const SupervisorOptions &eff,
+void handle_supervisor_ipc_event(short rev, pid_t child_pid, NXDROP_TU::UniqueFd &sup_fd, const SupervisorOptions &eff,
                                  const SelectedBinaryInfo &selected, SupervisorChildState &child_state,
-                                 std::optional<std::string> &pending_update_body) {
+                                 bool &respawn_signal_sent) {
   const auto urev = static_cast<unsigned int>(rev);
   if ((urev & static_cast<unsigned int>(POLLIN)) != 0U) {
     std::array<char, kMaxSupervisorWireBytes + 1U> buf{};
     const ssize_t n = ::recv(sup_fd.fd, buf.data(), buf.size(), 0);
     if (n > 0) {
       if (std::cmp_greater(n, kMaxSupervisorWireBytes)) {
-        (void)NXDROP_TU::send_seqpacket(
-            sup_fd.fd, supervisor_detail::format_supervisor_response(
-                           SupervisorResponse{.ok = false, .payload = {}, .error = "request exceeds size limit"}));
+        if (!NXDROP_TU::send_seqpacket(sup_fd.fd,
+                                       supervisor_detail::format_supervisor_response(SupervisorResponse{
+                                           .ok = false, .payload = {}, .error = "request exceeds size limit"}))) {
+          sup_fd.reset();
+        }
       } else {
         auto req =
             supervisor_detail::parse_supervisor_request(std::string_view(buf.data(), static_cast<std::size_t>(n)));
         const SupervisorResponse resp =
-            req ? NXDROP_TU::handle_ipc_request(eff, selected, *req, child_state, pending_update_body)
+            req ? NXDROP_TU::handle_ipc_request(eff, selected, *req, child_state)
                 : SupervisorResponse{.ok = false, .payload = {}, .error = std::string(req.error().message)};
-        (void)NXDROP_TU::send_seqpacket(sup_fd.fd, supervisor_detail::format_supervisor_response(resp));
+        if (!NXDROP_TU::send_seqpacket(sup_fd.fd, supervisor_detail::format_supervisor_response(resp))) {
+          sup_fd.reset();
+        }
       }
     } else if (n == 0 || (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK)) {
       sup_fd.reset();
@@ -1130,25 +1164,17 @@ void handle_supervisor_ipc_event(short rev, NXDROP_TU::UniqueFd &sup_fd, const S
   } else if ((urev & static_cast<unsigned int>(POLLHUP | POLLERR | POLLNVAL)) != 0U) {
     sup_fd.reset();
   }
-}
 
-void commit_pending_update_marker(const SupervisorOptions &eff, std::optional<std::string> &pending_update_body) {
-  if (!pending_update_body.has_value()) {
-    return;
+  // If APPLY or ROLLBACK committed on disk but the worker timed out or disconnected before
+  // receiving OK, signal the old worker to shut down so the supervisor completes the respawn.
+  if (child_state == SupervisorChildState::RespawnRequested && sup_fd.fd < 0 && !respawn_signal_sent) {
+    (void)::kill(child_pid, SIGTERM);
+    respawn_signal_sent = true;
   }
-  const std::string pending_marker =
-      (std::filesystem::path(eff.update_bin_dir) / NXDROP_TU::kPendingMarkerName).string();
-  if (const auto mk = write_file_atomic(pending_marker, *pending_update_body, 0644U); mk) {
-    update_detail::fsync_parent_dir(pending_marker);
-  } else {
-    std::println(stderr, "nxdrop supervisor: warning: failed to write pending_update: {}", mk.error().message);
-  }
-  pending_update_body.reset();
 }
 
 struct ChildWaitResult {
   SupervisorChildState state{SupervisorChildState::Running};
-  std::optional<std::string> pending_update_body;
   int exit_code{1};
 };
 
@@ -1156,6 +1182,7 @@ struct ChildWaitResult {
                                              const SupervisorOptions &eff, const SelectedBinaryInfo &selected) {
   ChildWaitResult res{};
   bool child_exited = false;
+  bool respawn_signal_sent = false;
   while (!child_exited) {
     std::array<pollfd, 2> pfds{};
     nfds_t nfds = 0;
@@ -1179,8 +1206,8 @@ struct ChildWaitResult {
     }
 
     if (sup_poll_idx >= 0 && sup_fd.fd >= 0) {
-      handle_supervisor_ipc_event(pfds[static_cast<std::size_t>(sup_poll_idx)].revents, sup_fd, eff, selected,
-                                  res.state, res.pending_update_body);
+      handle_supervisor_ipc_event(pfds[static_cast<std::size_t>(sup_poll_idx)].revents, child_pid, sup_fd, eff,
+                                  selected, res.state, respawn_signal_sent);
     }
 
     int wstatus = 0;
@@ -1209,8 +1236,10 @@ int run_supervisor(const SupervisorOptions &opts) {
     std::println(stderr, "nxdrop supervisor: unable to determine safe executable path");
     return 1;
   }
-  if (!update_detail::is_safe_abs_path(eff.update_bin_dir) || !update_detail::is_safe_abs_path(eff.staging_dir)) {
-    std::println(stderr, "nxdrop supervisor: update_bin_dir and staging_dir must be clean absolute paths");
+  if (!update_detail::is_safe_abs_path(eff.update_bin_dir) || !update_detail::is_safe_abs_path(eff.staging_dir) ||
+      eff.update_bin_dir.size() > kMaxSupervisorPathBytes || eff.staging_dir.size() > kMaxSupervisorPathBytes) {
+    std::println(stderr, "nxdrop supervisor: update_bin_dir and staging_dir must be clean absolute paths <= {} bytes",
+                 kMaxSupervisorPathBytes);
     return 1;
   }
 
@@ -1253,7 +1282,6 @@ int run_supervisor(const SupervisorOptions &opts) {
 
     if (waited.state == SupervisorChildState::RespawnRequested) {
       crash_recovered_once = false;
-      NXDROP_SUP_LOOP::commit_pending_update_marker(eff, waited.pending_update_body);
       selected = NXDROP_TU::select_for_respawn(eff);
       continue;
     }
