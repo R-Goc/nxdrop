@@ -5,6 +5,7 @@
 #include <admin/PasswordHash.hpp>
 #include <algorithm>
 #include <cctype>
+#include <common/FileUtil.hpp>
 #include <cstdio>
 #include <print>
 #include <resolver/ForwardingResolver.hpp>
@@ -243,6 +244,25 @@ Result<ConfigSaveResult> ConfigManager::save(std::string_view toml_text) {
     return std::unexpected(Error{.code = ErrorCode::InvalidArgument,
                                  .sys_errno = 0,
                                  .message = "use /api/auth/password to change configured admin password credentials"});
+  }
+
+  const std::string next_lists_dir = resolve_lists_dir(next_cfg.rules.lists_dir, config_path_);
+  const bool lists_dir_changed = (current_.rules.lists_dir != next_cfg.rules.lists_dir);
+  for (const FilterListConfig &fl : next_cfg.rules.lists) {
+    if (fl.url.empty() || fl.path.empty()) {
+      continue;
+    }
+    const bool already_present = std::ranges::any_of(current_.rules.lists, [&](const FilterListConfig &cur_fl) {
+      return !cur_fl.url.empty() && cur_fl.path == fl.path;
+    });
+    if (lists_dir_changed || !already_present) {
+      const auto within = is_path_within_directory(fl.path, next_lists_dir);
+      if (!within || !*within) {
+        return std::unexpected(Error{.code = ErrorCode::InvalidArgument,
+                                     .sys_errno = 0,
+                                     .message = "filter list path must be inside lists_dir"});
+      }
+    }
   }
 
   if (!config_path_.empty()) {

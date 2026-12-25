@@ -19,7 +19,7 @@ if [ "\${1:-}" = "--version" ]; then
   echo "nxdrop $_ver"
   exit 0
 fi
-printf 'IMAGE_BIN=%s UPDATE_BIN_DIR=%s ARGS=%s\n' "\${NXDROP_IMAGE_BIN:-}" "\${NXDROP_UPDATE_BIN_DIR:-}" "\$*"
+printf 'IMAGE_BIN=%s DATA_DIR=%s UPDATE_BIN_DIR=%s STAGING_DIR=%s ARGS=%s\n' "\${NXDROP_IMAGE_BIN:-}" "\${NXDROP_DATA_DIR:-}" "\${NXDROP_UPDATE_BIN_DIR:-}" "\${NXDROP_UPDATE_STAGING_DIR:-}" "\$*"
 EOF
   chmod 0755 "$_path"
 }
@@ -28,10 +28,12 @@ run_case() {
   _name="$1"
   _img_ver="$2"
   _case_dir="$TMPDIR/$_name"
-  mkdir -p "$_case_dir/bin"
+  mkdir -p "$_case_dir/data" "$_case_dir/bin" "$_case_dir/staging"
   make_fake_bin "$_case_dir/image_nxdrop" "$_img_ver"
   export NXDROP_IMAGE_BIN="$_case_dir/image_nxdrop"
+  export NXDROP_DATA_DIR="$_case_dir/data"
   export NXDROP_UPDATE_BIN_DIR="$_case_dir/bin"
+  export NXDROP_UPDATE_STAGING_DIR="$_case_dir/staging"
   unset NXDROP_DISABLE_SELF_UPDATE || true
 }
 
@@ -94,4 +96,10 @@ assert_contains "$out" "IMAGE_BIN=$NXDROP_IMAGE_BIN" "explicit --supervise must 
 assert_contains "$out" "UPDATE_BIN_DIR=$NXDROP_UPDATE_BIN_DIR" "explicit --supervise must export NXDROP_UPDATE_BIN_DIR"
 assert_contains "$out" "ARGS=--supervise --config /etc/nxdrop/config.toml" "explicit --supervise must not be duplicated"
 
-echo "test_docker_entrypoint.sh: all 5 cases passed"
+# 6. Data/staging/bin env vars default cleanly and export to worker.
+run_case custom_dirs "0.1.2"
+out="$(sh "$ENTRYPOINT" --config /etc/nxdrop/config.toml)"
+assert_contains "$out" "DATA_DIR=$NXDROP_DATA_DIR" "entrypoint must export NXDROP_DATA_DIR"
+assert_contains "$out" "STAGING_DIR=$NXDROP_UPDATE_STAGING_DIR" "entrypoint must export NXDROP_UPDATE_STAGING_DIR"
+
+echo "test_docker_entrypoint.sh: all 6 cases passed"

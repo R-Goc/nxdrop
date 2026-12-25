@@ -4874,3 +4874,76 @@ auth_token = "tok-lists-roundtrip"
 
   admin.stop();
 }
+
+TEST_CASE("ConfigManager::save rejects newly added url-backed filter list outside lists_dir", "[admin][config]") {
+  const auto tmp_dir =
+      std::filesystem::temp_directory_path() / ("nxdrop_cfg_list_contain_" + std::to_string(::getpid()));
+  std::error_code ec;
+  std::filesystem::remove_all(tmp_dir, ec);
+  std::filesystem::create_directories(tmp_dir / "lists");
+  const auto cfg_path = tmp_dir / "config.toml";
+  const auto lists_dir = (tmp_dir / "lists").string();
+  const auto outside_path = (tmp_dir / "outside.txt").string();
+  const auto inside_path = (tmp_dir / "lists" / "inside.txt").string();
+
+  const std::string initial_toml = std::format(R"(
+[server]
+listen_udp = "127.0.0.1:5353"
+
+[upstreams]
+servers = ["udp://1.1.1.1:53"]
+
+[rules]
+lists_dir = "{}"
+)",
+                                               lists_dir);
+  REQUIRE(nxdrop::save_config_to_file(cfg_path.string(), initial_toml).has_value());
+  auto cfg_res = nxdrop::load_config_from_file(cfg_path.string());
+  REQUIRE(cfg_res.has_value());
+
+  nxdrop::ConfigManager config_manager(*cfg_res, cfg_path.string(), nullptr, nullptr, nullptr, nullptr);
+
+  const std::string bad_toml = std::format(R"(
+[server]
+listen_udp = "127.0.0.1:5353"
+
+[upstreams]
+servers = ["udp://1.1.1.1:53"]
+
+[rules]
+lists_dir = "{}"
+
+[[rules.lists]]
+name = "escape"
+path = "{}"
+url = "https://lists.example.com/escape.txt"
+enabled = true
+)",
+                                           lists_dir, outside_path);
+  const auto bad_res = config_manager.save(bad_toml);
+  REQUIRE_FALSE(bad_res.has_value());
+  CHECK(bad_res.error().code == nxdrop::ErrorCode::InvalidArgument);
+  CHECK(bad_res.error().message == "filter list path must be inside lists_dir");
+
+  const std::string good_toml = std::format(R"(
+[server]
+listen_udp = "127.0.0.1:5353"
+
+[upstreams]
+servers = ["udp://1.1.1.1:53"]
+
+[rules]
+lists_dir = "{}"
+
+[[rules.lists]]
+name = "inside"
+path = "{}"
+url = "https://lists.example.com/inside.txt"
+enabled = true
+)",
+                                            lists_dir, inside_path);
+  const auto good_res = config_manager.save(good_toml);
+  REQUIRE(good_res.has_value());
+
+  std::filesystem::remove_all(tmp_dir, ec);
+}

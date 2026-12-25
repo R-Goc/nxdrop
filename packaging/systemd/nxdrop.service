@@ -15,9 +15,9 @@ RestartSec=2s
 
 User=nxdrop
 Group=nxdrop
-StateDirectory=nxdrop
+StateDirectory=nxdrop nxdrop/data nxdrop/bin nxdrop/staging
 ConfigurationDirectory=nxdrop
-Environment=NXDROP_DATA_DIR=/var/lib/nxdrop
+Environment=NXDROP_DATA_DIR=/var/lib/nxdrop/data
 Environment=NXDROP_UPDATE_BIN_DIR=/var/lib/nxdrop/bin
 
 AmbientCapabilities=CAP_NET_BIND_SERVICE
@@ -39,7 +39,10 @@ RestrictSUIDSGID=yes
 RestrictNamespaces=yes
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 SystemCallArchitectures=native
-SystemCallFilter=@system-service ~@privileged @resources @mount @debug @swap @reboot @obsolete @module @cpu-emulation @raw-io @clock
+SystemCallErrorNumber=EPERM
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources @mount @debug @swap @reboot @obsolete @module @cpu-emulation @raw-io @clock
+SystemCallFilter=capset
 UMask=0027
 LimitNOFILE=65536
 

@@ -108,7 +108,7 @@ RUN apk add --no-cache \
     setpriv && \
     addgroup -S nxdrop && \
     adduser -S -G nxdrop -H -D -h /var/lib/nxdrop nxdrop && \
-    mkdir -p /etc/nxdrop/lists /var/lib/nxdrop/bin /var/lib/nxdrop/staging && \
+    mkdir -p /etc/nxdrop/lists /var/lib/nxdrop/data /var/lib/nxdrop/bin /var/lib/nxdrop/staging && \
     chown -R nxdrop:nxdrop /etc/nxdrop /var/lib/nxdrop && \
     chmod 0700 /var/lib/nxdrop/staging
 
@@ -118,7 +118,7 @@ COPY packaging/docker/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 
 RUN chmod 0755 /usr/local/bin/docker-entrypoint.sh
 
-ENV NXDROP_DATA_DIR=/var/lib/nxdrop \
+ENV NXDROP_DATA_DIR=/var/lib/nxdrop/data \
     NXDROP_UPDATE_BIN_DIR=/var/lib/nxdrop/bin
 
 VOLUME ["/etc/nxdrop", "/var/lib/nxdrop"]

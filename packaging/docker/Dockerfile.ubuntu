@@ -93,7 +93,7 @@ RUN apt-get update && \
     rm -rf /var/lib/apt/lists/* && \
     groupadd --system nxdrop && \
     useradd --system --gid nxdrop --no-create-home --home-dir /var/lib/nxdrop --shell /usr/sbin/nologin nxdrop && \
-    mkdir -p /etc/nxdrop/lists /var/lib/nxdrop/bin /var/lib/nxdrop/staging && \
+    mkdir -p /etc/nxdrop/lists /var/lib/nxdrop/data /var/lib/nxdrop/bin /var/lib/nxdrop/staging && \
     chown -R nxdrop:nxdrop /etc/nxdrop /var/lib/nxdrop && \
     chmod 0700 /var/lib/nxdrop/staging
 
@@ -103,7 +103,7 @@ COPY packaging/docker/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 
 RUN chmod 0755 /usr/local/bin/docker-entrypoint.sh
 
-ENV NXDROP_DATA_DIR=/var/lib/nxdrop \
+ENV NXDROP_DATA_DIR=/var/lib/nxdrop/data \
     NXDROP_UPDATE_BIN_DIR=/var/lib/nxdrop/bin
 
 VOLUME ["/etc/nxdrop", "/var/lib/nxdrop"]

@@ -191,9 +191,37 @@ bind_admin_server(const AdminConfig &admin_cfg, const std::string &config_path, 
   return std::move(*admin_res);
 }
 
+void ensure_writable_parent_dir(std::string_view file_path) noexcept {
+  if (file_path.empty()) {
+    return;
+  }
+  const std::filesystem::path parent = std::filesystem::path(file_path).parent_path();
+  if (parent.empty()) {
+    return;
+  }
+  std::error_code ec;
+  std::filesystem::create_directories(parent, ec);
+}
+
+[[nodiscard]] bool is_config_dir_writable(const std::string &config_path, bool writable) {
+  if (config_path.empty() || !writable) {
+    return false;
+  }
+  const std::filesystem::path cfg_parent = std::filesystem::path(config_path).parent_path();
+  const std::string check_dir = cfg_parent.empty() ? std::string(".") : cfg_parent.string();
+  return (::access(check_dir.c_str(), W_OK) == 0);
+}
+
 [[nodiscard]] Result<SandboxReport> apply_daemon_sandbox(const NxdropConfig &cfg, const std::string &config_path,
                                                          bool config_writable, const std::string &lists_dir,
                                                          const SelfUpdater &self_updater) {
+  if (!lists_dir.empty()) {
+    std::error_code ec;
+    std::filesystem::create_directories(lists_dir, ec);
+  }
+  ensure_writable_parent_dir(cfg.admin.stats_path);
+  ensure_writable_parent_dir(cfg.admin.query_log_path);
+
   SandboxInputs in{
       .config_path = config_path,
       .config_writable = config_writable,
@@ -204,7 +232,7 @@ bind_admin_server(const AdminConfig &admin_cfg, const std::string &config_path, 
       .query_log_path = cfg.admin.query_log_path,
       .dhcp_leases_path = cfg.rules.dhcp_leases_path,
       .staging_dir = self_updater.staging_dir(),
-      .rollback_reason_path = self_updater.rollback_reason_path(),
+      .protected_bin_dir = self_updater.update_bin_dir(),
       .require_sandbox = env_flag_enabled("NXDROP_REQUIRE_SANDBOX"),
       .allow_core_dumps = env_flag_enabled("NXDROP_ALLOW_CORE_DUMPS"),
       .disable_sandbox = env_flag_enabled("NXDROP_DISABLE_SANDBOX"),
@@ -478,16 +506,7 @@ int run_daemon(const NxdropConfig &cfg, const std::string &config_path, DaemonSi
   }
   std::vector<std::unique_ptr<DnsServer>> workers = std::move(*workers_res);
 
-  // Admin listener and all DNS workers are bound successfully; clear any pending update marker
-  // while strictly single-threaded, then apply the in-process sandbox before spawning threads.
-  self_updater.mark_startup_healthy();
-
-  bool config_dir_writable = false;
-  if (!config_path.empty() && config_manager.snapshot().writable) {
-    const std::filesystem::path cfg_parent = std::filesystem::path(config_path).parent_path();
-    const std::string check_dir = cfg_parent.empty() ? std::string(".") : cfg_parent.string();
-    config_dir_writable = (::access(check_dir.c_str(), W_OK) == 0);
-  }
+  const bool config_dir_writable = NXDROP_TU::is_config_dir_writable(config_path, config_manager.snapshot().writable);
   const auto sandbox_res =
       NXDROP_TU::apply_daemon_sandbox(cfg, config_path, config_dir_writable, lists_dir, self_updater);
   if (!sandbox_res) {
@@ -500,6 +519,10 @@ int run_daemon(const NxdropConfig &cfg, const std::string &config_path, DaemonSi
   if (admin_server && !NXDROP_TU::start_bound_admin_server(*admin_server, cfg.admin)) {
     return 1;
   }
+
+  // Admin listener, DNS workers, and in-process sandbox are all up; clear any pending update marker
+  // so any earlier startup or sandbox failure triggers automatic supervisor rollback.
+  self_updater.mark_startup_healthy();
 
   std::vector<std::thread> worker_threads;
   worker_threads.reserve(workers.size());

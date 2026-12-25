@@ -15,6 +15,7 @@
 #include <linux/capability.h>
 #include <linux/filter.h>
 #include <linux/landlock.h>
+#include <linux/sched.h>
 #include <linux/seccomp.h>
 #include <string>
 #include <string_view>
@@ -89,6 +90,66 @@ void merge_rule(std::vector<LandlockRule> &rules, std::string path, LandlockAcce
     }
   }
   rules.push_back(LandlockRule{.path = std::move(path), .access = access, .allow_mkdir = allow_mkdir});
+}
+
+void strip_trailing_separators(std::filesystem::path &path) {
+  while (path != path.root_path() && path.filename().empty()) {
+    path = path.parent_path();
+  }
+}
+
+[[nodiscard]] std::filesystem::path normalize_for_overlap(std::string_view raw) {
+  std::error_code ec;
+  std::filesystem::path p = std::filesystem::weakly_canonical(std::filesystem::path(raw), ec);
+  if (ec) {
+    ec.clear();
+    p = std::filesystem::absolute(std::filesystem::path(raw), ec);
+    if (ec) {
+      p = std::filesystem::path(raw);
+    }
+    p = p.lexically_normal();
+  }
+  strip_trailing_separators(p);
+  return p;
+}
+
+[[nodiscard]] bool is_same_or_ancestor(const std::filesystem::path &ancestor, const std::filesystem::path &target) {
+  auto anc_it = ancestor.begin();
+  const auto anc_end = ancestor.end();
+  auto tgt_it = target.begin();
+  const auto tgt_end = target.end();
+  for (; anc_it != anc_end; ++anc_it, ++tgt_it) {
+    if (tgt_it == tgt_end || *tgt_it != *anc_it) {
+      return false;
+    }
+  }
+  return true;
+}
+
+[[nodiscard]] Status check_protected_bin_dir_overlap(const SandboxPlan &plan, SandboxReport &report) {
+  if (!plan.enable_landlock || plan.protected_bin_dir.empty()) {
+    return {};
+  }
+  const std::filesystem::path bin_dir = normalize_for_overlap(plan.protected_bin_dir);
+  for (const LandlockRule &rule : plan.fs_rules) {
+    if (rule.access != LandlockAccess::ReadWrite || rule.path.empty()) {
+      continue;
+    }
+    const std::filesystem::path rule_path = normalize_for_overlap(rule.path);
+    if (is_same_or_ancestor(rule_path, bin_dir)) {
+      if (plan.require_sandbox) {
+        return std::unexpected(Error{.code = ErrorCode::InvalidArgument,
+                                     .sys_errno = 0,
+                                     .message = "ReadWrite Landlock rule overlaps protected update_bin_dir"});
+      }
+      report.warnings.push_back(std::format(
+          "ReadWrite Landlock rule '{}' overlaps protected update_bin_dir '{}'; move stats_path/query_log_path into "
+          "a sibling subdirectory such as /var/lib/nxdrop/data",
+          rule.path, plan.protected_bin_dir));
+      return {};
+    }
+  }
+  return {};
 }
 
 [[nodiscard]] std::string format_errno_msg(std::string_view prefix, int err) {
@@ -314,13 +375,23 @@ void merge_rule(std::vector<LandlockRule> &rules, std::string path, LandlockAcce
 #elifdef __aarch64__
   return AUDIT_ARCH_AARCH64;
 #elifdef __arm__
+#ifdef __ARMEB__
+  return AUDIT_ARCH_ARMEB;
+#else
   return AUDIT_ARCH_ARM;
+#endif
+#elifdef __i386__
+  return AUDIT_ARCH_I386;
 #elif defined(__riscv) && defined(__riscv_xlen) && (__riscv_xlen == 64)
   return AUDIT_ARCH_RISCV64;
 #elif defined(__mips__) && defined(__MIPSEL__) && defined(_LP64)
-  return AUDIT_ARCH_MIPS64LE;
+  return AUDIT_ARCH_MIPSEL64;
 #elif defined(__mips__) && !defined(__MIPSEL__) && defined(_LP64)
   return AUDIT_ARCH_MIPS64;
+#elif defined(__mips__) && defined(__MIPSEL__) && defined(_ABIN32)
+  return AUDIT_ARCH_MIPSEL64N32;
+#elif defined(__mips__) && !defined(__MIPSEL__) && defined(_ABIN32)
+  return AUDIT_ARCH_MIPS64N32;
 #elif defined(__mips__) && defined(__MIPSEL__)
   return AUDIT_ARCH_MIPSEL;
 #elif defined(__mips__)
@@ -368,6 +439,27 @@ void merge_rule(std::vector<LandlockRule> &rules, std::string path, LandlockAcce
 #ifdef __NR_setgroups
       static_cast<std::uint32_t>(__NR_setgroups),
 #endif
+#ifdef __NR_setuid32
+      static_cast<std::uint32_t>(__NR_setuid32),
+#endif
+#ifdef __NR_setgid32
+      static_cast<std::uint32_t>(__NR_setgid32),
+#endif
+#ifdef __NR_setreuid32
+      static_cast<std::uint32_t>(__NR_setreuid32),
+#endif
+#ifdef __NR_setregid32
+      static_cast<std::uint32_t>(__NR_setregid32),
+#endif
+#ifdef __NR_setresuid32
+      static_cast<std::uint32_t>(__NR_setresuid32),
+#endif
+#ifdef __NR_setresgid32
+      static_cast<std::uint32_t>(__NR_setresgid32),
+#endif
+#ifdef __NR_setgroups32
+      static_cast<std::uint32_t>(__NR_setgroups32),
+#endif
 #ifdef __NR_ptrace
       static_cast<std::uint32_t>(__NR_ptrace),
 #endif
@@ -398,8 +490,32 @@ void merge_rule(std::vector<LandlockRule> &rules, std::string path, LandlockAcce
 #ifdef __NR_mount
       static_cast<std::uint32_t>(__NR_mount),
 #endif
+#ifdef __NR_umount
+      static_cast<std::uint32_t>(__NR_umount),
+#endif
 #ifdef __NR_umount2
       static_cast<std::uint32_t>(__NR_umount2),
+#endif
+#ifdef __NR_fsopen
+      static_cast<std::uint32_t>(__NR_fsopen),
+#endif
+#ifdef __NR_fsconfig
+      static_cast<std::uint32_t>(__NR_fsconfig),
+#endif
+#ifdef __NR_fsmount
+      static_cast<std::uint32_t>(__NR_fsmount),
+#endif
+#ifdef __NR_fspick
+      static_cast<std::uint32_t>(__NR_fspick),
+#endif
+#ifdef __NR_move_mount
+      static_cast<std::uint32_t>(__NR_move_mount),
+#endif
+#ifdef __NR_open_tree
+      static_cast<std::uint32_t>(__NR_open_tree),
+#endif
+#ifdef __NR_mount_setattr
+      static_cast<std::uint32_t>(__NR_mount_setattr),
 #endif
 #ifdef __NR_pivot_root
       static_cast<std::uint32_t>(__NR_pivot_root),
@@ -464,27 +580,71 @@ void merge_rule(std::vector<LandlockRule> &rules, std::string path, LandlockAcce
 #ifdef __NR_clock_settime
       static_cast<std::uint32_t>(__NR_clock_settime),
 #endif
+#ifdef __NR_clock_settime64
+      static_cast<std::uint32_t>(__NR_clock_settime64),
+#endif
+#ifdef __NR_clock_adjtime
+      static_cast<std::uint32_t>(__NR_clock_adjtime),
+#endif
+#ifdef __NR_clock_adjtime64
+      static_cast<std::uint32_t>(__NR_clock_adjtime64),
+#endif
 #ifdef __NR_adjtimex
       static_cast<std::uint32_t>(__NR_adjtimex),
 #endif
   };
 
   constexpr std::uint32_t kRetEperm = SECCOMP_RET_ERRNO | (static_cast<std::uint32_t>(EPERM) & SECCOMP_RET_DATA);
+  constexpr std::uint32_t kRetEnosys = SECCOMP_RET_ERRNO | (static_cast<std::uint32_t>(ENOSYS) & SECCOMP_RET_DATA);
 
   std::vector<sock_filter> filter;
-  filter.reserve(5U + (kDeniedSyscalls.size() * 2U));
+  filter.reserve(16U + (kDeniedSyscalls.size() * 2U));
 
   // Verify architecture matches compile-time target to block compat ABI syscalls.
   filter.push_back(BPF_STMT(BPF_LD | BPF_W | BPF_ABS, static_cast<std::uint32_t>(offsetof(seccomp_data, arch))));
   filter.push_back(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, audit_arch, 1, 0));
   filter.push_back(BPF_STMT(BPF_RET | BPF_K, kRetEperm));
 
-  // Load syscall number and deny listed syscalls with EPERM.
+  // Load syscall number.
   filter.push_back(BPF_STMT(BPF_LD | BPF_W | BPF_ABS, static_cast<std::uint32_t>(offsetof(seccomp_data, nr))));
+#ifdef __x86_64__
+  // Reject x32 ABI syscalls (__X32_SYSCALL_BIT == 0x40000000) to close bypasses.
+  filter.push_back(BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, 0x40000000U, 0, 1));
+  filter.push_back(BPF_STMT(BPF_RET | BPF_K, kRetEperm));
+#endif
+
+  // Deny listed syscalls with EPERM.
   for (const std::uint32_t nr : kDeniedSyscalls) {
     filter.push_back(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, nr, 0, 1));
     filter.push_back(BPF_STMT(BPF_RET | BPF_K, kRetEperm));
   }
+
+#ifdef __NR_clone3
+  // Return ENOSYS for clone3 so libc cleanly falls back to clone().
+  filter.push_back(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, static_cast<std::uint32_t>(__NR_clone3), 0, 1));
+  filter.push_back(BPF_STMT(BPF_RET | BPF_K, kRetEnosys));
+#endif
+
+#ifdef __NR_clone
+  // Inspect clone(flags, ...): require CLONE_THREAD and deny any CLONE_NEW* bit.
+  constexpr std::uint32_t kArgs0LoOffset = static_cast<std::uint32_t>(offsetof(seccomp_data, args[0])) +
+#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
+                                           4U;
+#else
+                                           0U;
+#endif
+  constexpr auto kDeniedCloneFlags = static_cast<std::uint32_t>(
+      CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWIPC | CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET | CLONE_NEWCGROUP
+#ifdef CLONE_NEWTIME
+      | CLONE_NEWTIME
+#endif
+  );
+  filter.push_back(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, static_cast<std::uint32_t>(__NR_clone), 0, 4));
+  filter.push_back(BPF_STMT(BPF_LD | BPF_W | BPF_ABS, kArgs0LoOffset));
+  filter.push_back(BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, static_cast<std::uint32_t>(CLONE_THREAD), 0, 1));
+  filter.push_back(BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, kDeniedCloneFlags, 0, 1));
+  filter.push_back(BPF_STMT(BPF_RET | BPF_K, kRetEperm));
+#endif
 
   // Default action: allow (io_uring_enter and io_uring_register remain allowed).
   filter.push_back(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
@@ -549,6 +709,7 @@ SandboxPlan build_sandbox_plan(const SandboxInputs &in) {
         .enable_landlock = false,
         .enable_seccomp = false,
         .require_sandbox = false,
+        .protected_bin_dir = {},
         .fs_rules = {},
     };
   }
@@ -561,6 +722,7 @@ SandboxPlan build_sandbox_plan(const SandboxInputs &in) {
   plan.enable_landlock = true;
   plan.enable_seccomp = true;
   plan.require_sandbox = in.require_sandbox;
+  plan.protected_bin_dir = in.protected_bin_dir;
 
   auto &rules = plan.fs_rules;
 
@@ -592,21 +754,33 @@ SandboxPlan build_sandbox_plan(const SandboxInputs &in) {
   if (!in.staging_dir.empty()) {
     NXDROP_TU::merge_rule(rules, in.staging_dir, LandlockAccess::ReadWrite, false);
   }
-  if (!in.rollback_reason_path.empty()) {
-    NXDROP_TU::merge_rule(rules, in.rollback_reason_path, LandlockAccess::ReadOnly, false);
-  }
 
   // System runtime paths (never grants EXECUTE).
-  static constexpr std::array<std::string_view, 12> kSystemRoPaths = {
-      "/etc/ssl",       "/usr/share/ca-certificates", "/etc/ca-certificates", "/etc/resolv.conf",
-      "/etc/hosts",     "/etc/nsswitch.conf",         "/etc/gai.conf",        "/tmp/resolv.conf.d",
-      "/etc/localtime", "/usr/share/zoneinfo",        "/dev/urandom",         "/lib",
-  };
+  static constexpr auto kSystemRoPaths = std::to_array<std::string_view>({
+      "/etc/ssl",
+      "/etc/pki",
+      "/usr/share/ca-certificates",
+      "/usr/share/pki",
+      "/etc/ca-certificates",
+      "/var/lib/ca-certificates",
+      "/etc/resolv.conf",
+      "/run/systemd/resolve",
+      "/etc/hosts",
+      "/etc/nsswitch.conf",
+      "/etc/gai.conf",
+      "/etc/ld.so.cache",
+      "/tmp/resolv.conf.d",
+      "/etc/localtime",
+      "/usr/share/zoneinfo",
+      "/dev/urandom",
+      "/lib",
+      "/lib64",
+      "/usr/lib",
+      "/usr/lib64",
+  });
   for (const std::string_view path : kSystemRoPaths) {
     NXDROP_TU::merge_rule(rules, std::string(path), LandlockAccess::ReadOnly, false);
   }
-  NXDROP_TU::merge_rule(rules, "/lib64", LandlockAccess::ReadOnly, false);
-  NXDROP_TU::merge_rule(rules, "/usr/lib", LandlockAccess::ReadOnly, false);
   NXDROP_TU::merge_rule(rules, "/dev/null", LandlockAccess::ReadWrite, false);
 
   return plan;
@@ -619,6 +793,9 @@ Result<SandboxReport> apply_sandbox(const SandboxPlan &plan) {
     return report;
   }
 
+  if (const auto st = NXDROP_TU::check_protected_bin_dir_overlap(plan, report); !st) {
+    return std::unexpected(st.error());
+  }
   if (const auto st = NXDROP_TU::clear_dumpable(plan, report); !st) {
     return std::unexpected(st.error());
   }

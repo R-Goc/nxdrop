@@ -558,6 +558,7 @@ TEST_CASE("Supervisor filename validation and wire protocol", "[update][supervis
       .last_rollback_reason = "Automatic rollback: test",
       .staging_dir = "/var/lib/nxdrop/staging",
       .update_bin_dir = "/var/lib/nxdrop/bin",
+      .apply_disabled_reason = "install directory is mounted with noexec",
   };
   const std::string bi_payload = supervisor_detail::format_boot_info_payload(bi);
   const auto resp_ok = supervisor_detail::parse_supervisor_response(supervisor_detail::format_supervisor_response(
@@ -571,6 +572,11 @@ TEST_CASE("Supervisor filename validation and wire protocol", "[update][supervis
   CHECK(parsed_bi->last_rollback_reason == "Automatic rollback: test");
   CHECK(parsed_bi->staging_dir == "/var/lib/nxdrop/staging");
   CHECK(parsed_bi->update_bin_dir == "/var/lib/nxdrop/bin");
+  CHECK(parsed_bi->apply_disabled_reason == "install directory is mounted with noexec");
+
+  // SupervisorClient rejects stdio fds (0, 1, 2).
+  CHECK_FALSE(SupervisorClient::from_fd(0).has_value());
+  CHECK_FALSE(SupervisorClient::from_fd(2).has_value());
 
   const auto resp_err = supervisor_detail::parse_supervisor_response(supervisor_detail::format_supervisor_response(
       SupervisorResponse{.ok = false, .payload = {}, .error = "bad file\nline2"}));
@@ -902,9 +908,10 @@ TEST_CASE("Full end-to-end SelfUpdater with SupervisorClient and AdminServer", "
         resp.payload = supervisor_detail::format_boot_info_payload(SupervisorBootInfo{
             .rollback_available = rollback_avail,
             .rollback_version = rollback_ver,
-            .last_rollback_reason = {},
+            .last_rollback_reason = "Automatic rollback: prior test crash",
             .staging_dir = staging_dir.string(),
             .update_bin_dir = bin_dir.string(),
+            .apply_disabled_reason = {},
         });
         break;
       case SupervisorCommand::Healthy:
@@ -979,6 +986,20 @@ TEST_CASE("Full end-to-end SelfUpdater with SupervisorClient and AdminServer", "
     const auto st = updater.status();
     CHECK(st.rollback_available);
     CHECK(st.rollback_version == "0.1.2");
+    CHECK(st.last_rollback_reason == "Automatic rollback: prior test crash");
+    CHECK(updater.update_bin_dir() == bin_dir.string());
+
+    // Even when allow_self_update=false, supervised boot info metadata stays populated.
+    UpdatesConfig disabled_cfg{};
+    disabled_cfg.allow_self_update = false;
+    SelfUpdater disabled_updater(disabled_cfg, config_path, {}, hooks, &client);
+    const auto dst = disabled_updater.status();
+    CHECK(dst.install_mode == InstallMode::CheckOnly);
+    CHECK(dst.rollback_available);
+    CHECK(dst.rollback_version == "0.1.2");
+    CHECK(dst.last_rollback_reason == "Automatic rollback: prior test crash");
+    CHECK(disabled_updater.staging_dir() == staging_dir.string());
+    CHECK(disabled_updater.update_bin_dir() == bin_dir.string());
 
     const auto rb = updater.rollback_async();
     REQUIRE(rb.outcome == UpdateActionResult::Outcome::Accepted);

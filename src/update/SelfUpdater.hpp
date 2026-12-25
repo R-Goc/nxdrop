@@ -207,6 +207,7 @@ struct ExecResult {
 };
 
 [[nodiscard]] bool is_safe_abs_path(std::string_view path) noexcept;
+[[nodiscard]] bool is_dir_writable_and_exec(std::string_view dir, std::string &reason_out);
 [[nodiscard]] std::string read_self_exe_path();
 void fsync_parent_dir(std::string_view path) noexcept;
 [[nodiscard]] std::string make_unique_tmp_path(const std::string &base, std::string_view tag);
@@ -239,6 +240,7 @@ public:
 
   [[nodiscard]] UpdateStatusSnapshot status() const;
   [[nodiscard]] std::string staging_dir() const;
+  [[nodiscard]] std::string update_bin_dir() const;
   [[nodiscard]] std::string rollback_reason_path() const;
   [[nodiscard]] Result<UpdateStatusSnapshot> check_for_updates();
   [[nodiscard]] UpdateActionResult apply_async();
@@ -264,6 +266,10 @@ private:
   std::string target_;
   UpdateInstallTarget install_target_{};
   std::string staging_dir_;
+  std::string update_bin_dir_;
+  std::string boot_apply_disabled_reason_;
+  std::string boot_info_error_;
+  bool boot_info_loaded_{false};
   UpdateState state_{UpdateState::Idle};
   std::string stage_message_;
   std::string error_;

@@ -31,11 +31,11 @@ struct SandboxInputs {
   std::string stats_path;
   std::string query_log_path;
   std::string dhcp_leases_path;
-  std::string staging_dir;          // RW (no EXECUTE) when supervised
-  std::string rollback_reason_path; // RO only when present
-  bool require_sandbox{false};      // NXDROP_REQUIRE_SANDBOX=1
-  bool allow_core_dumps{false};     // NXDROP_ALLOW_CORE_DUMPS=1
-  bool disable_sandbox{false};      // NXDROP_DISABLE_SANDBOX=1
+  std::string staging_dir;       // RW (no EXECUTE) when supervised
+  std::string protected_bin_dir; // Must never be overlapped by RW rules
+  bool require_sandbox{false};   // NXDROP_REQUIRE_SANDBOX=1
+  bool allow_core_dumps{false};  // NXDROP_ALLOW_CORE_DUMPS=1
+  bool disable_sandbox{false};   // NXDROP_DISABLE_SANDBOX=1
 };
 
 struct SandboxPlan {
@@ -46,6 +46,7 @@ struct SandboxPlan {
   bool enable_landlock{true};
   bool enable_seccomp{true};
   bool require_sandbox{false};
+  std::string protected_bin_dir;
   std::vector<LandlockRule> fs_rules;
 };
 

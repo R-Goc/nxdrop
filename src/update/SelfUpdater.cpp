@@ -20,6 +20,7 @@
 #include <filesystem>
 #include <format>
 #include <limits>
+#include <linux/capability.h>
 #include <memory>
 #include <netdb.h>
 #include <netinet/in.h>
@@ -30,9 +31,11 @@
 #include <poll.h>
 #include <print>
 #include <rules/ListFetcher.hpp>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -1215,7 +1218,8 @@ private:
     // Restore blocking mode and apply SO_RCVTIMEO / SO_SNDTIMEO.
     const int flags = ::fcntl(fd.fd, F_GETFL, 0);
     if (flags >= 0) {
-      (void)::fcntl(fd.fd, F_SETFL, flags & ~O_NONBLOCK);
+      const unsigned int cleared = static_cast<unsigned int>(flags) & ~static_cast<unsigned int>(O_NONBLOCK);
+      (void)::fcntl(fd.fd, F_SETFL, static_cast<int>(cleared));
     }
     const int tv_ms = std::max(1000, remaining_ms(deadline));
     timeval tv{};
@@ -1422,25 +1426,73 @@ fetch_single_hop(const ParsedUrl &u, std::size_t max_bytes, std::string_view acc
   return true;
 }
 
+[[nodiscard]] bool is_running_under_sanitizer() noexcept {
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+  return true;
+#elifdef __has_feature
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+  return true;
+#else
+  return false;
+#endif
+#else
+  return false;
+#endif
+}
+
+void clear_cloexec_flag(int fd) noexcept {
+  const int flags = ::fcntl(fd, F_GETFD, 0);
+  if (flags >= 0) {
+    const auto uflags = static_cast<unsigned int>(flags);
+    const auto mask = static_cast<unsigned int>(FD_CLOEXEC);
+    if ((uflags & mask) != 0U) {
+      (void)::fcntl(fd, F_SETFD, static_cast<int>(uflags & ~mask));
+    }
+  }
+}
+
 std::atomic<std::uint64_t> g_update_tmp_seq{0};
 
 void setup_child_stdio_and_exec(int read_fd, int write_fd, const std::string &bin_path, char *const *argv) noexcept {
   (void)::close(read_fd);
   const int wflags = ::fcntl(write_fd, F_GETFL, 0);
   if (wflags >= 0) {
-    (void)::fcntl(write_fd, F_SETFL, wflags & ~O_NONBLOCK);
+    const unsigned int cleared = static_cast<unsigned int>(wflags) & ~static_cast<unsigned int>(O_NONBLOCK);
+    (void)::fcntl(write_fd, F_SETFL, static_cast<int>(cleared));
   }
-  (void)::dup2(write_fd, STDOUT_FILENO);
-  if (write_fd != STDOUT_FILENO) {
+  if (write_fd == STDOUT_FILENO) {
+    clear_cloexec_flag(STDOUT_FILENO);
+  } else {
+    (void)::dup2(write_fd, STDOUT_FILENO);
     (void)::close(write_fd);
   }
   const int devnull = ::open("/dev/null", O_RDWR | O_CLOEXEC);
   if (devnull >= 0) {
-    (void)::dup2(devnull, STDIN_FILENO);
-    (void)::dup2(devnull, STDERR_FILENO);
+    if (devnull == STDIN_FILENO) {
+      clear_cloexec_flag(STDIN_FILENO);
+    } else {
+      (void)::dup2(devnull, STDIN_FILENO);
+    }
+    if (devnull == STDERR_FILENO) {
+      clear_cloexec_flag(STDERR_FILENO);
+    } else {
+      (void)::dup2(devnull, STDERR_FILENO);
+    }
     if (devnull != STDIN_FILENO && devnull != STDERR_FILENO) {
       (void)::close(devnull);
     }
+  }
+#ifdef PR_CAP_AMBIENT_CLEAR_ALL
+  (void)::prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0);
+#endif
+  __user_cap_header_struct hdr{};
+  hdr.version = _LINUX_CAPABILITY_VERSION_3;
+  hdr.pid = 0;
+  std::array<__user_cap_data_struct, _LINUX_CAPABILITY_U32S_3> data{};
+  (void)::syscall(SYS_capset, &hdr, data.data());
+  (void)::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+  if (!is_running_under_sanitizer()) {
+    (void)::prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
   }
   ::execv(bin_path.c_str(), argv);
   ::_exit(127);
@@ -1819,7 +1871,7 @@ Result<std::string> compute_sha256_hex(std::string_view data) {
   std::string out;
   out.reserve(64U);
   for (std::size_t i = 0; i < 32U; ++i) {
-    const unsigned char b = digest[i];
+    const unsigned int b = digest[i];
     out.push_back(kHex[(b >> 4U) & 0x0FU]);
     out.push_back(kHex[b & 0x0FU]);
   }
@@ -2079,6 +2131,10 @@ UpdateInstallTarget resolve_install_target(bool allow_self_update, std::string_v
   return out;
 }
 
+bool is_dir_writable_and_exec(std::string_view dir, std::string &reason_out) {
+  return NXDROP_TU::is_dir_writable_and_exec(std::filesystem::path(dir), reason_out);
+}
+
 bool is_safe_abs_path(std::string_view path) noexcept {
   if (path.empty() || path.front() != '/') {
     return false;
@@ -2127,7 +2183,7 @@ std::string make_unique_tmp_path(const std::string &base, std::string_view tag) 
 }
 
 Status copy_file_atomic(const std::string &src_path, const std::string &dst_path, std::uint32_t mode) {
-  const NXDROP_TU::UniqueFd src(::open(src_path.c_str(), O_RDONLY | O_CLOEXEC));
+  const NXDROP_TU::UniqueFd src(::open(src_path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
   if (src.fd < 0) {
     return std::unexpected(
         Error{.code = ErrorCode::IoError, .sys_errno = errno, .message = "failed to open source binary for backup"});
@@ -2306,6 +2362,23 @@ SelfUpdater::SelfUpdater(UpdatesConfig initial_cfg, std::string config_path, Res
       current_semver_(parse_semver(current_version_str_)),
       target_(test_hooks.target_override.has_value() ? *test_hooks.target_override : std::string(kSelfUpdateTarget)),
       on_request_restart_(std::move(on_request_restart)), test_hooks_(std::move(test_hooks)), supervisor_(supervisor) {
+  // Query supervisor boot info outside mu_ unconditionally so rollback metadata,
+  // staging_dir_, and update_bin_dir_ are populated even when self-update is disabled.
+  if (supervisor_ != nullptr) {
+    const auto boot = supervisor_->query_boot_info();
+    if (boot) {
+      boot_info_loaded_ = true;
+      update_bin_dir_ = boot->update_bin_dir;
+      staging_dir_ = boot->staging_dir;
+      rollback_available_ = boot->rollback_available;
+      rollback_version_ = boot->rollback_version;
+      last_rollback_reason_ = boot->last_rollback_reason;
+      boot_apply_disabled_reason_ = boot->apply_disabled_reason;
+    } else {
+      boot_info_loaded_ = false;
+      boot_info_error_ = std::string(boot.error().message);
+    }
+  }
   const std::scoped_lock lock(mu_);
   refresh_install_state_locked();
 }
@@ -2326,9 +2399,14 @@ void SelfUpdater::apply_config(const UpdatesConfig &cfg) {
 
 void SelfUpdater::refresh_install_state_locked() {
   install_target_ = UpdateInstallTarget{};
-  staging_dir_.clear();
-  rollback_available_ = false;
-  rollback_version_.clear();
+  if (supervisor_ != nullptr && boot_info_loaded_) {
+    const std::filesystem::path bin_dir(update_bin_dir_);
+    install_target_.bin_dir = update_bin_dir_;
+    install_target_.target_path = (bin_dir / "nxdrop").string();
+    install_target_.prev_path = (bin_dir / "nxdrop.prev").string();
+    install_target_.pending_marker_path = (bin_dir / "pending_update").string();
+    install_target_.rollback_reason_path = (bin_dir / "last_rollback_reason").string();
+  }
 
   if (target_.empty()) {
     install_target_.mode = InstallMode::CheckOnly;
@@ -2358,29 +2436,21 @@ void SelfUpdater::refresh_install_state_locked() {
     install_target_.disabled_reason = "start with --supervise to enable self-updates";
     return;
   }
-
-  const auto boot = supervisor_->query_boot_info();
-  if (!boot) {
+  if (!boot_info_loaded_) {
     install_target_.mode = InstallMode::CheckOnly;
-    install_target_.disabled_reason = std::string(boot.error().message);
+    install_target_.disabled_reason = boot_info_error_.empty() ? "supervisor boot info unavailable" : boot_info_error_;
     return;
   }
-
-  const std::filesystem::path bin_dir(boot->update_bin_dir);
+  if (!boot_apply_disabled_reason_.empty()) {
+    install_target_.mode = InstallMode::CheckOnly;
+    install_target_.disabled_reason = boot_apply_disabled_reason_;
+    return;
+  }
   install_target_.mode = InstallMode::ManagedDir;
-  install_target_.bin_dir = boot->update_bin_dir;
-  install_target_.target_path = (bin_dir / "nxdrop").string();
-  install_target_.prev_path = (bin_dir / "nxdrop.prev").string();
-  install_target_.pending_marker_path = (bin_dir / "pending_update").string();
-  install_target_.rollback_reason_path = (bin_dir / "last_rollback_reason").string();
-  staging_dir_ = boot->staging_dir;
-  rollback_available_ = boot->rollback_available;
-  rollback_version_ = boot->rollback_version;
-  last_rollback_reason_ = boot->last_rollback_reason;
 }
 
 void SelfUpdater::mark_startup_healthy() {
-  SupervisorClient *sup = nullptr;
+  const SupervisorClient *sup = nullptr;
   {
     const std::scoped_lock lock(mu_);
     if (healthy_marked_ || committed_update_ || supervisor_ == nullptr) {
@@ -2389,7 +2459,7 @@ void SelfUpdater::mark_startup_healthy() {
     healthy_marked_ = true;
     sup = supervisor_;
   }
-  (void)sup->mark_healthy();
+  [[maybe_unused]] const auto healthy_st = sup->mark_healthy();
 }
 
 void SelfUpdater::join_worker_if_finished_locked() {
@@ -2455,6 +2525,11 @@ UpdateStatusSnapshot SelfUpdater::status() const {
 std::string SelfUpdater::staging_dir() const {
   const std::scoped_lock lock(mu_);
   return staging_dir_;
+}
+
+std::string SelfUpdater::update_bin_dir() const {
+  const std::scoped_lock lock(mu_);
+  return update_bin_dir_;
 }
 
 std::string SelfUpdater::rollback_reason_path() const {
@@ -2727,10 +2802,12 @@ void SelfUpdater::run_apply_worker(const std::string &archive_url, const std::st
     stage_message_ = "Running pre-flight checks on new binary...";
   }
 
-  if (const auto apply_st = supervisor_->request_apply(staged_filename, format_semver(expected_version)); !apply_st) {
+  std::string apply_err;
+  if (const auto apply_st = supervisor_->request_apply(staged_filename, format_semver(expected_version), &apply_err);
+      !apply_st) {
     (void)::unlink(staged_path.c_str());
     const std::scoped_lock lock(mu_);
-    set_error_locked(std::string(apply_st.error().message));
+    set_error_locked(apply_err.empty() ? std::string(apply_st.error().message) : std::move(apply_err));
     return;
   }
 
@@ -2808,9 +2885,10 @@ void SelfUpdater::run_rollback_worker(const std::string &target_path) {
     return;
   }
 
-  if (const auto rb_st = supervisor_->request_rollback(); !rb_st) {
+  std::string rb_err;
+  if (const auto rb_st = supervisor_->request_rollback(&rb_err); !rb_st) {
     const std::scoped_lock lock(mu_);
-    set_error_locked(std::string(rb_st.error().message));
+    set_error_locked(rb_err.empty() ? std::string(rb_st.error().message) : std::move(rb_err));
     return;
   }
 

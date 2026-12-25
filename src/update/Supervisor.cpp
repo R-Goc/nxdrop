@@ -35,7 +35,7 @@ namespace {
 namespace NXDROP_TU {
 
 constexpr int kFastIpcTimeoutMs = 5000;
-constexpr int kSlowIpcTimeoutMs = 30000;
+constexpr int kSlowIpcTimeoutMs = 45000;
 constexpr std::string_view kDefaultUpdateBinDir = "/var/lib/nxdrop/bin";
 constexpr std::string_view kManagedBinName = "nxdrop";
 constexpr std::string_view kPrevBinName = "nxdrop.prev";
@@ -157,7 +157,7 @@ void reset_child_signals() noexcept {
   if (val == nullptr || *val == '\0') {
     return {};
   }
-  return std::string(val);
+  return {val};
 }
 
 [[nodiscard]] SupervisorOptions resolve_effective_options(const SupervisorOptions &opts) {
@@ -166,6 +166,13 @@ void reset_child_signals() noexcept {
     out.image_bin_path = read_env_nonempty("NXDROP_IMAGE_BIN");
     if (out.image_bin_path.empty()) {
       out.image_bin_path = update_detail::read_self_exe_path();
+    }
+  }
+  if (!out.image_bin_path.empty()) {
+    std::error_code ec;
+    const std::filesystem::path resolved = std::filesystem::canonical(out.image_bin_path, ec);
+    if (!ec && !resolved.empty()) {
+      out.image_bin_path = resolved.string();
     }
   }
   if (out.update_bin_dir.empty()) {
@@ -189,7 +196,8 @@ void reset_child_signals() noexcept {
   if (::lstat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
     return false;
   }
-  if (require_exec && (st.st_mode & (S_IXUSR | S_IXGRP | S_IXOTH)) == 0U) {
+  if (require_exec &&
+      (static_cast<unsigned int>(st.st_mode) & static_cast<unsigned int>(S_IXUSR | S_IXGRP | S_IXOTH)) == 0U) {
     return false;
   }
   return true;
@@ -237,6 +245,7 @@ void populate_boot_info(const SupervisorOptions &effective_opts, SupervisorBootI
   if (const auto reason = update_detail::read_small_text_file(reason_path); reason.has_value() && !reason->empty()) {
     info.last_rollback_reason = *reason;
   }
+  (void)update_detail::is_dir_writable_and_exec(effective_opts.update_bin_dir, info.apply_disabled_reason);
 }
 
 [[nodiscard]] SelectedBinaryInfo select_for_respawn(const SupervisorOptions &effective_opts) {
@@ -259,7 +268,7 @@ void clean_staging_dir(const std::string &staging_dir) noexcept {
   if (dir == nullptr) {
     return;
   }
-  while (const dirent *ent = ::readdir(dir)) {
+  while (const dirent *ent = ::readdir(dir)) { // NOLINT(concurrency-mt-unsafe)
     const std::string_view name(ent->d_name);
     if (name == "." || name == "..") {
       continue;
@@ -292,7 +301,7 @@ void clean_staging_dir(const std::string &staging_dir) noexcept {
 [[nodiscard]] bool is_running_under_sanitizer() noexcept {
 #if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
   return true;
-#elif defined(__has_feature)
+#elifdef __has_feature
 #if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
   return true;
 #else
@@ -336,7 +345,7 @@ void apply_supervisor_hardening() noexcept {
 [[nodiscard]] std::vector<std::string> build_child_env(const SupervisorOptions &opts, int worker_fd) {
   std::vector<std::string> env;
   if (environ != nullptr) {
-    for (char **ep = environ; *ep != nullptr; ++ep) {
+    for (const char *const *ep = environ; *ep != nullptr; ++ep) {
       const std::string_view entry(*ep);
       if (entry.starts_with("NXDROP_SUPERVISOR_FD=") || entry.starts_with("NXDROP_UPDATE_BIN_DIR=") ||
           entry.starts_with("NXDROP_UPDATE_STAGING_DIR=")) {
@@ -392,7 +401,8 @@ void apply_supervisor_hardening() noexcept {
     sup_fd.reset();
     const int flags = ::fcntl(worker_fd.fd, F_GETFD, 0);
     if (flags >= 0) {
-      (void)::fcntl(worker_fd.fd, F_SETFD, flags & ~FD_CLOEXEC);
+      const unsigned int cleared = static_cast<unsigned int>(flags) & ~static_cast<unsigned int>(FD_CLOEXEC);
+      (void)::fcntl(worker_fd.fd, F_SETFD, static_cast<int>(cleared));
     }
     ::execve(selected.exec_path.c_str(), exec_argv.data(), exec_envp.data());
     ::_exit(127);
@@ -403,8 +413,61 @@ void apply_supervisor_hardening() noexcept {
   return pid;
 }
 
+[[nodiscard]] Status copy_from_fd_to_new_file(int src_fd, const std::string &dst_path, std::uint32_t mode) {
+  UniqueFd dst(::open(dst_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, static_cast<mode_t>(mode)));
+  if (dst.fd < 0) {
+    return std::unexpected(
+        Error{.code = ErrorCode::IoError, .sys_errno = errno, .message = "failed to create private staged binary"});
+  }
+  std::array<char, 65536> buf{};
+  for (;;) {
+    const ssize_t n = ::read(src_fd, buf.data(), buf.size());
+    if (n < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      const int err = errno;
+      dst.reset();
+      (void)::unlink(dst_path.c_str());
+      return std::unexpected(
+          Error{.code = ErrorCode::IoError, .sys_errno = err, .message = "failed reading staged binary"});
+    }
+    if (n == 0) {
+      break;
+    }
+    std::size_t off = 0;
+    const auto count = static_cast<std::size_t>(n);
+    while (off < count) {
+      const ssize_t w = ::write(dst.fd, buf.data() + off, count - off);
+      if (w < 0) {
+        if (errno == EINTR) {
+          continue;
+        }
+        const int err = errno;
+        dst.reset();
+        (void)::unlink(dst_path.c_str());
+        return std::unexpected(
+            Error{.code = ErrorCode::IoError, .sys_errno = err, .message = "failed writing private staged binary"});
+      }
+      off += static_cast<std::size_t>(w);
+    }
+  }
+  if (::fchmod(dst.fd, static_cast<mode_t>(mode)) != 0 || ::fsync(dst.fd) != 0) {
+    const int err = errno;
+    dst.reset();
+    (void)::unlink(dst_path.c_str());
+    return std::unexpected(
+        Error{.code = ErrorCode::IoError, .sys_errno = err, .message = "failed syncing private staged binary"});
+  }
+  return {};
+}
+
 [[nodiscard]] SupervisorResponse handle_apply_request(const SupervisorOptions &opts, const SelectedBinaryInfo &selected,
-                                                      const SupervisorRequest &req, SupervisorChildState &child_state) {
+                                                      const SupervisorRequest &req, SupervisorChildState &child_state,
+                                                      std::optional<std::string> &pending_marker_body_out) {
+  if (child_state != SupervisorChildState::Running) {
+    return SupervisorResponse{.ok = false, .payload = {}, .error = "update or rollback already pending restart"};
+  }
   if (!supervisor_detail::is_safe_staged_filename(req.arg1)) {
     return SupervisorResponse{.ok = false, .payload = {}, .error = "invalid staged binary filename"};
   }
@@ -417,10 +480,10 @@ void apply_supervisor_hardening() noexcept {
   const std::string staged_path = (std::filesystem::path(opts.staging_dir) / req.arg1).string();
   const std::string managed_bin = (bin_dir / kManagedBinName).string();
   const std::string prev_bin = (bin_dir / kPrevBinName).string();
-  const std::string pending_marker = (bin_dir / kPendingMarkerName).string();
 
   const auto cleanup_staged = [&] { (void)::unlink(staged_path.c_str()); };
 
+  const std::string private_copy = update_detail::make_unique_tmp_path(managed_bin, "sup_stage");
   {
     const UniqueFd fd(::open(staged_path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
     if (fd.fd < 0) {
@@ -428,64 +491,65 @@ void apply_supervisor_hardening() noexcept {
       return SupervisorResponse{.ok = false, .payload = {}, .error = "staged binary is missing or not a regular file"};
     }
     struct stat st{};
-    if (::fstat(fd.fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+    if (::fstat(fd.fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_nlink != 1U) {
       cleanup_staged();
-      return SupervisorResponse{.ok = false, .payload = {}, .error = "staged binary is not a regular file"};
+      return SupervisorResponse{
+          .ok = false, .payload = {}, .error = "staged binary is not an unlinked regular file (nlink != 1)"};
     }
-    if (::fchmod(fd.fd, 0755U) != 0) {
+    const auto cp = copy_from_fd_to_new_file(fd.fd, private_copy, 0755U);
+    if (!cp) {
       cleanup_staged();
-      return SupervisorResponse{.ok = false, .payload = {}, .error = "failed to mark staged binary executable"};
+      return SupervisorResponse{.ok = false, .payload = {}, .error = std::string(cp.error().message)};
     }
   }
+  // Remove worker-accessible staged file before running preflight on the private copy.
+  cleanup_staged();
 
-  if (const auto pf = update_detail::run_preflight(staged_path, opts.config_path, *expected_ver, nullptr); !pf) {
-    cleanup_staged();
+  if (const auto pf = update_detail::run_preflight(private_copy, opts.config_path, expected_ver, nullptr); !pf) {
+    (void)::unlink(private_copy.c_str());
     return SupervisorResponse{.ok = false, .payload = {}, .error = std::string(pf.error().message)};
   }
 
   if (selected.exec_path.empty() || !is_regular_non_symlink(selected.exec_path)) {
-    cleanup_staged();
+    (void)::unlink(private_copy.c_str());
     return SupervisorResponse{.ok = false, .payload = {}, .error = "current binary unavailable for backup"};
   }
-  if (const auto bk = update_detail::copy_file_atomic(selected.exec_path, prev_bin, 0755U); !bk) {
-    cleanup_staged();
+
+  // Stage backup to prev_tmp first so prev_bin is never clobbered on staging/preflight failure.
+  const std::string prev_tmp = update_detail::make_unique_tmp_path(prev_bin, "sup_prev");
+  if (const auto bk = update_detail::copy_file_atomic(selected.exec_path, prev_tmp, 0755U); !bk) {
+    (void)::unlink(private_copy.c_str());
     return SupervisorResponse{.ok = false, .payload = {}, .error = std::string(bk.error().message)};
   }
 
   const auto cur_ver = probe_version_from_bin(selected.exec_path);
   const std::string marker_body = std::format("{} -> {}\n", cur_ver ? format_semver(*cur_ver) : std::string("unknown"),
                                               format_semver(*expected_ver));
-  if (const auto mk = write_file_atomic(pending_marker, marker_body, 0644U); !mk) {
-    cleanup_staged();
-    return SupervisorResponse{.ok = false, .payload = {}, .error = std::string(mk.error().message)};
-  }
-  update_detail::fsync_parent_dir(pending_marker);
 
-  if (::rename(staged_path.c_str(), managed_bin.c_str()) != 0) {
-    if (errno == EXDEV) {
-      if (const auto cp = update_detail::copy_file_atomic(staged_path, managed_bin, 0755U); !cp) {
-        cleanup_staged();
-        (void)::unlink(pending_marker.c_str());
-        update_detail::fsync_parent_dir(pending_marker);
-        return SupervisorResponse{.ok = false, .payload = {}, .error = std::string(cp.error().message)};
-      }
-      cleanup_staged();
-    } else {
-      const int err = errno;
-      cleanup_staged();
-      (void)::unlink(pending_marker.c_str());
-      update_detail::fsync_parent_dir(pending_marker);
-      return SupervisorResponse{
-          .ok = false, .payload = {}, .error = std::format("failed to install updated binary: errno {}", err)};
-    }
+  if (::rename(prev_tmp.c_str(), prev_bin.c_str()) != 0) {
+    const int err = errno;
+    (void)::unlink(prev_tmp.c_str());
+    (void)::unlink(private_copy.c_str());
+    return SupervisorResponse{
+        .ok = false, .payload = {}, .error = std::format("failed to commit backup binary: errno {}", err)};
+  }
+  if (::rename(private_copy.c_str(), managed_bin.c_str()) != 0) {
+    const int err = errno;
+    (void)::unlink(private_copy.c_str());
+    return SupervisorResponse{
+        .ok = false, .payload = {}, .error = std::format("failed to install updated binary: errno {}", err)};
   }
   update_detail::fsync_parent_dir(managed_bin);
+  pending_marker_body_out = marker_body;
   child_state = SupervisorChildState::RespawnRequested;
   return SupervisorResponse{.ok = true, .payload = {}, .error = {}};
 }
 
 [[nodiscard]] SupervisorResponse handle_rollback_request(const SupervisorOptions &opts,
                                                          SupervisorChildState &child_state) {
+  if (child_state != SupervisorChildState::Running) {
+    return SupervisorResponse{.ok = false, .payload = {}, .error = "update or rollback already pending restart"};
+  }
   const std::filesystem::path bin_dir(opts.update_bin_dir);
   const std::string managed_bin = (bin_dir / kManagedBinName).string();
   const std::string prev_bin = (bin_dir / kPrevBinName).string();
@@ -531,7 +595,8 @@ void apply_supervisor_hardening() noexcept {
 }
 
 [[nodiscard]] SupervisorResponse handle_ipc_request(const SupervisorOptions &opts, const SelectedBinaryInfo &selected,
-                                                    const SupervisorRequest &req, SupervisorChildState &child_state) {
+                                                    const SupervisorRequest &req, SupervisorChildState &child_state,
+                                                    std::optional<std::string> &pending_marker_body_out) {
   switch (req.cmd) {
   case SupervisorCommand::BootInfo:
     return SupervisorResponse{
@@ -544,7 +609,7 @@ void apply_supervisor_hardening() noexcept {
     return SupervisorResponse{.ok = true, .payload = {}, .error = {}};
   }
   case SupervisorCommand::Apply:
-    return handle_apply_request(opts, selected, req, child_state);
+    return handle_apply_request(opts, selected, req, child_state, pending_marker_body_out);
   case SupervisorCommand::Rollback:
     return handle_rollback_request(opts, child_state);
   }
@@ -682,14 +747,15 @@ std::string format_boot_info_payload(const SupervisorBootInfo &info) {
   std::string reason = NXDROP_TU::sanitize_tab_field(info.last_rollback_reason);
   const std::string staging = NXDROP_TU::sanitize_tab_field(info.staging_dir);
   const std::string bin_dir = NXDROP_TU::sanitize_tab_field(info.update_bin_dir);
+  const std::string disabled = NXDROP_TU::sanitize_tab_field(info.apply_disabled_reason);
 
-  // Reserve 3 bytes for "OK\n" and 4 bytes for '\t' delimiters.
-  const std::size_t fixed_len = 3U + 4U + flag.size() + ver.size() + staging.size() + bin_dir.size();
+  // Reserve 3 bytes for "OK\n" and 5 bytes for '\t' delimiters.
+  const std::size_t fixed_len = 3U + 5U + flag.size() + ver.size() + staging.size() + bin_dir.size() + disabled.size();
   const std::size_t max_reason = (fixed_len < kMaxSupervisorWireBytes) ? (kMaxSupervisorWireBytes - fixed_len) : 0U;
   if (reason.size() > max_reason) {
     reason.resize(max_reason);
   }
-  return flag + '\t' + ver + '\t' + reason + '\t' + staging + '\t' + bin_dir;
+  return flag + '\t' + ver + '\t' + reason + '\t' + staging + '\t' + bin_dir + '\t' + disabled;
 }
 
 Result<SupervisorBootInfo> parse_boot_info_payload(std::string_view payload) {
@@ -697,23 +763,26 @@ Result<SupervisorBootInfo> parse_boot_info_payload(std::string_view payload) {
     return std::unexpected(
         Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "boot info payload has control char"});
   }
-  std::array<std::string_view, 5> fields{};
+  std::array<std::string_view, 6> fields{};
   std::size_t pos = 0;
-  for (std::size_t i = 0; i < 4U; ++i) {
+  std::size_t count = 0;
+  for (;;) {
     const std::size_t tab = payload.find('\t', pos);
-    if (tab == std::string_view::npos) {
+    if (count >= fields.size()) {
       return std::unexpected(
-          Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "boot info payload missing fields"});
+          Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "boot info payload has extra fields"});
     }
-    fields[i] = payload.substr(pos, tab - pos);
+    if (tab == std::string_view::npos) {
+      fields[count++] = payload.substr(pos);
+      break;
+    }
+    fields[count++] = payload.substr(pos, tab - pos);
     pos = tab + 1U;
   }
-  const std::string_view last = payload.substr(pos);
-  if (last.contains('\t')) {
+  if (count < 5U) {
     return std::unexpected(
-        Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "boot info payload has extra fields"});
+        Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "boot info payload missing fields"});
   }
-  fields[4] = last;
   if (fields[0] != "0" && fields[0] != "1") {
     return std::unexpected(
         Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "boot info rollback flag invalid"});
@@ -724,6 +793,7 @@ Result<SupervisorBootInfo> parse_boot_info_payload(std::string_view payload) {
       .last_rollback_reason = std::string(fields[2]),
       .staging_dir = std::string(fields[3]),
       .update_bin_dir = std::string(fields[4]),
+      .apply_disabled_reason = (count == 6U) ? std::string(fields[5]) : std::string{},
   };
 }
 
@@ -756,7 +826,7 @@ Result<SelectedBinaryInfo> recover_and_select_binary(const SupervisorOptions &op
       (void)::unlink(managed_bin.c_str());
     }
     (void)::unlink(pending_marker.c_str());
-    (void)write_file_atomic(reason_path, reason, 0644U);
+    [[maybe_unused]] const auto reason_st = write_file_atomic(reason_path, reason, 0644U);
     update_detail::fsync_parent_dir(pending_marker);
     out.recovered_from_crash = true;
   }
@@ -819,17 +889,19 @@ SupervisorClient &SupervisorClient::operator=(SupervisorClient &&other) noexcept
 }
 
 Result<SupervisorClient> SupervisorClient::from_fd(int fd) {
-  if (fd < 0) {
+  if (fd < 3) {
     return std::unexpected(
-        Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "supervisor fd must be non-negative"});
+        Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "supervisor fd must be >= 3"});
   }
   const int flags = ::fcntl(fd, F_GETFD, 0);
   if (flags < 0) {
     return std::unexpected(
         Error{.code = ErrorCode::InvalidArgument, .sys_errno = errno, .message = "supervisor fd is not valid"});
   }
-  if ((flags & FD_CLOEXEC) == 0) {
-    (void)::fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
+  const auto uflags = static_cast<unsigned int>(flags);
+  const auto cloexec_mask = static_cast<unsigned int>(FD_CLOEXEC);
+  if ((uflags & cloexec_mask) == 0U) {
+    (void)::fcntl(fd, F_SETFD, static_cast<int>(uflags | cloexec_mask));
   }
   return SupervisorClient(fd);
 }
@@ -845,7 +917,7 @@ std::optional<SupervisorClient> SupervisorClient::from_env() {
   }
   int fd = -1;
   const auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), fd);
-  if (ec != std::errc{} || ptr != sv.data() + sv.size() || fd < 0) {
+  if (ec != std::errc{} || ptr != sv.data() + sv.size() || fd < 3) {
     return std::nullopt;
   }
   auto client = from_fd(fd);
@@ -853,6 +925,13 @@ std::optional<SupervisorClient> SupervisorClient::from_env() {
     return std::nullopt;
   }
   return std::move(*client);
+}
+
+void SupervisorClient::close_locked() const noexcept {
+  if (fd_ >= 0) {
+    (void)::close(fd_);
+    fd_ = -1;
+  }
 }
 
 Result<SupervisorResponse> SupervisorClient::send_request(const SupervisorRequest &req, int timeout_ms) const {
@@ -867,14 +946,17 @@ Result<SupervisorResponse> SupervisorClient::send_request(const SupervisorReques
     return std::unexpected(Error{.code = ErrorCode::Closed, .sys_errno = 0, .message = "supervisor IPC is closed"});
   }
   if (!NXDROP_TU::send_seqpacket(fd_, wire)) {
+    const int err = errno;
+    close_locked();
     return std::unexpected(
-        Error{.code = ErrorCode::IoError, .sys_errno = errno, .message = "failed sending request to supervisor"});
+        Error{.code = ErrorCode::IoError, .sys_errno = err, .message = "failed sending request to supervisor"});
   }
 
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
   for (;;) {
     const int rem = NXDROP_TU::remaining_timeout_ms(deadline);
     if (rem <= 0) {
+      close_locked();
       return std::unexpected(
           Error{.code = ErrorCode::IoError, .sys_errno = ETIMEDOUT, .message = "timed out waiting for supervisor"});
     }
@@ -886,34 +968,48 @@ Result<SupervisorResponse> SupervisorClient::send_request(const SupervisorReques
       if (errno == EINTR) {
         continue;
       }
+      const int err = errno;
+      close_locked();
       return std::unexpected(
-          Error{.code = ErrorCode::IoError, .sys_errno = errno, .message = "poll failed waiting for supervisor"});
+          Error{.code = ErrorCode::IoError, .sys_errno = err, .message = "poll failed waiting for supervisor"});
     }
     if (prc == 0) {
+      close_locked();
       return std::unexpected(
           Error{.code = ErrorCode::IoError, .sys_errno = ETIMEDOUT, .message = "timed out waiting for supervisor"});
     }
-    if ((pfd.revents & POLLIN) != 0) {
+    const auto revents = static_cast<unsigned int>(pfd.revents);
+    if ((revents & static_cast<unsigned int>(POLLIN)) != 0U) {
       std::array<char, kMaxSupervisorWireBytes + 1U> buf{};
-      const ssize_t n = ::recv(fd_, buf.data(), buf.size(), 0);
+      const ssize_t n = ::recv(fd_, buf.data(), buf.size(), 0); // NOLINT(clang-analyzer-unix.BlockInCriticalSection)
       if (n < 0) {
         if (errno == EINTR) {
           continue;
         }
+        const int err = errno;
+        close_locked();
         return std::unexpected(
-            Error{.code = ErrorCode::IoError, .sys_errno = errno, .message = "recv failed from supervisor"});
+            Error{.code = ErrorCode::IoError, .sys_errno = err, .message = "recv failed from supervisor"});
       }
       if (n == 0) {
+        close_locked();
         return std::unexpected(
             Error{.code = ErrorCode::Closed, .sys_errno = 0, .message = "supervisor closed IPC connection"});
       }
-      if (static_cast<std::size_t>(n) > kMaxSupervisorWireBytes) {
+      if (std::cmp_greater(n, kMaxSupervisorWireBytes)) {
+        close_locked();
         return std::unexpected(Error{
             .code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "supervisor response exceeds size limit"});
       }
-      return supervisor_detail::parse_supervisor_response(std::string_view(buf.data(), static_cast<std::size_t>(n)));
+      auto parsed =
+          supervisor_detail::parse_supervisor_response(std::string_view(buf.data(), static_cast<std::size_t>(n)));
+      if (!parsed) {
+        close_locked();
+      }
+      return parsed;
     }
-    if ((pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) != 0) {
+    if ((revents & static_cast<unsigned int>(POLLHUP | POLLERR | POLLNVAL)) != 0U) {
+      close_locked();
       return std::unexpected(
           Error{.code = ErrorCode::Closed, .sys_errno = 0, .message = "supervisor IPC disconnected"});
     }
@@ -946,7 +1042,8 @@ Status SupervisorClient::mark_healthy() const {
   return {};
 }
 
-Status SupervisorClient::request_apply(std::string_view staged_filename, std::string_view expected_version) const {
+Status SupervisorClient::request_apply(std::string_view staged_filename, std::string_view expected_version,
+                                       std::string *out_error) const {
   if (!supervisor_detail::is_safe_staged_filename(staged_filename)) {
     return std::unexpected(
         Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "invalid staged binary filename"});
@@ -959,19 +1056,25 @@ Status SupervisorClient::request_apply(std::string_view staged_filename, std::st
     return std::unexpected(resp.error());
   }
   if (!resp->ok) {
+    if (out_error != nullptr) {
+      *out_error = resp->error;
+    }
     return std::unexpected(
         Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "supervisor rejected APPLY request"});
   }
   return {};
 }
 
-Status SupervisorClient::request_rollback() const {
+Status SupervisorClient::request_rollback(std::string *out_error) const {
   auto resp = send_request(SupervisorRequest{.cmd = SupervisorCommand::Rollback, .arg1 = {}, .arg2 = {}},
                            NXDROP_TU::kSlowIpcTimeoutMs);
   if (!resp) {
     return std::unexpected(resp.error());
   }
   if (!resp->ok) {
+    if (out_error != nullptr) {
+      *out_error = resp->error;
+    }
     return std::unexpected(
         Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "supervisor rejected ROLLBACK request"});
   }
@@ -980,10 +1083,135 @@ Status SupervisorClient::request_rollback() const {
 
 // --- Supervisor main loop ---
 
+namespace {
+namespace NXDROP_SUP_LOOP {
+
+void drain_supervisor_signals(int sig_read_fd, pid_t child_pid, SupervisorChildState &child_state) noexcept {
+  std::array<unsigned char, 64> sbuf{};
+  for (;;) {
+    const ssize_t n = ::read(sig_read_fd, sbuf.data(), sbuf.size());
+    if (n <= 0) {
+      break;
+    }
+    for (ssize_t i = 0; i < n; ++i) {
+      const int sig = static_cast<int>(sbuf[static_cast<std::size_t>(i)]);
+      if (sig == SIGTERM || sig == SIGINT) {
+        child_state = SupervisorChildState::Stopping;
+        (void)::kill(child_pid, sig);
+      } else if (sig == SIGHUP) {
+        (void)::kill(child_pid, SIGHUP);
+      }
+    }
+  }
+}
+
+void handle_supervisor_ipc_event(short rev, NXDROP_TU::UniqueFd &sup_fd, const SupervisorOptions &eff,
+                                 const SelectedBinaryInfo &selected, SupervisorChildState &child_state,
+                                 std::optional<std::string> &pending_update_body) {
+  const auto urev = static_cast<unsigned int>(rev);
+  if ((urev & static_cast<unsigned int>(POLLIN)) != 0U) {
+    std::array<char, kMaxSupervisorWireBytes + 1U> buf{};
+    const ssize_t n = ::recv(sup_fd.fd, buf.data(), buf.size(), 0);
+    if (n > 0) {
+      if (std::cmp_greater(n, kMaxSupervisorWireBytes)) {
+        (void)NXDROP_TU::send_seqpacket(
+            sup_fd.fd, supervisor_detail::format_supervisor_response(
+                           SupervisorResponse{.ok = false, .payload = {}, .error = "request exceeds size limit"}));
+      } else {
+        auto req =
+            supervisor_detail::parse_supervisor_request(std::string_view(buf.data(), static_cast<std::size_t>(n)));
+        const SupervisorResponse resp =
+            req ? NXDROP_TU::handle_ipc_request(eff, selected, *req, child_state, pending_update_body)
+                : SupervisorResponse{.ok = false, .payload = {}, .error = std::string(req.error().message)};
+        (void)NXDROP_TU::send_seqpacket(sup_fd.fd, supervisor_detail::format_supervisor_response(resp));
+      }
+    } else if (n == 0 || (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK)) {
+      sup_fd.reset();
+    }
+  } else if ((urev & static_cast<unsigned int>(POLLHUP | POLLERR | POLLNVAL)) != 0U) {
+    sup_fd.reset();
+  }
+}
+
+void commit_pending_update_marker(const SupervisorOptions &eff, std::optional<std::string> &pending_update_body) {
+  if (!pending_update_body.has_value()) {
+    return;
+  }
+  const std::string pending_marker =
+      (std::filesystem::path(eff.update_bin_dir) / NXDROP_TU::kPendingMarkerName).string();
+  if (const auto mk = write_file_atomic(pending_marker, *pending_update_body, 0644U); mk) {
+    update_detail::fsync_parent_dir(pending_marker);
+  } else {
+    std::println(stderr, "nxdrop supervisor: warning: failed to write pending_update: {}", mk.error().message);
+  }
+  pending_update_body.reset();
+}
+
+struct ChildWaitResult {
+  SupervisorChildState state{SupervisorChildState::Running};
+  std::optional<std::string> pending_update_body;
+  int exit_code{1};
+};
+
+[[nodiscard]] ChildWaitResult wait_for_child(pid_t child_pid, int sig_read_fd, NXDROP_TU::UniqueFd &sup_fd,
+                                             const SupervisorOptions &eff, const SelectedBinaryInfo &selected) {
+  ChildWaitResult res{};
+  bool child_exited = false;
+  while (!child_exited) {
+    std::array<pollfd, 2> pfds{};
+    nfds_t nfds = 0;
+    pfds[nfds++] = pollfd{.fd = sig_read_fd, .events = POLLIN, .revents = 0};
+    const int sup_poll_idx = (sup_fd.fd >= 0) ? static_cast<int>(nfds) : -1;
+    if (sup_fd.fd >= 0) {
+      pfds[nfds++] = pollfd{.fd = sup_fd.fd, .events = POLLIN, .revents = 0};
+    }
+
+    const int prc = ::poll(pfds.data(), nfds, -1);
+    if (prc < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      std::println(stderr, "nxdrop supervisor: poll failed: errno {}", errno);
+      break;
+    }
+
+    if ((static_cast<unsigned int>(pfds[0].revents) & static_cast<unsigned int>(POLLIN)) != 0U) {
+      drain_supervisor_signals(sig_read_fd, child_pid, res.state);
+    }
+
+    if (sup_poll_idx >= 0 && sup_fd.fd >= 0) {
+      handle_supervisor_ipc_event(pfds[static_cast<std::size_t>(sup_poll_idx)].revents, sup_fd, eff, selected,
+                                  res.state, res.pending_update_body);
+    }
+
+    int wstatus = 0;
+    if (::waitpid(child_pid, &wstatus, WNOHANG) == child_pid) {
+      res.exit_code = NXDROP_TU::wait_exit_code(wstatus);
+      child_exited = true;
+    }
+  }
+  sup_fd.reset();
+  if (!child_exited) {
+    int wstatus = 0;
+    while (::waitpid(child_pid, &wstatus, 0) < 0 && errno == EINTR) {
+    }
+    res.exit_code = NXDROP_TU::wait_exit_code(wstatus);
+    res.state = SupervisorChildState::Stopping;
+  }
+  return res;
+}
+
+} // namespace NXDROP_SUP_LOOP
+} // namespace
+
 int run_supervisor(const SupervisorOptions &opts) {
   const SupervisorOptions eff = NXDROP_TU::resolve_effective_options(opts);
   if (eff.image_bin_path.empty()) {
     std::println(stderr, "nxdrop supervisor: unable to determine executable path");
+    return 1;
+  }
+  if (!update_detail::is_safe_abs_path(eff.update_bin_dir) || !update_detail::is_safe_abs_path(eff.staging_dir)) {
+    std::println(stderr, "nxdrop supervisor: update_bin_dir and staging_dir must be clean absolute paths");
     return 1;
   }
 
@@ -1000,8 +1228,8 @@ int run_supervisor(const SupervisorOptions &opts) {
     std::println(stderr, "nxdrop supervisor: pipe2 failed: errno {}", errno);
     return 1;
   }
-  NXDROP_TU::UniqueFd sig_read(sig_pipe[0]);
-  NXDROP_TU::UniqueFd sig_write(sig_pipe[1]);
+  const NXDROP_TU::UniqueFd sig_read(sig_pipe[0]);
+  const NXDROP_TU::UniqueFd sig_write(sig_pipe[1]);
   const NXDROP_TU::SignalGuard sig_guard(sig_write.fd);
 
   auto selected_res = supervisor_detail::recover_and_select_binary(eff);
@@ -1019,96 +1247,14 @@ int run_supervisor(const SupervisorOptions &opts) {
       return 1;
     }
     const pid_t child_pid = *pid_opt;
-    auto child_state = SupervisorChildState::Running;
-    int exit_code = 1;
-    bool child_exited = false;
-
-    while (!child_exited) {
-      std::array<pollfd, 2> pfds{};
-      nfds_t nfds = 0;
-      pfds[nfds++] = pollfd{.fd = sig_read.fd, .events = POLLIN, .revents = 0};
-      const int sup_poll_idx = (sup_fd.fd >= 0) ? static_cast<int>(nfds) : -1;
-      if (sup_fd.fd >= 0) {
-        pfds[nfds++] = pollfd{.fd = sup_fd.fd, .events = POLLIN, .revents = 0};
-      }
-
-      const int prc = ::poll(pfds.data(), nfds, -1);
-      if (prc < 0) {
-        if (errno == EINTR) {
-          continue;
-        }
-        std::println(stderr, "nxdrop supervisor: poll failed: errno {}", errno);
-        break;
-      }
-
-      if ((pfds[0].revents & POLLIN) != 0) {
-        std::array<unsigned char, 64> sbuf{};
-        for (;;) {
-          const ssize_t n = ::read(sig_read.fd, sbuf.data(), sbuf.size());
-          if (n <= 0) {
-            break;
-          }
-          for (ssize_t i = 0; i < n; ++i) {
-            const int sig = static_cast<int>(sbuf[static_cast<std::size_t>(i)]);
-            if (sig == SIGTERM || sig == SIGINT) {
-              child_state = SupervisorChildState::Stopping;
-              (void)::kill(child_pid, sig);
-            } else if (sig == SIGHUP) {
-              (void)::kill(child_pid, SIGHUP);
-            }
-          }
-        }
-      }
-
-      if (sup_poll_idx >= 0 && sup_fd.fd >= 0) {
-        const short rev = pfds[static_cast<std::size_t>(sup_poll_idx)].revents;
-        if ((rev & POLLIN) != 0) {
-          std::array<char, kMaxSupervisorWireBytes + 1U> buf{};
-          const ssize_t n = ::recv(sup_fd.fd, buf.data(), buf.size(), 0);
-          if (n > 0) {
-            if (static_cast<std::size_t>(n) > kMaxSupervisorWireBytes) {
-              (void)NXDROP_TU::send_seqpacket(sup_fd.fd,
-                                              supervisor_detail::format_supervisor_response(SupervisorResponse{
-                                                  .ok = false, .payload = {}, .error = "request exceeds size limit"}));
-            } else {
-              auto req = supervisor_detail::parse_supervisor_request(
-                  std::string_view(buf.data(), static_cast<std::size_t>(n)));
-              const SupervisorResponse resp =
-                  req ? NXDROP_TU::handle_ipc_request(eff, selected, *req, child_state)
-                      : SupervisorResponse{.ok = false, .payload = {}, .error = std::string(req.error().message)};
-              (void)NXDROP_TU::send_seqpacket(sup_fd.fd, supervisor_detail::format_supervisor_response(resp));
-            }
-          } else if (n == 0 || (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK)) {
-            sup_fd.reset();
-          }
-        } else if ((rev & (POLLHUP | POLLERR | POLLNVAL)) != 0) {
-          sup_fd.reset();
-        }
-      }
-
-      int wstatus = 0;
-      const pid_t wrc = ::waitpid(child_pid, &wstatus, WNOHANG);
-      if (wrc == child_pid) {
-        exit_code = NXDROP_TU::wait_exit_code(wstatus);
-        child_exited = true;
-      }
+    auto waited = NXDROP_SUP_LOOP::wait_for_child(child_pid, sig_read.fd, sup_fd, eff, selected);
+    if (waited.state == SupervisorChildState::Stopping) {
+      return waited.exit_code;
     }
 
-    sup_fd.reset();
-
-    if (!child_exited) {
-      int wstatus = 0;
-      while (::waitpid(child_pid, &wstatus, 0) < 0 && errno == EINTR) {
-      }
-      return NXDROP_TU::wait_exit_code(wstatus);
-    }
-
-    if (child_state == SupervisorChildState::Stopping) {
-      return exit_code;
-    }
-
-    if (child_state == SupervisorChildState::RespawnRequested) {
+    if (waited.state == SupervisorChildState::RespawnRequested) {
       crash_recovered_once = false;
+      NXDROP_SUP_LOOP::commit_pending_update_marker(eff, waited.pending_update_body);
       selected = NXDROP_TU::select_for_respawn(eff);
       continue;
     }
@@ -1116,17 +1262,18 @@ int run_supervisor(const SupervisorOptions &opts) {
     const std::string pending_marker =
         (std::filesystem::path(eff.update_bin_dir) / NXDROP_TU::kPendingMarkerName).string();
     if (!crash_recovered_once && NXDROP_TU::is_regular_non_symlink(pending_marker)) {
-      std::println(stderr, "nxdrop supervisor: worker exited ({}) with pending update; rolling back once", exit_code);
+      std::println(stderr, "nxdrop supervisor: worker exited ({}) with pending update; rolling back once",
+                   waited.exit_code);
       auto recovered = supervisor_detail::recover_and_select_binary(eff);
       if (!recovered) {
-        return exit_code;
+        return waited.exit_code;
       }
       selected = std::move(*recovered);
       crash_recovered_once = true;
       continue;
     }
 
-    return exit_code;
+    return waited.exit_code;
   }
 }
 

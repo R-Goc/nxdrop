@@ -18,6 +18,7 @@
 #include <filesystem>
 #include <httplib.h>
 #include <io/SocketUtil.hpp>
+#include <linux/sched.h>
 #include <netinet/in.h>
 #include <obs/Metrics.hpp>
 #include <obs/QueryLog.hpp>
@@ -25,6 +26,7 @@
 #include <resolver/ResolverBackend.hpp>
 #include <rules/RuleEngine.hpp>
 #include <sandbox/Sandbox.hpp>
+#include <signal.h>
 #include <string>
 #include <string_view>
 #include <sys/epoll.h>
@@ -222,6 +224,9 @@ struct EnforcementResult {
 
   int execve_errno{0};
   int sys_fork_errno{0};
+  int libc_fork_errno{0};
+  int clone_newuser_errno{0};
+  int x32_syscall_errno{0};
   int ptrace_errno{0};
 
   bool thread_ok{false};
@@ -330,6 +335,30 @@ void run_enforcement_child(int write_fd, const void *raw_ctx) {
     }
     if (fork_rc < 0) {
       res.sys_fork_errno = errno;
+    }
+#endif
+
+    const pid_t libc_fork_rc = ::fork();
+    if (libc_fork_rc == 0) {
+      ::_exit(0);
+    }
+    if (libc_fork_rc < 0) {
+      res.libc_fork_errno = errno;
+    }
+
+#ifdef SYS_clone
+    const long clone_rc = ::syscall(SYS_clone, CLONE_NEWUSER | SIGCHLD, 0, 0, 0, 0);
+    if (clone_rc == 0) {
+      ::_exit(0);
+    }
+    if (clone_rc < 0) {
+      res.clone_newuser_errno = errno;
+    }
+#endif
+
+#ifdef __x86_64__
+    if (::syscall(0x40000000U | 514U, 0, 0, 0, 0, 0) < 0) {
+      res.x32_syscall_errno = errno;
     }
 #endif
 
@@ -531,6 +560,59 @@ void run_daemon_integration_child(int write_fd, const void *raw_ctx) {
   (void)write_all_fd(write_fd, &res, sizeof(res));
 }
 
+struct OverlapCheckResult {
+  bool apply_ok{false};
+  bool saw_overlap_warning{false};
+};
+
+void run_overlap_warning_child(int write_fd, const void *raw_ctx) {
+  const auto *bin_dir = static_cast<const std::string *>(raw_ctx);
+  OverlapCheckResult res{};
+  const std::filesystem::path parent = std::filesystem::path(*bin_dir).parent_path();
+  SandboxPlan plan{};
+  plan.enable_landlock = true;
+  plan.drop_all_caps = false;
+  plan.set_no_dumpable = false;
+  plan.set_no_new_privs = false;
+  plan.enable_seccomp = false;
+  plan.require_sandbox = false;
+  plan.protected_bin_dir = *bin_dir;
+  plan.fs_rules = {
+      LandlockRule{.path = parent.string(), .access = LandlockAccess::ReadWrite, .allow_mkdir = true},
+  };
+  const auto applied = apply_sandbox(plan);
+  res.apply_ok = applied.has_value();
+  if (applied) {
+    res.saw_overlap_warning = std::ranges::any_of(
+        applied->warnings, [](const std::string &w) { return w.contains("overlaps protected update_bin_dir"); });
+  }
+  (void)write_all_fd(write_fd, &res, sizeof(res));
+}
+
+void run_non_overlap_child(int write_fd, const void *raw_ctx) {
+  const auto *bin_dir = static_cast<const std::string *>(raw_ctx);
+  OverlapCheckResult res{};
+  const std::filesystem::path data_dir = std::filesystem::path(*bin_dir).parent_path() / "data";
+  SandboxPlan plan{};
+  plan.enable_landlock = true;
+  plan.drop_all_caps = false;
+  plan.set_no_dumpable = false;
+  plan.set_no_new_privs = false;
+  plan.enable_seccomp = false;
+  plan.require_sandbox = false;
+  plan.protected_bin_dir = *bin_dir;
+  plan.fs_rules = {
+      LandlockRule{.path = data_dir.string(), .access = LandlockAccess::ReadWrite, .allow_mkdir = true},
+  };
+  const auto applied = apply_sandbox(plan);
+  res.apply_ok = applied.has_value();
+  if (applied) {
+    res.saw_overlap_warning = std::ranges::any_of(
+        applied->warnings, [](const std::string &w) { return w.contains("overlaps protected update_bin_dir"); });
+  }
+  (void)write_all_fd(write_fd, &res, sizeof(res));
+}
+
 } // namespace
 
 TEST_CASE("build_sandbox_plan builds minimal deduplicated rules without execute", "[sandbox]") {
@@ -544,7 +626,7 @@ TEST_CASE("build_sandbox_plan builds minimal deduplicated rules without execute"
   in.query_log_path = "/var/lib/nxdrop/logs/querylog.jsonl";
   in.dhcp_leases_path = "/tmp/dhcp.leases";
   in.staging_dir = "/var/lib/nxdrop/staging";
-  in.rollback_reason_path = "/var/lib/nxdrop/bin/last_rollback_reason";
+  in.protected_bin_dir = "/var/lib/nxdrop/bin";
 
   const SandboxPlan plan = build_sandbox_plan(in);
   REQUIRE_FALSE(plan.disabled);
@@ -593,12 +675,9 @@ TEST_CASE("build_sandbox_plan builds minimal deduplicated rules without execute"
   CHECK(staging_rule->access == LandlockAccess::ReadWrite);
   CHECK_FALSE(staging_rule->allow_mkdir);
 
-  const auto *rollback_rule = find_rule(plan, "/var/lib/nxdrop/bin/last_rollback_reason");
-  REQUIRE(rollback_rule != nullptr);
-  CHECK(rollback_rule->access == LandlockAccess::ReadOnly);
-
   // Managed binary directory itself is never granted.
   CHECK(find_rule(plan, "/var/lib/nxdrop/bin") == nullptr);
+  CHECK(plan.protected_bin_dir == "/var/lib/nxdrop/bin");
 
   // System runtime paths.
   CHECK(find_rule(plan, "/dev/null") != nullptr);
@@ -719,6 +798,13 @@ TEST_CASE("apply_sandbox enforces dumpable, cap-drop, no_new_privs, Landlock, an
 #ifdef SYS_fork
     CHECK(res.sys_fork_errno == EPERM);
 #endif
+    CHECK(res.libc_fork_errno == EPERM);
+#ifdef SYS_clone
+    CHECK(res.clone_newuser_errno == EPERM);
+#endif
+#ifdef __x86_64__
+    CHECK(res.x32_syscall_errno == EPERM);
+#endif
     CHECK(res.ptrace_errno == EPERM);
   }
 
@@ -757,4 +843,34 @@ TEST_CASE("daemon bind-then-sandbox keeps single thread and serves HTTP and DNS 
   if (res.landlock_applied) {
     CHECK(res.forbidden_open_errno == EACCES);
   }
+}
+
+TEST_CASE("apply_sandbox detects ReadWrite overlap with protected_bin_dir", "[sandbox]") {
+  const TempDir tmp("nxdrop_sandbox_overlap");
+  const auto bin_dir = tmp.path / "bin";
+  const auto data_dir = tmp.path / "data";
+  std::filesystem::create_directories(bin_dir);
+  std::filesystem::create_directories(data_dir);
+
+  // Overlapping RW ancestor with require_sandbox=true fails closed before applying sandbox.
+  SandboxInputs overlap_in{};
+  overlap_in.stats_path = (tmp.path / "stats.bin").string();
+  overlap_in.protected_bin_dir = bin_dir.string();
+  overlap_in.require_sandbox = true;
+  const auto fail_res = apply_sandbox(build_sandbox_plan(overlap_in));
+  REQUIRE_FALSE(fail_res.has_value());
+  CHECK(fail_res.error().code == ErrorCode::InvalidArgument);
+
+  // Overlapping RW ancestor without require_sandbox emits warning.
+  const std::string bin_str = bin_dir.string();
+  OverlapCheckResult warn_res{};
+  REQUIRE(run_forked_pod(warn_res, &run_overlap_warning_child, &bin_str));
+  CHECK(warn_res.apply_ok);
+  CHECK(warn_res.saw_overlap_warning);
+
+  // Sibling /data directory does NOT overlap /bin.
+  OverlapCheckResult ok_res{};
+  REQUIRE(run_forked_pod(ok_res, &run_non_overlap_child, &bin_str));
+  CHECK(ok_res.apply_ok);
+  CHECK_FALSE(ok_res.saw_overlap_warning);
 }

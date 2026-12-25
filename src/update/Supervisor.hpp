@@ -30,6 +30,7 @@ struct SupervisorBootInfo {
   std::string last_rollback_reason;
   std::string staging_dir;
   std::string update_bin_dir;
+  std::string apply_disabled_reason;
 };
 
 struct SelectedBinaryInfo {
@@ -94,15 +95,17 @@ public:
   [[nodiscard]] bool valid() const noexcept { return fd_ >= 0; }
   [[nodiscard]] Result<SupervisorBootInfo> query_boot_info() const;
   [[nodiscard]] Status mark_healthy() const;
-  [[nodiscard]] Status request_apply(std::string_view staged_filename, std::string_view expected_version) const;
-  [[nodiscard]] Status request_rollback() const;
+  [[nodiscard]] Status request_apply(std::string_view staged_filename, std::string_view expected_version,
+                                     std::string *out_error = nullptr) const;
+  [[nodiscard]] Status request_rollback(std::string *out_error = nullptr) const;
 
 private:
   explicit SupervisorClient(int fd) noexcept : fd_(fd) {}
+  void close_locked() const noexcept;
   [[nodiscard]] Result<SupervisorResponse> send_request(const SupervisorRequest &req, int timeout_ms) const;
 
   mutable std::mutex mu_;
-  int fd_{-1};
+  mutable int fd_{-1};
 };
 
 [[nodiscard]] int run_supervisor(const SupervisorOptions &opts);
