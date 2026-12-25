@@ -471,12 +471,6 @@ Result<std::unique_ptr<DnsServer>> DnsServer::create(const DnsServerConfig &conf
     return std::unexpected(st.error());
   }
 
-  const std::uint32_t num_workers = std::max<std::uint32_t>(1, config.async_workers);
-  server->async_workers_.reserve(num_workers);
-  for (std::uint32_t i = 0; i < num_workers; ++i) {
-    server->async_workers_.emplace_back(&DnsServer::async_worker_loop, server.get());
-  }
-
   for (const EncryptedListenerConfig &lcfg : config.encrypted_listeners) {
     auto lres = EncryptedListener::create(lcfg, &DnsServer::query_handler_trampoline, server.get());
     if (!lres) {
@@ -591,6 +585,19 @@ void DnsServer::enqueue_background_refresh(std::span<const std::byte> query_wire
     });
   }
   job_cv_.notify_one();
+}
+
+void DnsServer::ensure_async_workers_started() {
+  const std::scoped_lock lock(job_mu_);
+  if (workers_started_ || workers_stopping_) {
+    return;
+  }
+  const std::uint32_t num_workers = std::max<std::uint32_t>(1, config_.async_workers);
+  async_workers_.reserve(num_workers);
+  for (std::uint32_t i = 0; i < num_workers; ++i) {
+    async_workers_.emplace_back(&DnsServer::async_worker_loop, this);
+  }
+  workers_started_ = true;
 }
 
 void DnsServer::async_worker_loop() {
@@ -1052,6 +1059,7 @@ Status DnsServer::handle_recv_completion(const Completion &c) {
 }
 
 Status DnsServer::poll_once(int timeout_ms) {
+  ensure_async_workers_started();
   drain_completed_replies();
 
   const auto polled = backend_.poll_completions(backend_.ctx, comp_buf_, timeout_ms);
@@ -1094,6 +1102,7 @@ void DnsServer::stop() noexcept {
 }
 
 void DnsServer::run() {
+  ensure_async_workers_started();
   stop_requested_.store(false, std::memory_order_relaxed);
   std::vector<std::thread> listener_threads;
   listener_threads.reserve(encrypted_listeners_.size());

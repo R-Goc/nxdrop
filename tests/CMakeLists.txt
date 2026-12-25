@@ -4,6 +4,7 @@ add_executable(nxdrop_tests
     TestDns.cpp
     TestObservabilityAndAdmin.cpp
     TestRules.cpp
+    TestSandbox.cpp
     TestSelfUpdate.cpp
     TestSkeleton.cpp
     TestTransports.cpp

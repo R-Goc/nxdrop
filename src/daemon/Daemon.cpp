@@ -9,7 +9,9 @@
 #include <common/Version.hpp>
 #include <config/ConfigManager.hpp>
 #include <cstdio>
+#include <cstdlib>
 #include <dns/DnsServer.hpp>
+#include <filesystem>
 #include <memory>
 #include <obs/Metrics.hpp>
 #include <obs/QueryLog.hpp>
@@ -20,9 +22,11 @@
 #include <rules/RuleAnnotator.hpp>
 #include <rules/RuleEngine.hpp>
 #include <rules/RuleManager.hpp>
+#include <sandbox/Sandbox.hpp>
 #include <string_view>
 #include <thread>
 #include <transport/EncryptedListener.hpp>
+#include <unistd.h>
 #include <update/SelfUpdater.hpp>
 #include <update/Supervisor.hpp>
 #include <utility>
@@ -96,11 +100,16 @@ void maybe_reload_dhcp_leases(ClientRegistry &registry, const std::string &path)
   return out;
 }
 
+[[nodiscard]] bool env_flag_enabled(const char *name) noexcept {
+  const char *val = std::getenv(name); // NOLINT(concurrency-mt-unsafe)
+  return val != nullptr && std::string_view(val) == "1";
+}
+
 [[nodiscard]] Result<std::unique_ptr<AdminServer>>
-start_admin_server(const AdminConfig &admin_cfg, const std::string &config_path, Metrics &metrics, QueryLog &query_log,
-                   StatsCollector &stats_collector, RuleAnnotator *annotator, RuleStore &rule_store,
-                   ForwardingResolver *resolver, ProtectionController *protection, RuleManager &rule_manager,
-                   ConfigManager &config_manager, ClientRegistry &client_registry, SelfUpdater &self_updater) {
+bind_admin_server(const AdminConfig &admin_cfg, const std::string &config_path, Metrics &metrics, QueryLog &query_log,
+                  StatsCollector &stats_collector, RuleAnnotator *annotator, RuleStore &rule_store,
+                  ForwardingResolver *resolver, ProtectionController *protection, RuleManager &rule_manager,
+                  ConfigManager &config_manager, ClientRegistry &client_registry, SelfUpdater &self_updater) {
   auto hp = split_host_port(admin_cfg.listen, 8080);
   if (!hp) {
     std::println(stderr, "nxdrop: invalid admin.listen: {}", hp.error().message);
@@ -175,24 +184,73 @@ start_admin_server(const AdminConfig &admin_cfg, const std::string &config_path,
     std::println(stderr, "nxdrop: failed to create AdminServer: {}", admin_res.error().message);
     return std::unexpected(admin_res.error());
   }
-  if (const auto st = (*admin_res)->start(); !st) {
-    std::println(stderr, "nxdrop: failed to start AdminServer: {}", st.error().message);
+  if (const auto st = (*admin_res)->bind(); !st) {
+    std::println(stderr, "nxdrop: failed to bind AdminServer: {}", st.error().message);
     return std::unexpected(st.error());
   }
-  if ((*admin_res)->requires_initial_setup()) {
+  return std::move(*admin_res);
+}
+
+[[nodiscard]] Result<SandboxReport> apply_daemon_sandbox(const NxdropConfig &cfg, const std::string &config_path,
+                                                         bool config_writable, const std::string &lists_dir,
+                                                         const SelfUpdater &self_updater) {
+  SandboxInputs in{
+      .config_path = config_path,
+      .config_writable = config_writable,
+      .lists_dir = lists_dir,
+      .extra_ro_list_paths = {},
+      .extra_rw_list_paths = {},
+      .stats_path = cfg.admin.stats_path,
+      .query_log_path = cfg.admin.query_log_path,
+      .dhcp_leases_path = cfg.rules.dhcp_leases_path,
+      .staging_dir = self_updater.staging_dir(),
+      .rollback_reason_path = self_updater.rollback_reason_path(),
+      .require_sandbox = env_flag_enabled("NXDROP_REQUIRE_SANDBOX"),
+      .allow_core_dumps = env_flag_enabled("NXDROP_ALLOW_CORE_DUMPS"),
+      .disable_sandbox = env_flag_enabled("NXDROP_DISABLE_SANDBOX"),
+  };
+  for (const FilterListConfig &fl : cfg.rules.lists) {
+    if (fl.path.empty()) {
+      continue;
+    }
+    if (!fl.url.empty()) {
+      in.extra_rw_list_paths.push_back(fl.path);
+    } else {
+      in.extra_ro_list_paths.push_back(fl.path);
+    }
+  }
+  auto res = apply_sandbox(build_sandbox_plan(in));
+  if (!res) {
+    std::println(stderr, "nxdrop: failed to apply sandbox: {}", res.error().message);
+    return res;
+  }
+  for (const std::string &warning : res->warnings) {
+    std::println(stderr, "nxdrop: sandbox warning: {}", warning);
+  }
+  return res;
+}
+
+[[nodiscard]] Status start_bound_admin_server(AdminServer &admin_server, const AdminConfig &admin_cfg) {
+  if (const auto st = admin_server.start(); !st) {
+    std::println(stderr, "nxdrop: failed to start AdminServer: {}", st.error().message);
+    return st;
+  }
+  if (admin_server.requires_initial_setup()) {
+    const auto hp = split_host_port(admin_cfg.listen, 8080);
     const std::string_view scheme = (!admin_cfg.tls_cert.empty() && !admin_cfg.tls_key.empty()) ? "https" : "http";
+    const std::string_view host = hp ? std::string_view(hp->first) : std::string_view(admin_cfg.listen);
     std::println("nxdrop: admin Web UI running in initial setup mode on {}://{}:{} "
                  "(create an admin account in the browser)",
-                 scheme, hp->first, (*admin_res)->bound_port());
+                 scheme, host, admin_server.bound_port());
   }
-  return std::move(*admin_res);
+  return {};
 }
 
 [[nodiscard]] Result<std::vector<std::unique_ptr<DnsServer>>>
 create_dns_workers(const NxdropConfig &cfg, std::uint32_t worker_count, const SocketAddr &udp_addr,
                    const std::vector<EncryptedListenerConfig> &enc_listeners, Metrics &metrics, QueryLog &query_log,
                    StatsCollector &stats_collector, ProtectionController &protection, ForwardingResolver &resolver,
-                   RuleStore &rule_store, ClientRegistry &client_registry) {
+                   const RuleStore &rule_store, const ClientRegistry &client_registry) {
   std::vector<std::unique_ptr<DnsServer>> workers;
   workers.reserve(worker_count);
   for (std::uint32_t i = 0; i < worker_count; ++i) {
@@ -401,9 +459,9 @@ int run_daemon(const NxdropConfig &cfg, const std::string &config_path, DaemonSi
 
   std::unique_ptr<AdminServer> admin_server;
   if (cfg.admin.enabled) {
-    auto admin_res = NXDROP_TU::start_admin_server(cfg.admin, config_path, metrics, query_log, stats_collector,
-                                                   annotator.get(), rule_store, resolver.get(), &protection,
-                                                   rule_manager, config_manager, client_registry, self_updater);
+    auto admin_res = NXDROP_TU::bind_admin_server(cfg.admin, config_path, metrics, query_log, stats_collector,
+                                                  annotator.get(), rule_store, resolver.get(), &protection,
+                                                  rule_manager, config_manager, client_registry, self_updater);
     if (!admin_res) {
       return 1;
     }
@@ -421,8 +479,27 @@ int run_daemon(const NxdropConfig &cfg, const std::string &config_path, DaemonSi
   std::vector<std::unique_ptr<DnsServer>> workers = std::move(*workers_res);
 
   // Admin listener and all DNS workers are bound successfully; clear any pending update marker
-  // before spawning worker threads (single-threaded lockdown point).
+  // while strictly single-threaded, then apply the in-process sandbox before spawning threads.
   self_updater.mark_startup_healthy();
+
+  bool config_dir_writable = false;
+  if (!config_path.empty() && config_manager.snapshot().writable) {
+    const std::filesystem::path cfg_parent = std::filesystem::path(config_path).parent_path();
+    const std::string check_dir = cfg_parent.empty() ? std::string(".") : cfg_parent.string();
+    config_dir_writable = (::access(check_dir.c_str(), W_OK) == 0);
+  }
+  const auto sandbox_res =
+      NXDROP_TU::apply_daemon_sandbox(cfg, config_path, config_dir_writable, lists_dir, self_updater);
+  if (!sandbox_res) {
+    if (admin_server) {
+      admin_server->stop();
+    }
+    return 1;
+  }
+
+  if (admin_server && !NXDROP_TU::start_bound_admin_server(*admin_server, cfg.admin)) {
+    return 1;
+  }
 
   std::vector<std::thread> worker_threads;
   worker_threads.reserve(workers.size());
@@ -444,8 +521,9 @@ int run_daemon(const NxdropConfig &cfg, const std::string &config_path, DaemonSi
   update_scheduler.start();
   query_log_flusher.start();
 
-  std::println("nxdrop {} running (workers={}, udp={}, io_backend={}, rules={})", kVersion, worker_count,
-               cfg.server.listen_udp, workers.front()->io_backend_name(), rule_store.load()->rule_count);
+  std::println("nxdrop {} running (workers={}, udp={}, io_backend={}, rules={}, sandbox={})", kVersion, worker_count,
+               cfg.server.listen_udp, workers.front()->io_backend_name(), rule_store.load()->rule_count,
+               format_sandbox_summary(*sandbox_res));
 
   NXDROP_TU::run_signal_and_dhcp_loop(signals, restart_stop, client_registry, cfg.rules.dhcp_leases_path, rule_manager,
                                       rule_store, stats_collector, cfg.admin.stats_path);

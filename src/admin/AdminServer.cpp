@@ -2838,8 +2838,8 @@ struct AdminServer::Impl {
     });
   }
 
-  [[nodiscard]] Status start() {
-    if (running.load(std::memory_order_acquire)) {
+  [[nodiscard]] Status bind() {
+    if (bound_port.load(std::memory_order_acquire) != 0) {
       return {};
     }
     if (config.listen_port == 0) {
@@ -2855,6 +2855,16 @@ struct AdminServer::Impl {
             Error{.code = ErrorCode::IoError, .sys_errno = 0, .message = "failed to bind admin HTTP server"});
       }
       bound_port.store(config.listen_port, std::memory_order_release);
+    }
+    return {};
+  }
+
+  [[nodiscard]] Status start() {
+    if (running.load(std::memory_order_acquire)) {
+      return {};
+    }
+    if (const auto st = bind(); !st) {
+      return st;
     }
 
     running.store(true, std::memory_order_release);
@@ -2918,6 +2928,8 @@ Result<std::unique_ptr<AdminServer>> AdminServer::create(AdminServerConfig confi
   }
   return std::unique_ptr<AdminServer>(new AdminServer(std::move(impl)));
 }
+
+Status AdminServer::bind() { return impl_->bind(); }
 
 Status AdminServer::start() { return impl_->start(); }
 

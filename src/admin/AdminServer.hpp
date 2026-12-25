@@ -134,6 +134,7 @@ public:
   AdminServer(AdminServer &&) = delete;
   AdminServer &operator=(AdminServer &&) = delete;
 
+  [[nodiscard]] Status bind();
   [[nodiscard]] Status start();
   void stop();
 

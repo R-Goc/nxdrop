@@ -2452,6 +2452,16 @@ UpdateStatusSnapshot SelfUpdater::status() const {
   return snap;
 }
 
+std::string SelfUpdater::staging_dir() const {
+  const std::scoped_lock lock(mu_);
+  return staging_dir_;
+}
+
+std::string SelfUpdater::rollback_reason_path() const {
+  const std::scoped_lock lock(mu_);
+  return install_target_.rollback_reason_path;
+}
+
 Result<std::string> SelfUpdater::fetch_url(std::string_view url, std::size_t max_bytes,
                                            std::string_view accept_header) const {
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(NXDROP_TU::kHttpTimeoutMs);

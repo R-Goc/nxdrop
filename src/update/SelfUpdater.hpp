@@ -238,6 +238,8 @@ public:
   void stop();
 
   [[nodiscard]] UpdateStatusSnapshot status() const;
+  [[nodiscard]] std::string staging_dir() const;
+  [[nodiscard]] std::string rollback_reason_path() const;
   [[nodiscard]] Result<UpdateStatusSnapshot> check_for_updates();
   [[nodiscard]] UpdateActionResult apply_async();
   [[nodiscard]] UpdateActionResult rollback_async();
