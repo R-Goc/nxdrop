@@ -24,7 +24,7 @@ start_service() {
 	if [ -x /sbin/ujail ] && [ -f "$CAP_FILE" ]; then
 		procd_add_jail nxdrop log
 		procd_set_param capabilities "$CAP_FILE"
-		procd_add_jail_mount "$CONF" /etc/hosts /etc/resolv.conf
+		procd_add_jail_mount /etc/hosts /etc/resolv.conf
 		[ -d /etc/ssl ] && procd_add_jail_mount /etc/ssl
 		[ -d /tmp/resolv.conf.d ] && procd_add_jail_mount /tmp/resolv.conf.d
 		[ -f /tmp/dhcp.leases ] && procd_add_jail_mount /tmp/dhcp.leases

@@ -4946,7 +4946,14 @@ enabled = true
   REQUIRE(good_res.has_value());
   CHECK_FALSE(good_res->restart_required);
 
-  // Adding a local list outside lists_dir marks restart_required so Landlock grants can update cleanly.
+  // Adding a local list outside lists_dir marks restart_required, stays pending across repeated
+  // saves, and survives RuleManager custom-rule persistence until restart or revert.
+  nxdrop::RuleStore rule_store;
+  nxdrop::RuleManager rule_manager({}, {}, lists_dir, 0, &rule_store, nullptr);
+  REQUIRE(rule_manager.reload().has_value());
+  nxdrop::ConfigManager live_mgr(*cfg_res, cfg_path.string(), nullptr, &rule_manager, &rule_store, nullptr);
+  rule_manager.set_persist_callback([&live_mgr] { live_mgr.persist_rules_snapshot(); });
+
   const std::string local_outside_toml = std::format(R"(
 [server]
 listen_udp = "127.0.0.1:5353"
@@ -4963,10 +4970,37 @@ path = "{}"
 enabled = true
 )",
                                                      lists_dir, outside_path);
-  const auto local_outside_res = config_manager.save(local_outside_toml);
+  const auto local_outside_res = live_mgr.save(local_outside_toml);
   REQUIRE(local_outside_res.has_value());
   CHECK(local_outside_res->restart_required);
   CHECK_FALSE(local_outside_res->reloaded_rules);
+  REQUIRE(live_mgr.snapshot().config.rules.lists.size() == 1U);
+  CHECK(live_mgr.snapshot().config.rules.lists[0].path == outside_path);
+  CHECK(rule_manager.overview().lists.empty());
+
+  // Re-saving the same deferred config must still report restart_required=true.
+  const auto repeat_outside_res = live_mgr.save(local_outside_toml);
+  REQUIRE(repeat_outside_res.has_value());
+  CHECK(repeat_outside_res->restart_required);
+
+  // Adding a custom rule via RuleManager must persist without erasing the pending list on disk.
+  REQUIRE(rule_manager.add_custom_rule("||custom-live.test^").has_value());
+  REQUIRE(live_mgr.snapshot().config.rules.lists.size() == 1U);
+  CHECK(live_mgr.snapshot().config.rules.lists[0].path == outside_path);
+  const auto persisted_after_custom = nxdrop::load_config_from_file(cfg_path.string());
+  REQUIRE(persisted_after_custom.has_value());
+  REQUIRE(persisted_after_custom->rules.lists.size() == 1U);
+  CHECK(persisted_after_custom->rules.lists[0].path == outside_path);
+  REQUIRE(persisted_after_custom->rules.custom_rules.size() == 1U);
+
+  // Reverting to a contained list clears restart_required and applies live to RuleManager.
+  REQUIRE(nxdrop::write_file_atomic(inside_path, "||reverted.test^\n", 0644U).has_value());
+  const auto revert_res = live_mgr.save(good_toml);
+  REQUIRE(revert_res.has_value());
+  CHECK_FALSE(revert_res->restart_required);
+  CHECK(revert_res->reloaded_rules);
+  REQUIRE(rule_manager.overview().lists.size() == 1U);
+  CHECK(rule_manager.overview().lists[0].path == inside_path);
 
   // Legacy outside-path URL-backed list is only exempt if BOTH path and URL stay unchanged.
   const std::string legacy_toml = std::format(R"(

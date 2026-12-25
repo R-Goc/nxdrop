@@ -1093,3 +1093,39 @@ TEST_CASE("Full end-to-end SelfUpdater with SupervisorClient and AdminServer", "
   svr.stop();
   server_thread.join();
 }
+
+TEST_CASE("Supervisor rejects overlapping or symlink-aliased staging_dir and update_bin_dir", "[update][supervisor]") {
+  const NXDROP_TU::TempDirGuard tmp("nxdrop_sup_overlap");
+  const auto bin_dir = tmp.path / "bin";
+  const auto alias_staging = tmp.path / "staging_alias";
+  std::filesystem::create_directories(bin_dir);
+  std::filesystem::create_symlink(bin_dir, alias_staging);
+
+  const auto image_bin = tmp.path / "image_nxdrop";
+  const auto managed_bin = bin_dir / "nxdrop";
+  const std::string fake_script = "#!/bin/sh\necho \"nxdrop 0.2.0\"\n";
+  REQUIRE(write_file_atomic(image_bin.string(), fake_script, 0755U).has_value());
+  REQUIRE(write_file_atomic(managed_bin.string(), fake_script, 0755U).has_value());
+
+  const SupervisorOptions same_opts{
+      .image_bin_path = image_bin.string(),
+      .update_bin_dir = bin_dir.string(),
+      .staging_dir = bin_dir.string(),
+      .config_path = {},
+      .worker_args = {},
+  };
+  CHECK_FALSE(supervisor_detail::recover_and_select_binary(same_opts, "0.1.2").has_value());
+  CHECK(run_supervisor(same_opts) != 0);
+  CHECK(std::filesystem::exists(managed_bin));
+
+  const SupervisorOptions symlink_opts{
+      .image_bin_path = image_bin.string(),
+      .update_bin_dir = bin_dir.string(),
+      .staging_dir = alias_staging.string(),
+      .config_path = {},
+      .worker_args = {},
+  };
+  CHECK_FALSE(supervisor_detail::recover_and_select_binary(symlink_opts, "0.1.2").has_value());
+  CHECK(run_supervisor(symlink_opts) != 0);
+  CHECK(std::filesystem::exists(managed_bin));
+}

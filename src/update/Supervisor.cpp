@@ -286,7 +286,46 @@ void clean_staging_dir(const std::string &staging_dir) noexcept {
   (void)::closedir(dir);
 }
 
+[[nodiscard]] std::filesystem::path normalize_dir_path(std::string_view raw) {
+  std::error_code ec;
+  std::filesystem::path p = std::filesystem::weakly_canonical(std::filesystem::path(raw), ec);
+  if (ec) {
+    p = std::filesystem::path(raw).lexically_normal();
+  }
+  while (p != p.root_path() && p.filename().empty()) {
+    p = p.parent_path();
+  }
+  return p;
+}
+
+[[nodiscard]] bool dirs_overlap_or_equal(std::string_view dir_a, std::string_view dir_b) {
+  const std::filesystem::path a = normalize_dir_path(dir_a);
+  const std::filesystem::path b = normalize_dir_path(dir_b);
+  std::error_code ec;
+  if (std::filesystem::equivalent(a, b, ec) && !ec) {
+    return true;
+  }
+  const auto is_prefix = [](const std::filesystem::path &anc, const std::filesystem::path &tgt) {
+    auto ait = anc.begin();
+    const auto aend = anc.end();
+    auto tit = tgt.begin();
+    const auto tend = tgt.end();
+    for (; ait != aend; ++ait, ++tit) {
+      if (tit == tend || *tit != *ait) {
+        return false;
+      }
+    }
+    return true;
+  };
+  return is_prefix(a, b) || is_prefix(b, a);
+}
+
 [[nodiscard]] Status ensure_supervisor_dirs(const SupervisorOptions &opts) {
+  if (dirs_overlap_or_equal(opts.update_bin_dir, opts.staging_dir)) {
+    return std::unexpected(Error{.code = ErrorCode::InvalidArgument,
+                                 .sys_errno = 0,
+                                 .message = "update_bin_dir and staging_dir must be disjoint directories"});
+  }
   std::error_code ec;
   std::filesystem::create_directories(opts.update_bin_dir, ec);
   if (ec) {
@@ -297,6 +336,11 @@ void clean_staging_dir(const std::string &staging_dir) noexcept {
   if (ec) {
     return std::unexpected(
         Error{.code = ErrorCode::IoError, .sys_errno = ec.value(), .message = "failed to create update staging dir"});
+  }
+  if (dirs_overlap_or_equal(opts.update_bin_dir, opts.staging_dir)) {
+    return std::unexpected(Error{.code = ErrorCode::InvalidArgument,
+                                 .sys_errno = 0,
+                                 .message = "update_bin_dir and staging_dir must be disjoint directories"});
   }
   (void)::chmod(opts.staging_dir.c_str(), 0700U);
   return {};
@@ -832,6 +876,11 @@ Result<SelectedBinaryInfo> recover_and_select_binary(const SupervisorOptions &op
   if (!eff.staging_dir.empty() && eff.staging_dir.size() > kMaxSupervisorPathBytes) {
     return std::unexpected(Error{
         .code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "staging_dir exceeds maximum path length"});
+  }
+  if (!eff.staging_dir.empty() && NXDROP_TU::dirs_overlap_or_equal(eff.update_bin_dir, eff.staging_dir)) {
+    return std::unexpected(Error{.code = ErrorCode::InvalidArgument,
+                                 .sys_errno = 0,
+                                 .message = "update_bin_dir and staging_dir must be disjoint directories"});
   }
 
   const std::filesystem::path bin_dir(eff.update_bin_dir);
