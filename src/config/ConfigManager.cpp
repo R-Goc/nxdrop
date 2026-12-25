@@ -235,7 +235,7 @@ Result<ConfigSaveResult> ConfigManager::save(std::string_view toml_text) {
     }
   }
 
-  const std::scoped_lock lock(mu_);
+  std::unique_lock<std::mutex> lock(mu_);
   const bool preserved_secrets = preserve_admin_secrets(current_.admin, next_cfg.admin);
   if (!current_.admin.auth_password_hash.empty() &&
       (next_cfg.admin.auth_username != current_.admin.auth_username ||
@@ -304,7 +304,7 @@ Result<ConfigSaveResult> ConfigManager::save(std::string_view toml_text) {
     }
   }
   const UpdatesConfigCallback updates_cb = updates_changed ? on_updates_config_changed_ : UpdatesConfigCallback{};
-  lock.~scoped_lock();
+  lock.unlock();
   if (updates_cb) {
     updates_cb(next_updates);
   }

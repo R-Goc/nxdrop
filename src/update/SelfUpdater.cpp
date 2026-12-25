@@ -1517,14 +1517,14 @@ struct ExecResult {
       (void)::fcntl(write_fd.fd, F_SETFL, wflags & ~O_NONBLOCK);
     }
     (void)::dup2(write_fd.fd, STDOUT_FILENO);
-    (void)::dup2(write_fd.fd, STDERR_FILENO);
-    if (write_fd.fd != STDOUT_FILENO && write_fd.fd != STDERR_FILENO) {
+    if (write_fd.fd != STDOUT_FILENO) {
       (void)::close(write_fd.fd);
     }
-    const int devnull = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+    const int devnull = ::open("/dev/null", O_RDWR | O_CLOEXEC);
     if (devnull >= 0) {
       (void)::dup2(devnull, STDIN_FILENO);
-      if (devnull != STDIN_FILENO) {
+      (void)::dup2(devnull, STDERR_FILENO);
+      if (devnull != STDIN_FILENO && devnull != STDERR_FILENO) {
         (void)::close(devnull);
       }
     }
@@ -1955,9 +1955,10 @@ Result<std::string> extract_binary_from_tar_zst(std::string_view compressed, std
   NXDROP_TU::TarBinaryExtractor extractor(expected_member_path, max_decompressed);
   std::vector<char> out_buf(std::min<std::size_t>(ZSTD_DStreamOutSize(), 131072U));
   ZSTD_inBuffer in{.src = compressed.data(), .size = compressed.size(), .pos = 0};
-  std::size_t last_ret = 0;
+  std::size_t last_ret = 1;
 
-  while (in.pos < in.size) {
+  while (in.pos < in.size || last_ret != 0) {
+    const std::size_t prev_in_pos = in.pos;
     ZSTD_outBuffer out{.dst = out_buf.data(), .size = out_buf.size(), .pos = 0};
     last_ret = ZSTD_decompressStream(dstream.get(), &out, &in);
     if (ZSTD_isError(last_ret) != 0) {
@@ -1969,7 +1970,7 @@ Result<std::string> extract_binary_from_tar_zst(std::string_view compressed, std
         return std::unexpected(st.error());
       }
     }
-    if (out.pos == 0 && last_ret > 0 && in.pos == compressed.size()) {
+    if (out.pos == 0 && in.pos == prev_in_pos && last_ret > 0) {
       return std::unexpected(
           Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "truncated zstd release archive"});
     }
@@ -2718,21 +2719,30 @@ void SelfUpdater::run_rollback_worker(UpdateInstallTarget install_target, std::s
   struct stat target_st{};
   const bool target_exists = (::stat(install_target.target_path.c_str(), &target_st) == 0);
   if (target_exists) {
-    const std::string swap_tmp = NXDROP_TU::make_unique_tmp_path(install_target.target_path, "swap");
-    if (::rename(install_target.target_path.c_str(), swap_tmp.c_str()) != 0) {
-      const int err = errno;
+    const std::string target_staged = NXDROP_TU::make_unique_tmp_path(install_target.target_path, "rb_target");
+    const std::string prev_staged = NXDROP_TU::make_unique_tmp_path(install_target.prev_path, "rb_prev");
+    if (const auto cp_prev = NXDROP_TU::copy_file_atomic(install_target.target_path, prev_staged, 0755U); !cp_prev) {
       const std::scoped_lock lock(mu_);
-      set_error_locked(std::format("failed to stage current binary for rollback swap: errno {}", err));
+      set_error_locked(std::string(cp_prev.error().message));
       return;
     }
-    if (::rename(install_target.prev_path.c_str(), install_target.target_path.c_str()) != 0) {
-      const int err = errno;
-      (void)::rename(swap_tmp.c_str(), install_target.target_path.c_str());
+    if (const auto cp_tgt = NXDROP_TU::copy_file_atomic(install_target.prev_path, target_staged, 0755U); !cp_tgt) {
+      (void)::unlink(prev_staged.c_str());
       const std::scoped_lock lock(mu_);
-      set_error_locked(std::format("failed to move previous binary into place: errno {}", err));
+      set_error_locked(std::string(cp_tgt.error().message));
       return;
     }
-    (void)::rename(swap_tmp.c_str(), install_target.prev_path.c_str());
+    if (::rename(target_staged.c_str(), install_target.target_path.c_str()) != 0) {
+      const int err = errno;
+      (void)::unlink(target_staged.c_str());
+      (void)::unlink(prev_staged.c_str());
+      const std::scoped_lock lock(mu_);
+      set_error_locked(std::format("failed to atomically restore previous binary: errno {}", err));
+      return;
+    }
+    if (::rename(prev_staged.c_str(), install_target.prev_path.c_str()) != 0) {
+      (void)::unlink(prev_staged.c_str());
+    }
   } else {
     if (::rename(install_target.prev_path.c_str(), install_target.target_path.c_str()) != 0) {
       const int err = errno;
