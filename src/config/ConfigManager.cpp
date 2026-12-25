@@ -103,10 +103,11 @@ Result<std::vector<ClientDefinition>> build_client_definitions(std::span<const S
 
 ConfigManager::ConfigManager(NxdropConfig initial_cfg, std::string config_path, ForwardingResolver *resolver,
                              RuleManager *rule_manager, RuleStore *rule_store, ListUpdateScheduler *scheduler,
-                             Validator validator, ClientRegistry *client_registry)
+                             Validator validator, ClientRegistry *client_registry,
+                             UpdatesConfigCallback on_updates_config_changed)
     : current_(std::move(initial_cfg)), config_path_(std::move(config_path)), resolver_(resolver),
       rule_manager_(rule_manager), rule_store_(rule_store), scheduler_(scheduler), validator_(std::move(validator)),
-      client_registry_(client_registry) {}
+      client_registry_(client_registry), on_updates_config_changed_(std::move(on_updates_config_changed)) {}
 
 void ConfigManager::persist_rules_snapshot() {
   const std::scoped_lock lock(mu_);
@@ -286,6 +287,8 @@ Result<ConfigSaveResult> ConfigManager::save(std::string_view toml_text) {
   }
   const bool reloaded_rules = *reloaded_res;
 
+  const bool updates_changed = current_.updates != next_cfg.updates;
+  const UpdatesConfig next_updates = next_cfg.updates;
   current_ = std::move(next_cfg);
 
   ConfigSaveResult out{
@@ -299,6 +302,11 @@ Result<ConfigSaveResult> ConfigManager::save(std::string_view toml_text) {
       out.generation = snap->generation;
       out.rule_count = snap->rule_count;
     }
+  }
+  const UpdatesConfigCallback updates_cb = updates_changed ? on_updates_config_changed_ : UpdatesConfigCallback{};
+  lock.~scoped_lock();
+  if (updates_cb) {
+    updates_cb(next_updates);
   }
   return out;
 }

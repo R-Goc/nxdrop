@@ -696,6 +696,34 @@ namespace NXDROP_TU {
   return {};
 }
 
+[[nodiscard]] Status parse_updates_table(const toml::table &tbl, UpdatesConfig &out) {
+  if (const auto v = tbl["allow_self_update"].value<bool>(); v.has_value()) {
+    out.allow_self_update = *v;
+  }
+  if (const auto v = tbl["auto_check"].value<bool>(); v.has_value()) {
+    out.auto_check = *v;
+  }
+  if (const auto v = tbl["check_interval_secs"].value<std::int64_t>(); v.has_value()) {
+    constexpr std::int64_t kMaxCheckIntervalSecs = 2592000;
+    if (*v < 0 || *v > kMaxCheckIntervalSecs) {
+      return std::unexpected(Error{.code = ErrorCode::InvalidArgument,
+                                   .sys_errno = 0,
+                                   .message = "updates.check_interval_secs out of range (0..2592000)"});
+    }
+    out.check_interval_secs = static_cast<std::uint32_t>(*v);
+  }
+  if (const auto v = tbl["channel"].value<std::string>(); v.has_value()) {
+    const auto ch = parse_update_channel(*v);
+    if (!ch.has_value()) {
+      return std::unexpected(Error{.code = ErrorCode::InvalidArgument,
+                                   .sys_errno = 0,
+                                   .message = "invalid updates.channel (expected stable or prerelease)"});
+    }
+    out.channel = *ch;
+  }
+  return {};
+}
+
 [[nodiscard]] std::string toml_quote_string(std::string_view input) {
   std::string out;
   out.reserve(input.size() + 2U);
@@ -995,6 +1023,12 @@ void append_toml_rules_section(const RulesConfig &rules, std::string &out) {
   }
 
   append_toml_admin_section(cfg.admin, redact_auth_token, out);
+
+  out += "\n[updates]\n";
+  out += std::format("allow_self_update = {}\n", cfg.updates.allow_self_update ? "true" : "false");
+  out += std::format("auto_check = {}\n", cfg.updates.auto_check ? "true" : "false");
+  out += std::format("check_interval_secs = {}\n", cfg.updates.check_interval_secs);
+  out += std::format("channel = {}\n", toml_quote_string(update_channel_name(cfg.updates.channel)));
   return out;
 }
 
@@ -1358,6 +1392,17 @@ std::optional<BlockMode> parse_block_mode(std::string_view text) noexcept {
   return std::nullopt;
 }
 
+std::optional<UpdateChannel> parse_update_channel(std::string_view text) noexcept {
+  const std::string lower = NXDROP_TU::to_lower_ascii(text);
+  if (lower == "stable") {
+    return UpdateChannel::Stable;
+  }
+  if (lower == "prerelease") {
+    return UpdateChannel::Prerelease;
+  }
+  return std::nullopt;
+}
+
 Result<std::pair<std::string, std::uint16_t>> split_host_port(std::string_view spec, std::uint16_t default_port) {
   if (spec.empty()) {
     return std::unexpected(
@@ -1522,6 +1567,11 @@ Result<NxdropConfig> load_config_from_string(std::string_view toml_text) {
       return std::unexpected(st.error());
     }
   }
+  if (const toml::table *upd = tbl["updates"].as_table(); upd != nullptr) {
+    if (const auto st = NXDROP_TU::parse_updates_table(*upd, cfg.updates); !st) {
+      return std::unexpected(st.error());
+    }
+  }
 
   if (const auto udp_addr = parse_host_port(cfg.server.listen_udp, 53); !udp_addr) {
     return std::unexpected(udp_addr.error());
@@ -1607,7 +1657,7 @@ std::string format_config_json(const NxdropConfig &cfg, std::string_view config_
   const std::string redacted_toml = NXDROP_TU::serialize_config_to_toml_impl(cfg, true);
 
   return std::format(
-      R"({{"config_path":"{}","writable":{},"server":{{"listen_udp":"{}","workers":{},"reuse_port":{},"io_backend":"{}","block_mode":"{}","block_ipv4":"{}","block_ipv6":"{}","blocked_response_ttl":{},"ratelimit_qps":{},"allowed_clients":{},"disallowed_clients":{},"disallowed_domains":{},"tls_cert":"{}","tls_key":"{}","listen_tcp":"{}","listen_dot":"{}","listen_doh":"{}","listen_doq":"{}","listen_doh3":"{}"}},"upstreams":{{"policy":"{}","timeout_ms":{},"servers":{},"fallbacks":{},"bootstrap":{},"use_private_rdns":{},"private_rdns":{},"conditional":{},"edns_client_subnet":{},"ecs_ipv4_prefix":{},"ecs_ipv6_prefix":{},"ecs_custom_ip":"{}"}},"cache":{{"shard_count":{},"max_entries_per_shard":{},"stale_grace_secs":{},"stale_reply_ttl_secs":{},"min_ttl_secs":{},"max_ttl_secs":{},"optimistic":{},"optimistic_max_age_secs":{}}},"rules":{{"update_interval_secs":{},"lists_dir":"{}","dhcp_leases_path":"{}","custom_rules":{},"blocked_services":{},"service_schedules":{},"safe_search_enabled":{},"safe_search_engines":{},"lists":{}}},"clients":{},"admin":{{"enabled":{},"listen":"{}","auth_token_set":{},"auth_username":"{}","auth_password_configured":{},"tls_cert":"{}","tls_key":"{}","session_ttl_secs":{},"query_log_path":"{}","query_log_flush_secs":{},"query_log_compress":{},"query_log_max_bytes":{},"query_log_retention_days":{},"stats_path":"{}"}},"toml":"{}"}})",
+      R"({{"config_path":"{}","writable":{},"server":{{"listen_udp":"{}","workers":{},"reuse_port":{},"io_backend":"{}","block_mode":"{}","block_ipv4":"{}","block_ipv6":"{}","blocked_response_ttl":{},"ratelimit_qps":{},"allowed_clients":{},"disallowed_clients":{},"disallowed_domains":{},"tls_cert":"{}","tls_key":"{}","listen_tcp":"{}","listen_dot":"{}","listen_doh":"{}","listen_doq":"{}","listen_doh3":"{}"}},"upstreams":{{"policy":"{}","timeout_ms":{},"servers":{},"fallbacks":{},"bootstrap":{},"use_private_rdns":{},"private_rdns":{},"conditional":{},"edns_client_subnet":{},"ecs_ipv4_prefix":{},"ecs_ipv6_prefix":{},"ecs_custom_ip":"{}"}},"cache":{{"shard_count":{},"max_entries_per_shard":{},"stale_grace_secs":{},"stale_reply_ttl_secs":{},"min_ttl_secs":{},"max_ttl_secs":{},"optimistic":{},"optimistic_max_age_secs":{}}},"rules":{{"update_interval_secs":{},"lists_dir":"{}","dhcp_leases_path":"{}","custom_rules":{},"blocked_services":{},"service_schedules":{},"safe_search_enabled":{},"safe_search_engines":{},"lists":{}}},"clients":{},"admin":{{"enabled":{},"listen":"{}","auth_token_set":{},"auth_username":"{}","auth_password_configured":{},"tls_cert":"{}","tls_key":"{}","session_ttl_secs":{},"query_log_path":"{}","query_log_flush_secs":{},"query_log_compress":{},"query_log_max_bytes":{},"query_log_retention_days":{},"stats_path":"{}"}},"updates":{{"allow_self_update":{},"auto_check":{},"check_interval_secs":{},"channel":"{}"}},"toml":"{}"}})",
       escape_json_string(config_path), writable ? "true" : "false", escape_json_string(cfg.server.listen_udp),
       cfg.server.workers, cfg.server.reuse_port ? "true" : "false", io_backend_preference_name(cfg.server.io_backend),
       block_mode_name(cfg.server.block_mode), escape_json_string(cfg.server.block_ipv4),
@@ -1637,7 +1687,9 @@ std::string format_config_json(const NxdropConfig &cfg, std::string_view config_
       !cfg.admin.auth_password_hash.empty() ? "true" : "false", escape_json_string(cfg.admin.tls_cert),
       escape_json_string(cfg.admin.tls_key), cfg.admin.session_ttl_secs, escape_json_string(cfg.admin.query_log_path),
       cfg.admin.query_log_flush_secs, cfg.admin.query_log_compress ? "true" : "false", cfg.admin.query_log_max_bytes,
-      cfg.admin.query_log_retention_days, escape_json_string(cfg.admin.stats_path), escape_json_string(redacted_toml));
+      cfg.admin.query_log_retention_days, escape_json_string(cfg.admin.stats_path),
+      cfg.updates.allow_self_update ? "true" : "false", cfg.updates.auto_check ? "true" : "false",
+      cfg.updates.check_interval_secs, update_channel_name(cfg.updates.channel), escape_json_string(redacted_toml));
 }
 
 Status save_config_to_file(const std::string &path, std::string_view toml_text) {

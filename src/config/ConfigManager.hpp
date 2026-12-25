@@ -27,10 +27,12 @@ build_client_definitions(std::span<const StaticClientConfig> clients);
 class ConfigManager {
 public:
   using Validator = std::function<Status(const NxdropConfig &)>;
+  using UpdatesConfigCallback = std::function<void(const UpdatesConfig &)>;
 
   ConfigManager(NxdropConfig initial_cfg, std::string config_path, ForwardingResolver *resolver,
                 RuleManager *rule_manager, RuleStore *rule_store, ListUpdateScheduler *scheduler,
-                Validator validator = {}, ClientRegistry *client_registry = nullptr);
+                Validator validator = {}, ClientRegistry *client_registry = nullptr,
+                UpdatesConfigCallback on_updates_config_changed = {});
 
   ConfigManager(const ConfigManager &) = delete;
   ConfigManager &operator=(const ConfigManager &) = delete;
@@ -55,6 +57,7 @@ private:
   ListUpdateScheduler *scheduler_{nullptr};
   Validator validator_;
   ClientRegistry *client_registry_{nullptr};
+  UpdatesConfigCallback on_updates_config_changed_{}; // NOLINT(readability-redundant-member-init)
 };
 
 } // namespace nxdrop
