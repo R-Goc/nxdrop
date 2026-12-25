@@ -140,15 +140,7 @@ struct ZstdDStreamDeleter {
 [[nodiscard]] bool is_ascii_digit(char c) noexcept { return c >= '0' && c <= '9'; }
 
 [[nodiscard]] bool is_all_digits(std::string_view s) noexcept {
-  if (s.empty()) {
-    return false;
-  }
-  for (const char c : s) {
-    if (!is_ascii_digit(c)) {
-      return false;
-    }
-  }
-  return true;
+  return !s.empty() && std::ranges::all_of(s, is_ascii_digit);
 }
 
 [[nodiscard]] bool is_ident_char(char c) noexcept {
@@ -415,7 +407,7 @@ void append_utf8(std::string &out, std::uint32_t cp) {
   ++cur.pos;
   std::string out;
   while (!cur.eof()) {
-    const unsigned char c = static_cast<unsigned char>(cur.input[cur.pos++]);
+    const auto c = static_cast<unsigned char>(cur.input[cur.pos++]);
     if (c == '"') {
       return out;
     }
@@ -532,6 +524,75 @@ void append_utf8(std::string &out, std::uint32_t cp) {
   return {};
 }
 
+[[nodiscard]] Status skip_json_object(JsonCursor &cur, int depth) {
+  ++cur.pos;
+  cur.skip_ws();
+  if (!cur.eof() && cur.peek() == '}') {
+    ++cur.pos;
+    return {};
+  }
+  for (;;) {
+    cur.skip_ws();
+    const auto k = parse_json_string(cur);
+    if (!k) {
+      return std::unexpected(k.error());
+    }
+    cur.skip_ws();
+    if (cur.eof() || cur.peek() != ':') {
+      return std::unexpected(
+          Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "expected ':' in JSON object"});
+    }
+    ++cur.pos;
+    if (const auto st = skip_json_value(cur, depth + 1); !st) {
+      return st;
+    }
+    cur.skip_ws();
+    if (cur.eof()) {
+      return std::unexpected(
+          Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "unterminated JSON object"});
+    }
+    if (cur.peek() == ',') {
+      ++cur.pos;
+      continue;
+    }
+    if (cur.peek() == '}') {
+      ++cur.pos;
+      return {};
+    }
+    return std::unexpected(
+        Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "expected ',' or '}' in JSON object"});
+  }
+}
+
+[[nodiscard]] Status skip_json_array(JsonCursor &cur, int depth) {
+  ++cur.pos;
+  cur.skip_ws();
+  if (!cur.eof() && cur.peek() == ']') {
+    ++cur.pos;
+    return {};
+  }
+  for (;;) {
+    if (const auto st = skip_json_value(cur, depth + 1); !st) {
+      return st;
+    }
+    cur.skip_ws();
+    if (cur.eof()) {
+      return std::unexpected(
+          Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "unterminated JSON array"});
+    }
+    if (cur.peek() == ',') {
+      ++cur.pos;
+      continue;
+    }
+    if (cur.peek() == ']') {
+      ++cur.pos;
+      return {};
+    }
+    return std::unexpected(
+        Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "expected ',' or ']' in JSON array"});
+  }
+}
+
 [[nodiscard]] Status skip_json_value(JsonCursor &cur, int depth) {
   if (depth > kMaxUpdateJsonDepth) {
     return std::unexpected(
@@ -548,71 +609,10 @@ void append_utf8(std::string &out, std::uint32_t cp) {
     return s ? Status{} : std::unexpected(s.error());
   }
   if (c == '{') {
-    ++cur.pos;
-    cur.skip_ws();
-    if (!cur.eof() && cur.peek() == '}') {
-      ++cur.pos;
-      return {};
-    }
-    for (;;) {
-      cur.skip_ws();
-      const auto k = parse_json_string(cur);
-      if (!k) {
-        return std::unexpected(k.error());
-      }
-      cur.skip_ws();
-      if (cur.eof() || cur.peek() != ':') {
-        return std::unexpected(
-            Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "expected ':' in JSON object"});
-      }
-      ++cur.pos;
-      if (const auto st = skip_json_value(cur, depth + 1); !st) {
-        return st;
-      }
-      cur.skip_ws();
-      if (cur.eof()) {
-        return std::unexpected(
-            Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "unterminated JSON object"});
-      }
-      if (cur.peek() == ',') {
-        ++cur.pos;
-        continue;
-      }
-      if (cur.peek() == '}') {
-        ++cur.pos;
-        return {};
-      }
-      return std::unexpected(
-          Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "expected ',' or '}' in JSON object"});
-    }
+    return skip_json_object(cur, depth);
   }
   if (c == '[') {
-    ++cur.pos;
-    cur.skip_ws();
-    if (!cur.eof() && cur.peek() == ']') {
-      ++cur.pos;
-      return {};
-    }
-    for (;;) {
-      if (const auto st = skip_json_value(cur, depth + 1); !st) {
-        return st;
-      }
-      cur.skip_ws();
-      if (cur.eof()) {
-        return std::unexpected(
-            Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "unterminated JSON array"});
-      }
-      if (cur.peek() == ',') {
-        ++cur.pos;
-        continue;
-      }
-      if (cur.peek() == ']') {
-        ++cur.pos;
-        return {};
-      }
-      return std::unexpected(
-          Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "expected ',' or ']' in JSON array"});
-    }
+    return skip_json_array(cur, depth);
   }
   if (cur.input.substr(cur.pos).starts_with("true")) {
     cur.pos += 4U;
@@ -752,6 +752,59 @@ void append_utf8(std::string &out, std::uint32_t cp) {
   }
 }
 
+[[nodiscard]] Status parse_release_field(JsonCursor &cur, std::string_view key, int depth, ReleaseInfo &info) {
+  if (key == "tag_name") {
+    auto val = parse_json_string(cur);
+    if (!val) {
+      return std::unexpected(val.error());
+    }
+    info.tag_name = std::move(*val);
+    return {};
+  }
+  if (key == "draft" || key == "prerelease") {
+    auto val = parse_json_bool(cur);
+    if (!val) {
+      return std::unexpected(val.error());
+    }
+    if (key == "draft") {
+      info.draft = *val;
+    } else {
+      info.prerelease = *val;
+    }
+    return {};
+  }
+  if (key == "html_url") {
+    auto val = parse_json_string(cur);
+    if (!val) {
+      return std::unexpected(val.error());
+    }
+    info.html_url = std::move(*val);
+    return {};
+  }
+  if (key == "published_at") {
+    if (cur.input.substr(cur.pos).starts_with("null")) {
+      cur.pos += 4U;
+      info.published_at.clear();
+      return {};
+    }
+    auto val = parse_json_string(cur);
+    if (!val) {
+      return std::unexpected(val.error());
+    }
+    info.published_at = std::move(*val);
+    return {};
+  }
+  if (key == "assets") {
+    auto assets = parse_release_assets_array(cur, depth + 1);
+    if (!assets) {
+      return std::unexpected(assets.error());
+    }
+    info.assets = std::move(*assets);
+    return {};
+  }
+  return skip_json_value(cur, depth + 1);
+}
+
 [[nodiscard]] Result<ReleaseInfo> parse_release_object(JsonCursor &cur, int depth) {
   if (depth > kMaxUpdateJsonDepth) {
     return std::unexpected(
@@ -782,51 +835,8 @@ void append_utf8(std::string &out, std::uint32_t cp) {
     }
     ++cur.pos;
     cur.skip_ws();
-    if (*key == "tag_name") {
-      auto val = parse_json_string(cur);
-      if (!val) {
-        return std::unexpected(val.error());
-      }
-      info.tag_name = std::move(*val);
-    } else if (*key == "draft") {
-      auto val = parse_json_bool(cur);
-      if (!val) {
-        return std::unexpected(val.error());
-      }
-      info.draft = *val;
-    } else if (*key == "prerelease") {
-      auto val = parse_json_bool(cur);
-      if (!val) {
-        return std::unexpected(val.error());
-      }
-      info.prerelease = *val;
-    } else if (*key == "html_url") {
-      auto val = parse_json_string(cur);
-      if (!val) {
-        return std::unexpected(val.error());
-      }
-      info.html_url = std::move(*val);
-    } else if (*key == "published_at") {
-      if (cur.input.substr(cur.pos).starts_with("null")) {
-        cur.pos += 4U;
-        info.published_at.clear();
-      } else {
-        auto val = parse_json_string(cur);
-        if (!val) {
-          return std::unexpected(val.error());
-        }
-        info.published_at = std::move(*val);
-      }
-    } else if (*key == "assets") {
-      auto assets = parse_release_assets_array(cur, depth + 1);
-      if (!assets) {
-        return std::unexpected(assets.error());
-      }
-      info.assets = std::move(*assets);
-    } else {
-      if (const auto st = skip_json_value(cur, depth + 1); !st) {
-        return std::unexpected(st.error());
-      }
+    if (const auto st = parse_release_field(cur, *key, depth, info); !st) {
+      return std::unexpected(st.error());
     }
     cur.skip_ws();
     if (cur.eof()) {
@@ -875,12 +885,7 @@ void append_utf8(std::string &out, std::uint32_t cp) {
 }
 
 [[nodiscard]] bool is_all_zero_block(const std::array<char, kTarBlockSize> &blk) noexcept {
-  for (const char c : blk) {
-    if (c != '\0') {
-      return false;
-    }
-  }
-  return true;
+  return std::ranges::all_of(blk, [](char c) noexcept { return c == '\0'; });
 }
 
 [[nodiscard]] Result<std::uint64_t> parse_tar_octal(std::string_view raw) noexcept {
@@ -1248,6 +1253,122 @@ private:
   return req;
 }
 
+[[nodiscard]] Status append_response_chunk(std::string &raw_resp, std::string_view chunk, std::size_t max_raw) {
+  if (chunk.size() > max_raw || raw_resp.size() > max_raw - chunk.size()) {
+    return std::unexpected(
+        Error{.code = ErrorCode::ResourceExhausted, .sys_errno = 0, .message = "update response exceeds size limit"});
+  }
+  raw_resp.append(chunk);
+  return {};
+}
+
+[[nodiscard]] Result<std::string> fetch_https_raw(int fd, const ParsedUrl &u, std::string_view http_req,
+                                                  std::size_t max_raw, std::chrono::steady_clock::time_point deadline) {
+  const std::unique_ptr<SSL_CTX, SslCtxDeleter> ctx(SSL_CTX_new(TLS_client_method()));
+  if (!ctx) {
+    return std::unexpected(
+        Error{.code = ErrorCode::Internal, .sys_errno = 0, .message = "SSL_CTX_new failed for updater"});
+  }
+  (void)SSL_CTX_set_default_verify_paths(ctx.get());
+  SSL_CTX_set_verify(ctx.get(), SSL_VERIFY_PEER, nullptr);
+
+  const std::unique_ptr<SSL, SslDeleter> ssl(SSL_new(ctx.get()));
+  if (!ssl) {
+    return std::unexpected(Error{.code = ErrorCode::Internal, .sys_errno = 0, .message = "SSL_new failed for updater"});
+  }
+  (void)SSL_set_fd(ssl.get(), fd);
+  (void)SSL_set_tlsext_host_name(ssl.get(), u.host.c_str());
+  X509_VERIFY_PARAM *vparam = SSL_get0_param(ssl.get());
+  if (vparam != nullptr) {
+    (void)X509_VERIFY_PARAM_set1_host(vparam, u.host.c_str(), u.host.size());
+  }
+  if (SSL_connect(ssl.get()) != 1) {
+    return std::unexpected(
+        Error{.code = ErrorCode::IoError, .sys_errno = 0, .message = "TLS handshake failed for update host"});
+  }
+  std::size_t sent = 0;
+  while (sent < http_req.size()) {
+    const int n = SSL_write(ssl.get(), http_req.data() + sent, static_cast<int>(http_req.size() - sent));
+    if (n <= 0) {
+      return std::unexpected(
+          Error{.code = ErrorCode::IoError, .sys_errno = 0, .message = "SSL_write failed for update request"});
+    }
+    sent += static_cast<std::size_t>(n);
+  }
+  std::string raw_resp;
+  std::array<char, 16384> buf{};
+  for (;;) {
+    if (remaining_ms(deadline) <= 0) {
+      return std::unexpected(
+          Error{.code = ErrorCode::IoError, .sys_errno = ETIMEDOUT, .message = "timed out reading update response"});
+    }
+    const int n = SSL_read(ssl.get(), buf.data(), static_cast<int>(buf.size()));
+    if (n > 0) {
+      if (const auto st =
+              append_response_chunk(raw_resp, std::string_view(buf.data(), static_cast<std::size_t>(n)), max_raw);
+          !st) {
+        return std::unexpected(st.error());
+      }
+      continue;
+    }
+    const int ssl_err = SSL_get_error(ssl.get(), n);
+    if (ssl_err == SSL_ERROR_ZERO_RETURN) {
+      break;
+    }
+    if (ssl_err == SSL_ERROR_WANT_READ || ssl_err == SSL_ERROR_WANT_WRITE ||
+        (ssl_err == SSL_ERROR_SYSCALL && errno == EINTR)) {
+      continue;
+    }
+    return std::unexpected(Error{.code = ErrorCode::IoError,
+                                 .sys_errno = (ssl_err == SSL_ERROR_SYSCALL) ? errno : 0,
+                                 .message = "TLS read error fetching update"});
+  }
+  (void)SSL_shutdown(ssl.get());
+  return raw_resp;
+}
+
+[[nodiscard]] Result<std::string> fetch_http_raw(int fd, std::string_view http_req, std::size_t max_raw,
+                                                 std::chrono::steady_clock::time_point deadline) {
+  std::size_t sent = 0;
+  while (sent < http_req.size()) {
+    const ssize_t n = ::send(fd, http_req.data() + sent, http_req.size() - sent, MSG_NOSIGNAL);
+    if (n < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      return std::unexpected(
+          Error{.code = ErrorCode::IoError, .sys_errno = errno, .message = "send failed for update request"});
+    }
+    sent += static_cast<std::size_t>(n);
+  }
+  std::string raw_resp;
+  std::array<char, 16384> buf{};
+  for (;;) {
+    if (remaining_ms(deadline) <= 0) {
+      return std::unexpected(
+          Error{.code = ErrorCode::IoError, .sys_errno = ETIMEDOUT, .message = "timed out reading update response"});
+    }
+    const ssize_t n = ::recv(fd, buf.data(), buf.size(), 0);
+    if (n > 0) {
+      if (const auto st =
+              append_response_chunk(raw_resp, std::string_view(buf.data(), static_cast<std::size_t>(n)), max_raw);
+          !st) {
+        return std::unexpected(st.error());
+      }
+      continue;
+    }
+    if (n == 0) {
+      break;
+    }
+    if (errno == EINTR) {
+      continue;
+    }
+    return std::unexpected(
+        Error{.code = ErrorCode::IoError, .sys_errno = errno, .message = "recv failed fetching update"});
+  }
+  return raw_resp;
+}
+
 [[nodiscard]] Result<detail::HttpRawResponse>
 fetch_single_hop(const ParsedUrl &u, std::size_t max_bytes, std::string_view accept_header, std::string_view user_agent,
                  bool allow_any_host_and_private_ip, std::chrono::steady_clock::time_point deadline) {
@@ -1259,111 +1380,12 @@ fetch_single_hop(const ParsedUrl &u, std::size_t max_bytes, std::string_view acc
   const std::size_t max_raw = (max_bytes <= std::numeric_limits<std::size_t>::max() - 65536U)
                                   ? (max_bytes + 65536U)
                                   : std::numeric_limits<std::size_t>::max();
-  std::string raw_resp;
-  std::array<char, 16384> buf{};
-
-  if (u.is_https) {
-    const std::unique_ptr<SSL_CTX, SslCtxDeleter> ctx(SSL_CTX_new(TLS_client_method()));
-    if (!ctx) {
-      return std::unexpected(
-          Error{.code = ErrorCode::Internal, .sys_errno = 0, .message = "SSL_CTX_new failed for updater"});
-    }
-    (void)SSL_CTX_set_default_verify_paths(ctx.get());
-    SSL_CTX_set_verify(ctx.get(), SSL_VERIFY_PEER, nullptr);
-
-    const std::unique_ptr<SSL, SslDeleter> ssl(SSL_new(ctx.get()));
-    if (!ssl) {
-      return std::unexpected(
-          Error{.code = ErrorCode::Internal, .sys_errno = 0, .message = "SSL_new failed for updater"});
-    }
-    (void)SSL_set_fd(ssl.get(), fd_res->fd);
-    (void)SSL_set_tlsext_host_name(ssl.get(), u.host.c_str());
-    X509_VERIFY_PARAM *vparam = SSL_get0_param(ssl.get());
-    if (vparam != nullptr) {
-      (void)X509_VERIFY_PARAM_set1_host(vparam, u.host.c_str(), u.host.size());
-    }
-    if (SSL_connect(ssl.get()) != 1) {
-      return std::unexpected(
-          Error{.code = ErrorCode::IoError, .sys_errno = 0, .message = "TLS handshake failed for update host"});
-    }
-    std::size_t sent = 0;
-    while (sent < http_req.size()) {
-      const int n = SSL_write(ssl.get(), http_req.data() + sent, static_cast<int>(http_req.size() - sent));
-      if (n <= 0) {
-        return std::unexpected(
-            Error{.code = ErrorCode::IoError, .sys_errno = 0, .message = "SSL_write failed for update request"});
-      }
-      sent += static_cast<std::size_t>(n);
-    }
-    for (;;) {
-      if (remaining_ms(deadline) <= 0) {
-        return std::unexpected(
-            Error{.code = ErrorCode::IoError, .sys_errno = ETIMEDOUT, .message = "timed out reading update response"});
-      }
-      const int n = SSL_read(ssl.get(), buf.data(), static_cast<int>(buf.size()));
-      if (n > 0) {
-        const auto un = static_cast<std::size_t>(n);
-        if (un > max_raw || raw_resp.size() > max_raw - un) {
-          return std::unexpected(Error{
-              .code = ErrorCode::ResourceExhausted, .sys_errno = 0, .message = "update response exceeds size limit"});
-        }
-        raw_resp.append(buf.data(), un);
-        continue;
-      }
-      const int ssl_err = SSL_get_error(ssl.get(), n);
-      if (ssl_err == SSL_ERROR_ZERO_RETURN) {
-        break;
-      }
-      if (ssl_err == SSL_ERROR_WANT_READ || ssl_err == SSL_ERROR_WANT_WRITE) {
-        continue;
-      }
-      if (ssl_err == SSL_ERROR_SYSCALL && errno == EINTR) {
-        continue;
-      }
-      return std::unexpected(Error{.code = ErrorCode::IoError,
-                                   .sys_errno = (ssl_err == SSL_ERROR_SYSCALL) ? errno : 0,
-                                   .message = "TLS read error fetching update"});
-    }
-    (void)SSL_shutdown(ssl.get());
-  } else {
-    std::size_t sent = 0;
-    while (sent < http_req.size()) {
-      const ssize_t n = ::send(fd_res->fd, http_req.data() + sent, http_req.size() - sent, MSG_NOSIGNAL);
-      if (n < 0) {
-        if (errno == EINTR) {
-          continue;
-        }
-        return std::unexpected(
-            Error{.code = ErrorCode::IoError, .sys_errno = errno, .message = "send failed for update request"});
-      }
-      sent += static_cast<std::size_t>(n);
-    }
-    for (;;) {
-      if (remaining_ms(deadline) <= 0) {
-        return std::unexpected(
-            Error{.code = ErrorCode::IoError, .sys_errno = ETIMEDOUT, .message = "timed out reading update response"});
-      }
-      const ssize_t n = ::recv(fd_res->fd, buf.data(), buf.size(), 0);
-      if (n > 0) {
-        const auto un = static_cast<std::size_t>(n);
-        if (un > max_raw || raw_resp.size() > max_raw - un) {
-          return std::unexpected(Error{
-              .code = ErrorCode::ResourceExhausted, .sys_errno = 0, .message = "update response exceeds size limit"});
-        }
-        raw_resp.append(buf.data(), un);
-        continue;
-      }
-      if (n == 0) {
-        break;
-      }
-      if (errno == EINTR) {
-        continue;
-      }
-      return std::unexpected(
-          Error{.code = ErrorCode::IoError, .sys_errno = errno, .message = "recv failed fetching update"});
-    }
+  auto raw_resp = u.is_https ? fetch_https_raw(fd_res->fd, u, http_req, max_raw, deadline)
+                             : fetch_http_raw(fd_res->fd, http_req, max_raw, deadline);
+  if (!raw_resp) {
+    return std::unexpected(raw_resp.error());
   }
-  return detail::parse_http1_response(raw_resp, max_bytes);
+  return detail::parse_http1_response(*raw_resp, max_bytes);
 }
 
 [[nodiscard]] bool is_redirect_status(int status_code) noexcept {
@@ -1398,7 +1420,7 @@ fetch_single_hop(const ParsedUrl &u, std::size_t max_bytes, std::string_view acc
     return {};
   }
   buf[static_cast<std::size_t>(n)] = '\0';
-  return std::string(buf.data(), static_cast<std::size_t>(n));
+  return {buf.data(), static_cast<std::size_t>(n)};
 }
 
 void fsync_parent_dir(const std::filesystem::path &path) noexcept {
@@ -1509,66 +1531,30 @@ struct ExecResult {
   }
 }
 
-[[nodiscard]] Result<ExecResult> exec_capture(const std::string &bin_path, const std::vector<std::string> &args,
-                                              int timeout_ms) {
-  if (!is_safe_abs_path(bin_path)) {
-    return std::unexpected(
-        Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "preflight binary path is invalid"});
+void setup_child_stdio_and_exec(int read_fd, int write_fd, const std::string &bin_path, char *const *argv) noexcept {
+  (void)::close(read_fd);
+  const int wflags = ::fcntl(write_fd, F_GETFL, 0);
+  if (wflags >= 0) {
+    (void)::fcntl(write_fd, F_SETFL, wflags & ~O_NONBLOCK);
   }
-  struct stat bin_st{};
-  if (::lstat(bin_path.c_str(), &bin_st) != 0 || !S_ISREG(bin_st.st_mode)) {
-    return std::unexpected(
-        Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "preflight binary is not a regular file"});
+  (void)::dup2(write_fd, STDOUT_FILENO);
+  if (write_fd != STDOUT_FILENO) {
+    (void)::close(write_fd);
   }
-  int pipe_fds[2] = {-1, -1};
-  if (::pipe2(pipe_fds, O_CLOEXEC | O_NONBLOCK) != 0) {
-    return std::unexpected(
-        Error{.code = ErrorCode::IoError, .sys_errno = errno, .message = "pipe2 failed for preflight check"});
-  }
-  UniqueFd read_fd(pipe_fds[0]);
-  UniqueFd write_fd(pipe_fds[1]);
-
-  std::vector<char *> argv;
-  argv.reserve(args.size() + 2U);
-  argv.push_back(const_cast<char *>(bin_path.c_str()));
-  for (const std::string &a : args) {
-    argv.push_back(const_cast<char *>(a.c_str()));
-  }
-  argv.push_back(nullptr);
-
-  const pid_t pid = ::fork();
-  if (pid < 0) {
-    return std::unexpected(
-        Error{.code = ErrorCode::IoError, .sys_errno = errno, .message = "fork failed for preflight check"});
-  }
-  if (pid == 0) {
-    // Child process: redirect stdout and stderr to pipe, reset blocking on write end.
-    (void)::close(read_fd.fd);
-    const int wflags = ::fcntl(write_fd.fd, F_GETFL, 0);
-    if (wflags >= 0) {
-      (void)::fcntl(write_fd.fd, F_SETFL, wflags & ~O_NONBLOCK);
+  const int devnull = ::open("/dev/null", O_RDWR | O_CLOEXEC);
+  if (devnull >= 0) {
+    (void)::dup2(devnull, STDIN_FILENO);
+    (void)::dup2(devnull, STDERR_FILENO);
+    if (devnull != STDIN_FILENO && devnull != STDERR_FILENO) {
+      (void)::close(devnull);
     }
-    (void)::dup2(write_fd.fd, STDOUT_FILENO);
-    if (write_fd.fd != STDOUT_FILENO) {
-      (void)::close(write_fd.fd);
-    }
-    const int devnull = ::open("/dev/null", O_RDWR | O_CLOEXEC);
-    if (devnull >= 0) {
-      (void)::dup2(devnull, STDIN_FILENO);
-      (void)::dup2(devnull, STDERR_FILENO);
-      if (devnull != STDIN_FILENO && devnull != STDERR_FILENO) {
-        (void)::close(devnull);
-      }
-    }
-    ::execv(bin_path.c_str(), argv.data());
-    ::_exit(127);
   }
+  ::execv(bin_path.c_str(), argv);
+  ::_exit(127);
+}
 
-  write_fd.reset();
-  ExecResult out{};
-  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+void drain_child_stdout(UniqueFd &read_fd, pid_t pid, std::chrono::steady_clock::time_point deadline, ExecResult &out) {
   std::array<char, 1024> buf{};
-
   while (read_fd.fd >= 0) {
     const int rem = remaining_ms(deadline);
     if (rem <= 0) {
@@ -1597,14 +1583,14 @@ struct ExecResult {
         const std::size_t take = std::min(static_cast<std::size_t>(n), kMaxPreflightOutputBytes - out.output.size());
         out.output.append(buf.data(), take);
       }
-    } else if (n == 0) {
-      read_fd.reset();
-    } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+    } else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
       read_fd.reset();
     }
   }
   read_fd.reset();
+}
 
+void reap_child_process(pid_t pid, std::chrono::steady_clock::time_point deadline, ExecResult &out) {
   int wstatus = 0;
   for (;;) {
     const pid_t wrc = ::waitpid(pid, &wstatus, out.timed_out ? 0 : WNOHANG);
@@ -1629,6 +1615,49 @@ struct ExecResult {
     out.exit_code = WEXITSTATUS(wstatus);
     out.exited_ok = (out.exit_code == 0);
   }
+}
+
+[[nodiscard]] Result<ExecResult> exec_capture(const std::string &bin_path, const std::vector<std::string> &args,
+                                              int timeout_ms) {
+  if (!is_safe_abs_path(bin_path)) {
+    return std::unexpected(
+        Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "preflight binary path is invalid"});
+  }
+  struct stat bin_st{};
+  if (::lstat(bin_path.c_str(), &bin_st) != 0 || !S_ISREG(bin_st.st_mode)) {
+    return std::unexpected(
+        Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "preflight binary is not a regular file"});
+  }
+  std::array<int, 2> pipe_fds{-1, -1};
+  if (::pipe2(pipe_fds.data(), O_CLOEXEC | O_NONBLOCK) != 0) {
+    return std::unexpected(
+        Error{.code = ErrorCode::IoError, .sys_errno = errno, .message = "pipe2 failed for preflight check"});
+  }
+  UniqueFd read_fd(pipe_fds[0]);
+  UniqueFd write_fd(pipe_fds[1]);
+
+  std::vector<char *> argv;
+  argv.reserve(args.size() + 2U);
+  argv.push_back(const_cast<char *>(bin_path.c_str()));
+  for (const std::string &a : args) {
+    argv.push_back(const_cast<char *>(a.c_str()));
+  }
+  argv.push_back(nullptr);
+
+  const pid_t pid = ::fork();
+  if (pid < 0) {
+    return std::unexpected(
+        Error{.code = ErrorCode::IoError, .sys_errno = errno, .message = "fork failed for preflight check"});
+  }
+  if (pid == 0) {
+    setup_child_stdio_and_exec(read_fd.fd, write_fd.fd, bin_path, argv.data());
+  }
+
+  write_fd.reset();
+  ExecResult out{};
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+  drain_child_stdout(read_fd, pid, deadline, out);
+  reap_child_process(pid, deadline, out);
   return out;
 }
 
@@ -2015,12 +2044,9 @@ Result<std::string> extract_binary_from_tar_zst(std::string_view compressed, std
 }
 
 bool is_allowed_update_host(std::string_view host) noexcept {
-  for (const std::string_view allowed : NXDROP_TU::kAllowedUpdateHosts) {
-    if (NXDROP_TU::iequals_ascii(host, allowed)) {
-      return true;
-    }
-  }
-  return false;
+  return std::ranges::any_of(NXDROP_TU::kAllowedUpdateHosts, [host](std::string_view allowed) noexcept {
+    return NXDROP_TU::iequals_ascii(host, allowed);
+  });
 }
 
 bool is_blocked_ip_for_update(const sockaddr *sa) noexcept {
@@ -2382,7 +2408,7 @@ Result<std::string> SelfUpdater::fetch_url(std::string_view url, std::size_t max
 
 Status SelfUpdater::run_preflight(const std::string &binary_path, const std::string &config_path,
                                   const std::optional<SemVer> &expected_version,
-                                  std::optional<SemVer> *out_detected_version) const {
+                                  std::optional<SemVer> *out_detected_version) {
   const auto ver_res = NXDROP_TU::exec_capture(binary_path, {"--version"}, NXDROP_TU::kPreflightTimeoutMs);
   if (!ver_res) {
     return std::unexpected(ver_res.error());
@@ -2579,9 +2605,10 @@ UpdateActionResult SelfUpdater::apply_async() {
   };
 }
 
-void SelfUpdater::run_apply_worker(std::string archive_url, std::string sums_url, std::string archive_filename,
-                                   std::string pkg_name, SemVer expected_version, UpdateInstallTarget install_target,
-                                   std::string config_path) {
+void SelfUpdater::run_apply_worker(const std::string &archive_url, const std::string &sums_url,
+                                   const std::string &archive_filename, const std::string &pkg_name,
+                                   const SemVer &expected_version, const UpdateInstallTarget &install_target,
+                                   const std::string &config_path) {
   auto sums_res = fetch_url(sums_url, kMaxSha256SumsBytes, "*/*");
   if (!sums_res) {
     const std::scoped_lock lock(mu_);
@@ -2750,7 +2777,7 @@ UpdateActionResult SelfUpdater::rollback_async() {
   };
 }
 
-void SelfUpdater::run_rollback_worker(UpdateInstallTarget install_target, std::string config_path) {
+void SelfUpdater::run_rollback_worker(const UpdateInstallTarget &install_target, const std::string &config_path) {
   struct stat prev_st{};
   if (::stat(install_target.prev_path.c_str(), &prev_st) != 0 || !S_ISREG(prev_st.st_mode)) {
     const std::scoped_lock lock(mu_);

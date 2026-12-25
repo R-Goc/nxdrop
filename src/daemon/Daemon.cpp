@@ -187,6 +187,45 @@ start_admin_server(const AdminConfig &admin_cfg, const std::string &config_path,
   return std::move(*admin_res);
 }
 
+[[nodiscard]] Result<std::vector<std::unique_ptr<DnsServer>>>
+create_dns_workers(const NxdropConfig &cfg, std::uint32_t worker_count, const SocketAddr &udp_addr,
+                   const std::vector<EncryptedListenerConfig> &enc_listeners, Metrics &metrics, QueryLog &query_log,
+                   StatsCollector &stats_collector, ProtectionController &protection, ForwardingResolver &resolver,
+                   RuleStore &rule_store, ClientRegistry &client_registry) {
+  std::vector<std::unique_ptr<DnsServer>> workers;
+  workers.reserve(worker_count);
+  for (std::uint32_t i = 0; i < worker_count; ++i) {
+    DnsServerConfig scfg{};
+    scfg.bind_addr = udp_addr;
+    scfg.reuse_port = cfg.server.reuse_port || worker_count > 1U;
+    scfg.io_config.preference = cfg.server.io_backend;
+    scfg.io_config.prefer_io_uring = (cfg.server.io_backend != IoBackendPreference::Epoll);
+    scfg.block_mode = cfg.server.block_mode;
+    scfg.block_ipv4 = cfg.server.block_ipv4;
+    scfg.block_ipv6 = cfg.server.block_ipv6;
+    scfg.blocked_response_ttl = cfg.server.blocked_response_ttl;
+    scfg.ratelimit_qps = cfg.server.ratelimit_qps;
+    scfg.allowed_clients = cfg.server.allowed_clients;
+    scfg.disallowed_clients = cfg.server.disallowed_clients;
+    scfg.disallowed_domains = cfg.server.disallowed_domains;
+    scfg.metrics = &metrics;
+    scfg.query_log = &query_log;
+    scfg.stats_collector = &stats_collector;
+    scfg.protection = &protection;
+    scfg.worker_id = i;
+    if (i == 0) {
+      scfg.encrypted_listeners = enc_listeners;
+    }
+    auto srv = DnsServer::create(scfg, resolver.backend(), &rule_store, &client_registry);
+    if (!srv) {
+      std::println(stderr, "nxdrop: failed to create DNS worker {}: {}", i, srv.error().message);
+      return std::unexpected(srv.error());
+    }
+    workers.push_back(std::move(*srv));
+  }
+  return workers;
+}
+
 void run_signal_and_dhcp_loop(DaemonSignals signals, const std::atomic<bool> &restart_stop,
                               ClientRegistry &client_registry, const std::string &dhcp_path, RuleManager &rule_manager,
                               const RuleStore &rule_store, const StatsCollector &stats_collector,
@@ -378,40 +417,15 @@ int run_daemon(const NxdropConfig &cfg, const std::string &config_path, DaemonSi
     admin_server = std::move(*admin_res);
   }
 
-  std::vector<std::unique_ptr<DnsServer>> workers;
-  workers.reserve(worker_count);
-  for (std::uint32_t i = 0; i < worker_count; ++i) {
-    DnsServerConfig scfg{};
-    scfg.bind_addr = *udp_addr;
-    scfg.reuse_port = cfg.server.reuse_port || worker_count > 1U;
-    scfg.io_config.preference = cfg.server.io_backend;
-    scfg.io_config.prefer_io_uring = (cfg.server.io_backend != IoBackendPreference::Epoll);
-    scfg.block_mode = cfg.server.block_mode;
-    scfg.block_ipv4 = cfg.server.block_ipv4;
-    scfg.block_ipv6 = cfg.server.block_ipv6;
-    scfg.blocked_response_ttl = cfg.server.blocked_response_ttl;
-    scfg.ratelimit_qps = cfg.server.ratelimit_qps;
-    scfg.allowed_clients = cfg.server.allowed_clients;
-    scfg.disallowed_clients = cfg.server.disallowed_clients;
-    scfg.disallowed_domains = cfg.server.disallowed_domains;
-    scfg.metrics = &metrics;
-    scfg.query_log = &query_log;
-    scfg.stats_collector = &stats_collector;
-    scfg.protection = &protection;
-    scfg.worker_id = i;
-    if (i == 0) {
-      scfg.encrypted_listeners = *enc_listeners;
+  auto workers_res = NXDROP_TU::create_dns_workers(cfg, worker_count, *udp_addr, *enc_listeners, metrics, query_log,
+                                                   stats_collector, protection, *resolver, rule_store, client_registry);
+  if (!workers_res) {
+    if (admin_server) {
+      admin_server->stop();
     }
-    auto srv = DnsServer::create(scfg, resolver->backend(), &rule_store, &client_registry);
-    if (!srv) {
-      std::println(stderr, "nxdrop: failed to create DNS worker {}: {}", i, srv.error().message);
-      if (admin_server) {
-        admin_server->stop();
-      }
-      return 1;
-    }
-    workers.push_back(std::move(*srv));
+    return 1;
   }
+  std::vector<std::unique_ptr<DnsServer>> workers = std::move(*workers_res);
 
   std::vector<std::thread> worker_threads;
   worker_threads.reserve(workers.size());

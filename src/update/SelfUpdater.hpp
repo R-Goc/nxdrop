@@ -225,15 +225,16 @@ private:
   void refresh_install_state_locked();
   void join_worker_if_finished_locked();
   void set_error_locked(std::string message);
-  void run_apply_worker(std::string archive_url, std::string sums_url, std::string archive_filename,
-                        std::string pkg_name, SemVer expected_version, UpdateInstallTarget install_target,
-                        std::string config_path);
-  void run_rollback_worker(UpdateInstallTarget install_target, std::string config_path);
+  void run_apply_worker(const std::string &archive_url, const std::string &sums_url,
+                        const std::string &archive_filename, const std::string &pkg_name,
+                        const SemVer &expected_version, const UpdateInstallTarget &install_target,
+                        const std::string &config_path);
+  void run_rollback_worker(const UpdateInstallTarget &install_target, const std::string &config_path);
   [[nodiscard]] Result<std::string> fetch_url(std::string_view url, std::size_t max_bytes,
                                               std::string_view accept_header) const;
-  [[nodiscard]] Status run_preflight(const std::string &binary_path, const std::string &config_path,
-                                     const std::optional<SemVer> &expected_version,
-                                     std::optional<SemVer> *out_detected_version) const;
+  [[nodiscard]] static Status run_preflight(const std::string &binary_path, const std::string &config_path,
+                                            const std::optional<SemVer> &expected_version,
+                                            std::optional<SemVer> *out_detected_version);
   [[nodiscard]] bool is_stop_requested() const noexcept { return stop_requested_.load(std::memory_order_acquire); }
 
   mutable std::mutex mu_;
