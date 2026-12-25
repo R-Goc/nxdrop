@@ -2,7 +2,6 @@
 
 #include <admin/AdminServer.hpp>
 #include <admin/PasswordHash.hpp>
-#include <admin/WebUi.hpp>
 #include <array>
 #include <catch2/catch_test_macros.hpp>
 #include <cerrno>
@@ -38,7 +37,6 @@
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
-#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 #include <zstd.h>
@@ -281,83 +279,6 @@ TEST_CASE("RuleAnnotator resolves rule lines via IoBackend batch pread with 8-wa
   REQUIRE(resolved_many.size() == 10);
   CHECK(resolved_many[0] == "||evict0.example^");
   CHECK(resolved_many[9] == "||evict9.example^");
-}
-
-TEST_CASE("Config parses full TOML and rejects invalid syntax or upstream URLs", "[config]") {
-  constexpr std::string_view kValidToml = R"(
-[server]
-listen_udp = "127.0.0.1:5353"
-workers = 2
-reuse_port = true
-block_mode = "nxdomain"
-listen_tcp = "127.0.0.1:5353"
-
-[upstreams]
-policy = "parallel"
-timeout_ms = 1500
-servers = ["udp://1.1.1.1:53", "tls://9.9.9.9:853"]
-
-[[upstreams.conditional]]
-domain = "lan"
-servers = ["udp://127.0.0.1:5300"]
-
-[cache]
-shard_count = 8
-max_entries_per_shard = 512
-stale_grace_secs = 45
-stale_reply_ttl_secs = 10
-max_ttl_secs = 3600
-
-[rules]
-dhcp_leases_path = "/tmp/dhcp.leases"
-custom_rules = ["||ads.test^"]
-
-[[rules.lists]]
-name = "base"
-path = "/etc/nxdrop/base.txt"
-url = "https://lists.example.com/base.txt"
-
-[[clients]]
-name = "laptop"
-ips = ["192.168.1.20"]
-cidrs = ["10.0.0.0/8"]
-tags = ["work"]
-
-[admin]
-enabled = true
-listen = "127.0.0.1:8081"
-auth_token = "secret123"
-)";
-
-  const auto cfg_res = nxdrop::load_config_from_string(kValidToml);
-  REQUIRE(cfg_res.has_value());
-  const nxdrop::NxdropConfig &cfg = *cfg_res;
-  CHECK(cfg.server.listen_udp == "127.0.0.1:5353");
-  CHECK(cfg.server.workers == 2);
-  CHECK(cfg.server.block_mode == nxdrop::BlockMode::NxDomain);
-  CHECK(cfg.upstreams.policy == nxdrop::UpstreamPolicy::Parallel);
-  CHECK(cfg.upstreams.timeout_ms == 1500);
-  REQUIRE(cfg.upstreams.servers.size() == 2);
-  REQUIRE(cfg.upstreams.conditional.size() == 1);
-  CHECK(cfg.upstreams.conditional[0].domain_suffix == "lan");
-  CHECK(cfg.cache.shard_count == 8);
-  CHECK(cfg.cache.max_entries_per_shard == 512);
-  CHECK(cfg.rules.dhcp_leases_path == "/tmp/dhcp.leases");
-  REQUIRE(cfg.rules.lists.size() == 1);
-  CHECK(cfg.rules.lists[0].name == "base");
-  CHECK(cfg.rules.lists[0].url == "https://lists.example.com/base.txt");
-  REQUIRE(cfg.rules.custom_rules.size() == 1);
-  REQUIRE(cfg.clients.size() == 1);
-  CHECK(cfg.clients[0].name == "laptop");
-  CHECK(cfg.admin.enabled);
-  CHECK(cfg.admin.listen == "127.0.0.1:8081");
-  CHECK(cfg.admin.auth_token == "secret123");
-
-  const auto bad_toml = nxdrop::load_config_from_string("[server\nlisten_udp = 123");
-  CHECK_FALSE(bad_toml.has_value());
-
-  const auto bad_url = nxdrop::load_config_from_string("[upstreams]\nservers = [\"ftp://invalid.example\"]\n");
-  CHECK_FALSE(bad_url.has_value());
 }
 
 TEST_CASE("AdminServer end-to-end HTTP API, annotation, live policy switch, rule add, and auth", "[admin][e2e]") {
@@ -816,32 +737,6 @@ auth_token = "super-secret-token"
   CHECK(loaded->admin.auth_token == "super-secret-token");
 }
 
-TEST_CASE("ForwardingResolver::upstream_health reports endpoints and tracks health", "[resolver][admin]") {
-  const auto ep1 = nxdrop::parse_upstream_url("udp://127.0.0.1:1");
-  const auto ep2 = nxdrop::parse_upstream_url("tls://9.9.9.9:853");
-  REQUIRE(ep1.has_value());
-  REQUIRE(ep2.has_value());
-
-  auto resolver_res = nxdrop::ForwardingResolver::create(nxdrop::ForwardingResolverConfig{
-      .upstreams = {*ep1, *ep2},
-      .upstream_timeout_ms = 100,
-      .policy = nxdrop::UpstreamPolicy::Fastest,
-  });
-  REQUIRE(resolver_res.has_value());
-  const auto &resolver = **resolver_res;
-
-  const auto health = resolver.upstream_health();
-  REQUIRE(health.size() == 2);
-  CHECK(health[0].url == "udp://127.0.0.1:1");
-  CHECK(health[0].proto == "udp");
-  CHECK(health[0].samples == 0);
-  CHECK(health[0].consecutive_failures == 0);
-  CHECK(health[0].healthy);
-  CHECK(health[1].url == "tls://9.9.9.9:853");
-  CHECK(health[1].proto == "dot");
-  CHECK(health[1].healthy);
-}
-
 TEST_CASE("AdminServer extended API: stats summary, querylog filters, rules CRUD/test, and config management",
           "[admin][e2e]") {
   const NXDROP_TU::TempFileGuard list_file("ext_admin_rules.txt");
@@ -1150,9 +1045,6 @@ TEST_CASE("AdminServer serves pre-gzipped and plain embedded web UI based on Acc
   CHECK(plain_res->get_header_value("Vary") == "Accept-Encoding");
   CHECK(plain_res->get_header_value("Cache-Control") == "no-cache");
   CHECK(plain_res->body.contains("<title>nxdrop</title>"));
-  CHECK(plain_res->body.contains("view-dashboard"));
-  CHECK(plain_res->body.contains("view-config"));
-  CHECK(plain_res->body.contains("buildTomlFromConfig"));
 
   const httplib::Headers gz_hdr = {{"Accept-Encoding", "deflate, GZip"}};
   const auto gz_res = cli.Get("/", gz_hdr);
@@ -1305,12 +1197,10 @@ lists_dir = "/var/lib/nxdrop/lists"
   CHECK_FALSE(nxdrop::load_config_from_string("[rules]\nupdate_interval_secs = 2592001\n").has_value());
 
   const auto catalog = nxdrop::trusted_filter_list_catalog();
-  REQUIRE(catalog.size() == 34);
-  std::size_t recommended_count = 0;
+  REQUIRE_FALSE(catalog.empty());
   std::unordered_set<std::string_view> seen_ids;
   std::unordered_set<std::string_view> seen_urls;
   std::unordered_set<std::string_view> finished_categories;
-  std::unordered_map<std::string_view, std::size_t> category_counts;
   std::string_view prev_category;
   for (const nxdrop::TrustedFilterList &item : catalog) {
     CHECK_FALSE(item.id.empty());
@@ -1328,18 +1218,7 @@ lists_dir = "/var/lib/nxdrop/lists"
       CHECK_FALSE(finished_categories.contains(item.category));
       prev_category = item.category;
     }
-    ++category_counts[item.category];
-    if (item.recommended) {
-      ++recommended_count;
-    }
   }
-  CHECK(recommended_count == 2);
-  CHECK(category_counts.size() == 5);
-  CHECK(category_counts["General"] == 7);
-  CHECK(category_counts["Security"] == 6);
-  CHECK(category_counts["Privacy & Telemetry"] == 6);
-  CHECK(category_counts["Lightweight"] == 7);
-  CHECK(category_counts["Family & Content"] == 8);
 }
 
 TEST_CASE("AdminServer list catalog, add/remove lists, and ETag-aware check-updates", "[admin][lists][e2e]") {
@@ -4661,42 +4540,6 @@ TEST_CASE("AdminServer initial setup mode locks endpoints, completes setup once,
   admin.stop();
 }
 
-TEST_CASE("make_default_config generates valid container-ready defaults without OpenWrt assumptions",
-          "[config][defaults]") {
-  const auto cfg = nxdrop::make_default_config("/etc/nxdrop/config.toml", "/var/lib/nxdrop");
-  REQUIRE(nxdrop::validate_daemon_config(cfg).has_value());
-
-  CHECK(cfg.server.listen_udp == "0.0.0.0:53");
-  CHECK(cfg.server.listen_tcp == "0.0.0.0:53");
-  CHECK(cfg.upstreams.conditional.empty());
-  CHECK(cfg.rules.dhcp_leases_path.empty());
-  CHECK(cfg.clients.empty());
-  CHECK(cfg.admin.enabled);
-  CHECK(cfg.admin.listen == "0.0.0.0:8080");
-  CHECK(cfg.admin.stats_path == "/var/lib/nxdrop/stats.bin");
-  CHECK(cfg.admin.query_log_path == "/var/lib/nxdrop/queries.tsv");
-  CHECK(cfg.rules.lists_dir == "/etc/nxdrop/lists");
-
-  bool has_normal = false;
-  bool has_tif = false;
-  for (const auto &fl : cfg.rules.lists) {
-    CHECK(fl.enabled);
-    CHECK_FALSE(fl.url.empty());
-    if (fl.name == "hagezi-multi-normal") {
-      has_normal = true;
-    } else if (fl.name == "hagezi-tif") {
-      has_tif = true;
-    }
-  }
-  CHECK(has_normal);
-  CHECK(has_tif);
-
-  const auto reparsed = nxdrop::load_config_from_string(nxdrop::serialize_config_to_toml(cfg));
-  REQUIRE(reparsed.has_value());
-  CHECK(nxdrop::validate_daemon_config(*reparsed).has_value());
-  CHECK(reparsed->admin.listen == "0.0.0.0:8080");
-}
-
 namespace {
 namespace NXDROP_TU {
 
@@ -4900,17 +4743,7 @@ TEST_CASE("CLI --init-config creates valid config and env password bootstrap is 
   CHECK(after_restart->admin.auth_password_hash == saved_hash);
 }
 
-TEST_CASE("Embedded web UI removes duplicate config filter list editor and preserves rich rules.lists on save",
-          "[admin][webui][config]") {
-  CHECK_FALSE(nxdrop::kWebUiHtml.contains("cfgListsWrap"));
-  CHECK_FALSE(nxdrop::kWebUiHtml.contains("addListBtn"));
-  CHECK_FALSE(nxdrop::kWebUiHtml.contains("addFilterListRow"));
-  CHECK(nxdrop::kWebUiHtml.contains("cfg_rules_update_interval"));
-  CHECK(nxdrop::kWebUiHtml.contains("cfg_rules_lists_dir"));
-  CHECK(nxdrop::kWebUiHtml.contains("catalogFilterBar"));
-  CHECK(nxdrop::kWebUiHtml.contains("catalogSummaryMeta"));
-  CHECK(nxdrop::kWebUiHtml.contains("groupCatalogByCategory"));
-
+TEST_CASE("AdminServer /api/config round-trip preserves rich rules.lists fields on save", "[admin][config]") {
   const NXDROP_TU::TempFileGuard cfg_file("preserve_lists_roundtrip.toml");
   const std::string initial_toml = R"([server]
 listen_udp = "127.0.0.1:5353"

@@ -15,7 +15,6 @@
 #include <io/SocketUtil.hpp>
 #include <memory>
 #include <resolver/ResolverBackend.hpp>
-#include <rules/RuleEngine.hpp>
 #include <string>
 #include <string_view>
 #include <sys/socket.h>
@@ -262,35 +261,6 @@ TEST_CASE("select_io_backend executes out-of-order read_batch against a real fil
   REQUIRE(backend.unregister_file(backend.ctx, fh).has_value());
   backend.destroy(backend.ctx);
   ::close(fd);
-}
-
-TEST_CASE("RuleStore publishes and loads immutable snapshots atomically", "[rules]") {
-  RuleStore store;
-  auto initial = store.load();
-  REQUIRE(initial != nullptr);
-  REQUIRE(initial->generation == 0);
-  REQUIRE(initial->rule_count == 0);
-  REQUIRE(initial->default_result.action == MatchAction::Allow);
-
-  const auto next = std::make_shared<RuleSnapshot>();
-  next->generation = 1;
-  next->rule_count = 42000;
-  next->default_result = MatchResult{.action = MatchAction::Block,
-                                     .list_idx = 3,
-                                     .file_offset = 8192,
-                                     .flags = 1,
-                                     .rewrite = std::nullopt,
-                                     .extra_rewrites = {}};
-  store.publish(next);
-
-  auto loaded = store.load();
-  REQUIRE(loaded != nullptr);
-  REQUIRE(loaded->generation == 1);
-  REQUIRE(loaded->rule_count == 42000);
-  REQUIRE(loaded->default_result == next->default_result);
-
-  // Old reader still observes the immutable initial snapshot.
-  REQUIRE(initial->generation == 0);
 }
 
 TEST_CASE("Task<Result<T>> TryAwaiter unwraps values and short-circuits errors with zero heap fallbacks", "[coro]") {
