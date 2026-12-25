@@ -2589,13 +2589,10 @@ UpdateActionResult SelfUpdater::apply_async() {
     stage_message_ = "Downloading release archive and checksums...";
     error_.clear();
 
-    worker_thread_ = std::thread([this, a_url = std::move(archive_url), s_url = std::move(sums_url),
-                                  a_file = std::move(archive_filename), p_name = std::move(pkg_name),
-                                  exp_ver = std::move(expected_version), inst = std::move(install_target),
-                                  cfg_p = std::move(config_path)]() mutable {
-      run_apply_worker(std::move(a_url), std::move(s_url), std::move(a_file), std::move(p_name), std::move(exp_ver),
-                       std::move(inst), std::move(cfg_p));
-    });
+    worker_thread_ = std::thread(
+        [this, a_url = std::move(archive_url), s_url = std::move(sums_url), a_file = std::move(archive_filename),
+         p_name = std::move(pkg_name), exp_ver = std::move(expected_version), inst = std::move(install_target),
+         cfg_p = std::move(config_path)] { run_apply_worker(a_url, s_url, a_file, p_name, exp_ver, inst, cfg_p); });
   }
 
   return UpdateActionResult{
@@ -2765,9 +2762,8 @@ UpdateActionResult SelfUpdater::rollback_async() {
     stage_message_ = "Validating previous binary for rollback...";
     error_.clear();
 
-    worker_thread_ = std::thread([this, inst = std::move(install_target), cfg_p = std::move(config_path)]() mutable {
-      run_rollback_worker(std::move(inst), std::move(cfg_p));
-    });
+    worker_thread_ = std::thread(
+        [this, inst = std::move(install_target), cfg_p = std::move(config_path)] { run_rollback_worker(inst, cfg_p); });
   }
 
   return UpdateActionResult{
