@@ -385,15 +385,12 @@ int run_daemon(const NxdropConfig &cfg, const std::string &config_path, DaemonSi
   std::mutex restart_mu;
   std::string pending_restart_path;
   SelfUpdater self_updater(cfg.updates, config_path,
-                           [&restart_stop, &restart_mu, &pending_restart_path, signals](const std::string &exec_path) {
+                           [&restart_stop, &restart_mu, &pending_restart_path](const std::string &exec_path) {
                              {
                                const std::scoped_lock lock(restart_mu);
                                pending_restart_path = exec_path;
                              }
                              restart_stop.store(true, std::memory_order_release);
-                             if (signals.stop_requested != nullptr) {
-                               *signals.stop_requested = 1;
-                             }
                            });
   UpdateCheckScheduler update_scheduler(&self_updater, cfg.updates);
 

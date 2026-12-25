@@ -2774,6 +2774,8 @@
     $('modeTomlBtn').classList.toggle('active', mode === 'toml');
     $('cfgFormWrap').classList.toggle('hidden', mode !== 'form');
     $('cfgTomlWrap').classList.toggle('hidden', mode !== 'toml');
+    const updSettingsWrap = $('updSettingsWrap');
+    if (updSettingsWrap) updSettingsWrap.classList.toggle('hidden', mode !== 'form');
   }
 
   async function loadConfig() {
@@ -2939,11 +2941,30 @@
       state.updateRestartTimer = null;
       try {
         const res = await fetch('/api/auth/status', { credentials: 'same-origin' });
-        if (res.ok && (state.updateSawDisconnect || (Date.now() - state.updateRestartStartedMs) >= 1500)) {
+        if (res.ok && state.updateSawDisconnect) {
           if (typeof window.location.reload === 'function') {
             window.location.reload();
           }
           return;
+        }
+        if (res.ok) {
+          const headers = state.token ? { Authorization: 'Bearer ' + state.token } : {};
+          const stRes = await fetch('/api/update/status', { credentials: 'same-origin', headers });
+          if (stRes.status === 401 || stRes.status === 403) {
+            if (typeof window.location.reload === 'function') {
+              window.location.reload();
+            }
+            return;
+          }
+          if (stRes.ok) {
+            const stData = await stRes.json();
+            if (stData && stData.state !== 'restarting') {
+              if (typeof window.location.reload === 'function') {
+                window.location.reload();
+              }
+              return;
+            }
+          }
         }
       } catch (_) {
         state.updateSawDisconnect = true;
@@ -3057,8 +3078,17 @@
     try {
       const data = await apiFetch('/api/update/status');
       renderUpdateStatus(data);
-    } catch (_) {
-      // Keep UI quiet on transient update status fetch errors.
+    } catch (err) {
+      if (err && err.status === 401) {
+        stopUpdatePolling();
+        return;
+      }
+      if (state.updateStatus && isUpdateBusyState(state.updateStatus.state) && state.updateStatus.state !== 'restarting' && state.updatePollTimer === null) {
+        state.updatePollTimer = setTimeout(() => {
+          state.updatePollTimer = null;
+          refreshUpdateStatus();
+        }, 1000);
+      }
     }
   }
 
@@ -3091,7 +3121,14 @@
       renderUpdateStatus(data);
       showToast('Update started', 'ok');
     } catch (err) {
-      if (err.data) renderUpdateStatus(err.data);
+      if (err.data) {
+        renderUpdateStatus(err.data);
+      } else if (err.status !== 401) {
+        await refreshUpdateStatus();
+        if (state.updateStatus && !isUpdateBusyState(state.updateStatus.state)) {
+          renderUpdateStatus(state.updateStatus);
+        }
+      }
       if (err.status !== 401) showToast('Update failed: ' + err.message, 'err');
     }
   }
@@ -3104,7 +3141,14 @@
       renderUpdateStatus(data);
       showToast('Rollback started', 'ok');
     } catch (err) {
-      if (err.data) renderUpdateStatus(err.data);
+      if (err.data) {
+        renderUpdateStatus(err.data);
+      } else if (err.status !== 401) {
+        await refreshUpdateStatus();
+        if (state.updateStatus && !isUpdateBusyState(state.updateStatus.state)) {
+          renderUpdateStatus(state.updateStatus);
+        }
+      }
       if (err.status !== 401) showToast('Rollback failed: ' + err.message, 'err');
     }
   }

@@ -1267,6 +1267,12 @@ async function testUpdatesCardAndHeaderBadge() {
   document.getElementById('updApplyBtn').click();
   await flushPromises();
   assert.equal(reloaded, false, 'should not reload immediately before reconnect grace/disconnect');
+
+  // Structured update settings must hide in Raw TOML mode.
+  document.getElementById('modeTomlBtn').click();
+  assert.ok(document.getElementById('updSettingsWrap').classList.contains('hidden'), 'update settings should hide in Raw TOML mode');
+  document.getElementById('modeFormBtn').click();
+  assert.ok(!document.getElementById('updSettingsWrap').classList.contains('hidden'), 'update settings should show in Structured Form mode');
 }
 
 await testConfigPreservesRichLists();

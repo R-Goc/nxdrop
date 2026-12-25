@@ -128,7 +128,13 @@ semver_gt() {
 }
 
 probe_version() {
-  _pv_out="$("$1" --version 2>/dev/null | head -n 1 || true)"
+  _pv_bin="$1"
+  _pv_drop_priv="$2"
+  if [ "$_pv_drop_priv" = "1" ]; then
+    _pv_out="$(setpriv --reuid="$uid" --regid="$gid" --clear-groups --no-new-privs "$_pv_bin" --version 2>/dev/null | head -n 1 || true)"
+  else
+    _pv_out="$("$_pv_bin" --version 2>/dev/null | head -n 1 || true)"
+  fi
   _pv_norm="$(normalize_semver "$_pv_out")"
   if is_valid_semver "$_pv_norm"; then
     printf '%s' "$_pv_norm"
@@ -139,8 +145,9 @@ probe_version() {
 
 recover_and_select_bin() {
   _is_root="$1"
-  if [ -f "$update_bin_dir/pending_update" ] && [ -w "$update_bin_dir" ]; then
-    if [ -x "$update_bin_dir/nxdrop.prev" ]; then
+  _can_drop="$2"
+  if [ -f "$update_bin_dir/pending_update" ] && [ ! -L "$update_bin_dir/pending_update" ] && [ -w "$update_bin_dir" ]; then
+    if [ -f "$update_bin_dir/nxdrop.prev" ] && [ ! -L "$update_bin_dir/nxdrop.prev" ] && [ -x "$update_bin_dir/nxdrop.prev" ]; then
       mv -f "$update_bin_dir/nxdrop.prev" "$update_bin_dir/nxdrop"
       _reason="Automatic rollback: previous update crashed before becoming healthy; restored prior binary."
     else
@@ -156,9 +163,14 @@ recover_and_select_bin() {
   fi
 
   chosen_bin="$image_bin"
-  if [ -x "$update_bin_dir/nxdrop" ]; then
-    local_ver="$(probe_version "$update_bin_dir/nxdrop" || true)"
-    image_ver="$(probe_version "$image_bin" || true)"
+  if [ -f "$update_bin_dir/nxdrop" ] && [ ! -L "$update_bin_dir/nxdrop" ] && [ -x "$update_bin_dir/nxdrop" ]; then
+    if [ "$_is_root" = "1" ] && [ "$_can_drop" != "1" ] && [ "${NXDROP_ALLOW_ROOT:-0}" != "1" ]; then
+      echo "nxdrop: refusing to probe managed binary as root without privilege drop; using container image binary" >&2
+      chosen_bin="$image_bin"
+      return 0
+    fi
+    local_ver="$(probe_version "$update_bin_dir/nxdrop" "$_can_drop" || true)"
+    image_ver="$(probe_version "$image_bin" 0 || true)"
     if [ -z "$local_ver" ] || { [ -n "$image_ver" ] && semver_gt "$image_ver" "$local_ver"; }; then
       if [ -w "$update_bin_dir" ]; then
         rm -f "$update_bin_dir/nxdrop" "$update_bin_dir/nxdrop.prev" "$update_bin_dir/pending_update"
@@ -171,29 +183,36 @@ recover_and_select_bin() {
 }
 
 if [ "$(id -u)" = "0" ]; then
-  mkdir -p /etc/nxdrop/lists /var/lib/nxdrop "$update_bin_dir"
-  recover_and_select_bin 1
+  mkdir -p /etc/nxdrop/lists /var/lib/nxdrop
+  mkdir -p "$update_bin_dir" 2>/dev/null || true
+  can_drop=0
+  uid=""
+  gid=""
+  if command -v setpriv >/dev/null 2>&1 && id -u nxdrop >/dev/null 2>&1; then
+    uid="$(id -u nxdrop)"
+    gid="$(id -g nxdrop)"
+    can_drop=1
+  fi
   chown -R nxdrop:nxdrop /etc/nxdrop /var/lib/nxdrop 2>/dev/null || true
   if [ "$update_bin_dir" != "/var/lib/nxdrop/bin" ]; then
     chown -R nxdrop:nxdrop "$update_bin_dir" 2>/dev/null || true
   fi
-  if command -v setpriv >/dev/null 2>&1 && id -u nxdrop >/dev/null 2>&1; then
-    uid="$(id -u nxdrop)"
-    gid="$(id -g nxdrop)"
+  recover_and_select_bin 1 "$can_drop"
+  if [ "$can_drop" = "1" ]; then
     if setpriv --reuid="$uid" --regid="$gid" --clear-groups \
       --inh-caps=+net_bind_service --ambient-caps=+net_bind_service \
-      sh -c 'test -w /etc/nxdrop && test -w /var/lib/nxdrop && test -w "$NXDROP_UPDATE_BIN_DIR"' 2>/dev/null; then
+      sh -c 'test -w /etc/nxdrop && test -w /var/lib/nxdrop' 2>/dev/null; then
       exec setpriv --reuid="$uid" --regid="$gid" --clear-groups \
         --inh-caps=+net_bind_service --ambient-caps=+net_bind_service "$chosen_bin" "$@"
     fi
   fi
   if [ "${NXDROP_ALLOW_ROOT:-0}" != "1" ]; then
-    echo "nxdrop: unable to drop privileges to 'nxdrop' with writable /etc/nxdrop, /var/lib/nxdrop, and $update_bin_dir; run with --user and writable volumes, allow CAP_SETUID/CAP_SETGID/CAP_CHOWN, or set NXDROP_ALLOW_ROOT=1" >&2
+    echo "nxdrop: unable to drop privileges to 'nxdrop' with writable /etc/nxdrop and /var/lib/nxdrop; run with --user and writable volumes, allow CAP_SETUID/CAP_SETGID/CAP_CHOWN, or set NXDROP_ALLOW_ROOT=1" >&2
     exit 1
   fi
 else
   mkdir -p "$update_bin_dir" 2>/dev/null || true
-  recover_and_select_bin 0
+  recover_and_select_bin 0 0
 fi
 
 exec "$chosen_bin" "$@"

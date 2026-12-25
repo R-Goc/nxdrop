@@ -49,6 +49,9 @@ public:
 
 private:
   mutable std::mutex mu_;
+  mutable std::mutex updates_cb_mu_;
+  std::uint64_t updates_gen_{0};
+  std::uint64_t last_delivered_updates_gen_{0};
   NxdropConfig current_;
   std::string config_path_;
   ForwardingResolver *resolver_{nullptr};

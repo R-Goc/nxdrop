@@ -289,6 +289,12 @@ Result<ConfigSaveResult> ConfigManager::save(std::string_view toml_text) {
 
   const bool updates_changed = current_.updates != next_cfg.updates;
   const UpdatesConfig next_updates = next_cfg.updates;
+  std::uint64_t next_updates_gen = 0;
+  UpdatesConfigCallback updates_cb;
+  if (updates_changed) {
+    next_updates_gen = ++updates_gen_;
+    updates_cb = on_updates_config_changed_;
+  }
   current_ = std::move(next_cfg);
 
   ConfigSaveResult out{
@@ -303,10 +309,13 @@ Result<ConfigSaveResult> ConfigManager::save(std::string_view toml_text) {
       out.rule_count = snap->rule_count;
     }
   }
-  const UpdatesConfigCallback updates_cb = updates_changed ? on_updates_config_changed_ : UpdatesConfigCallback{};
   lock.unlock();
   if (updates_cb) {
-    updates_cb(next_updates);
+    const std::scoped_lock cb_lock(updates_cb_mu_);
+    if (next_updates_gen > last_delivered_updates_gen_) {
+      last_delivered_updates_gen_ = next_updates_gen;
+      updates_cb(next_updates);
+    }
   }
   return out;
 }

@@ -1264,6 +1264,14 @@ private:
 
 [[nodiscard]] Result<std::string> fetch_https_raw(int fd, const ParsedUrl &u, std::string_view http_req,
                                                   std::size_t max_raw, std::chrono::steady_clock::time_point deadline) {
+  static std::once_flag sigpipe_once;
+  std::call_once(sigpipe_once, [] {
+    struct sigaction sa{};
+    sa.sa_handler = SIG_IGN;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    (void)::sigaction(SIGPIPE, &sa, nullptr);
+  });
   const std::unique_ptr<SSL_CTX, SslCtxDeleter> ctx(SSL_CTX_new(TLS_client_method()));
   if (!ctx) {
     return std::unexpected(
@@ -2128,11 +2136,80 @@ Status validate_update_url(std::string_view url, bool allow_insecure_http, bool 
   return {};
 }
 
+namespace {
+
+[[nodiscard]] bool populate_install_paths_impl(std::optional<std::string_view> bin_dir_override,
+                                               std::optional<std::string_view> exe_path_override,
+                                               UpdateInstallTarget &out, bool &is_managed_dir,
+                                               std::filesystem::path &check_dir, std::string &path_error) {
+  std::string bin_dir;
+  if (bin_dir_override.has_value()) {
+    bin_dir = std::string(*bin_dir_override);
+  } else {
+    const char *env_dir = std::getenv("NXDROP_UPDATE_BIN_DIR"); // NOLINT(concurrency-mt-unsafe)
+    if (env_dir != nullptr && *env_dir != '\0') {
+      bin_dir = env_dir;
+    }
+  }
+
+  if (!bin_dir.empty()) {
+    is_managed_dir = true;
+    if (!NXDROP_TU::is_safe_abs_path(bin_dir)) {
+      path_error = "NXDROP_UPDATE_BIN_DIR must be a clean absolute path";
+      return false;
+    }
+    std::error_code ec;
+    const std::filesystem::path raw_dir(bin_dir);
+    if (!std::filesystem::is_directory(raw_dir, ec) || ec) {
+      path_error = "install directory does not exist or is not a directory";
+      return false;
+    }
+    const std::filesystem::path dir = std::filesystem::canonical(raw_dir, ec);
+    if (ec) {
+      path_error = "failed to resolve canonical install directory";
+      return false;
+    }
+    out.bin_dir = dir.string();
+    out.target_path = (dir / "nxdrop").string();
+    out.prev_path = (dir / "nxdrop.prev").string();
+    out.pending_marker_path = (dir / "pending_update").string();
+    out.rollback_reason_path = (dir / "last_rollback_reason").string();
+    check_dir = dir;
+    return true;
+  }
+
+  is_managed_dir = false;
+  const std::string exe_path =
+      exe_path_override.has_value() ? std::string(*exe_path_override) : NXDROP_TU::read_self_exe_path();
+  if (exe_path.empty() || exe_path.ends_with(" (deleted)")) {
+    path_error = "running binary path is unavailable or deleted";
+    return false;
+  }
+  const std::filesystem::path exe(exe_path);
+  check_dir = exe.parent_path();
+  out.bin_dir = check_dir.string();
+  out.target_path = exe_path;
+  out.prev_path = exe_path + ".prev";
+  out.pending_marker_path = exe_path + ".pending_update";
+  out.rollback_reason_path = exe_path + ".last_rollback_reason";
+  return true;
+}
+
+} // namespace
+
 UpdateInstallTarget resolve_install_target(bool allow_self_update, std::string_view target,
                                            std::optional<bool> disable_env_override,
                                            std::optional<std::string_view> bin_dir_override,
                                            std::optional<std::string_view> exe_path_override) {
   UpdateInstallTarget out{};
+  bool is_managed_dir = false;
+  std::filesystem::path check_dir;
+  std::string path_error;
+  // Always resolve marker/install paths first so healthy-startup cleanup and
+  // rollback-reason reporting work even when self-update apply is disabled.
+  const bool paths_valid =
+      populate_install_paths_impl(bin_dir_override, exe_path_override, out, is_managed_dir, check_dir, path_error);
+
   if (target.empty()) {
     out.mode = InstallMode::CheckOnly;
     out.disabled_reason = "self-updates are not built for this platform";
@@ -2156,68 +2233,16 @@ UpdateInstallTarget resolve_install_target(bool allow_self_update, std::string_v
     out.disabled_reason = "disabled by updates.allow_self_update = false";
     return out;
   }
-
-  std::string bin_dir;
-  if (bin_dir_override.has_value()) {
-    bin_dir = std::string(*bin_dir_override);
-  } else {
-    const char *env_dir = std::getenv("NXDROP_UPDATE_BIN_DIR"); // NOLINT(concurrency-mt-unsafe)
-    if (env_dir != nullptr && *env_dir != '\0') {
-      bin_dir = env_dir;
-    }
-  }
-
-  if (!bin_dir.empty()) {
-    if (!NXDROP_TU::is_safe_abs_path(bin_dir)) {
-      out.mode = InstallMode::CheckOnly;
-      out.disabled_reason = "NXDROP_UPDATE_BIN_DIR must be a clean absolute path";
-      return out;
-    }
-    std::error_code ec;
-    const std::filesystem::path raw_dir(bin_dir);
-    if (!std::filesystem::is_directory(raw_dir, ec) || ec) {
-      out.mode = InstallMode::CheckOnly;
-      out.disabled_reason = "install directory does not exist or is not a directory";
-      return out;
-    }
-    const std::filesystem::path dir = std::filesystem::canonical(raw_dir, ec);
-    if (ec) {
-      out.mode = InstallMode::CheckOnly;
-      out.disabled_reason = "failed to resolve canonical install directory";
-      return out;
-    }
-    out.bin_dir = dir.string();
-    out.target_path = (dir / "nxdrop").string();
-    out.prev_path = (dir / "nxdrop.prev").string();
-    out.pending_marker_path = (dir / "pending_update").string();
-    out.rollback_reason_path = (dir / "last_rollback_reason").string();
-    if (!NXDROP_TU::is_dir_writable_and_exec(dir, out.disabled_reason)) {
-      out.mode = InstallMode::CheckOnly;
-      return out;
-    }
-    out.mode = InstallMode::ManagedDir;
-    return out;
-  }
-
-  const std::string exe_path =
-      exe_path_override.has_value() ? std::string(*exe_path_override) : NXDROP_TU::read_self_exe_path();
-  if (exe_path.empty() || exe_path.ends_with(" (deleted)")) {
+  if (!paths_valid) {
     out.mode = InstallMode::CheckOnly;
-    out.disabled_reason = "running binary path is unavailable or deleted";
+    out.disabled_reason = std::move(path_error);
     return out;
   }
-  const std::filesystem::path exe(exe_path);
-  const std::filesystem::path parent = exe.parent_path();
-  out.bin_dir = parent.string();
-  out.target_path = exe_path;
-  out.prev_path = exe_path + ".prev";
-  out.pending_marker_path = exe_path + ".pending_update";
-  out.rollback_reason_path = exe_path + ".last_rollback_reason";
-  if (!NXDROP_TU::is_dir_writable_and_exec(parent, out.disabled_reason)) {
+  if (!NXDROP_TU::is_dir_writable_and_exec(check_dir, out.disabled_reason)) {
     out.mode = InstallMode::CheckOnly;
     return out;
   }
-  out.mode = InstallMode::InPlaceExe;
+  out.mode = is_managed_dir ? InstallMode::ManagedDir : InstallMode::InPlaceExe;
   return out;
 }
 
@@ -2236,6 +2261,10 @@ SelfUpdater::SelfUpdater(UpdatesConfig initial_cfg, std::string config_path, Res
       on_request_restart_(std::move(on_request_restart)), test_hooks_(std::move(test_hooks)) {
   const std::scoped_lock lock(mu_);
   refresh_install_state_locked();
+  if (!install_target_.pending_marker_path.empty()) {
+    struct stat st{};
+    pending_marker_on_boot_ = (::stat(install_target_.pending_marker_path.c_str(), &st) == 0 && S_ISREG(st.st_mode));
+  }
 }
 
 SelfUpdater::~SelfUpdater() { stop(); }
@@ -2245,6 +2274,7 @@ void SelfUpdater::apply_config(const UpdatesConfig &cfg) {
   const bool channel_changed = (cfg_.channel != cfg.channel);
   cfg_ = cfg;
   if (channel_changed) {
+    ++config_generation_;
     latest_release_.reset();
     update_available_ = false;
   }
@@ -2292,6 +2322,10 @@ void SelfUpdater::mark_startup_healthy() {
   std::string pending_path;
   {
     const std::scoped_lock lock(mu_);
+    if (!pending_marker_on_boot_ || committed_update_) {
+      return;
+    }
+    pending_marker_on_boot_ = false;
     pending_path = install_target_.pending_marker_path;
   }
   if (!pending_path.empty()) {
@@ -2465,10 +2499,11 @@ Result<UpdateStatusSnapshot> SelfUpdater::check_for_updates() {
   std::string api_url;
   UpdateChannel channel = UpdateChannel::Stable;
   std::string target;
+  std::uint64_t check_gen = 0;
   {
     const std::scoped_lock lock(mu_);
     join_worker_if_finished_locked();
-    if (busy_) {
+    if (busy_ || state_ == UpdateState::Restarting) {
       return std::unexpected(
           Error{.code = ErrorCode::WouldBlock, .sys_errno = 0, .message = "another update operation is in progress"});
     }
@@ -2477,6 +2512,7 @@ Result<UpdateStatusSnapshot> SelfUpdater::check_for_updates() {
     stage_message_ = "Checking GitHub Releases...";
     error_.clear();
     channel = cfg_.channel;
+    check_gen = config_generation_;
     target = target_;
     api_url = test_hooks_.releases_url_override.has_value() ? *test_hooks_.releases_url_override
                                                             : std::string(kDefaultReleasesApiUrl);
@@ -2507,11 +2543,13 @@ Result<UpdateStatusSnapshot> SelfUpdater::check_for_updates() {
   const auto best = update_detail::select_best_release(*releases_res, channel);
   {
     const std::scoped_lock lock(mu_);
-    last_check_ms_ = NXDROP_TU::now_epoch_ms();
-    latest_release_ = best;
-    update_available_ = false;
-    if (best.has_value() && current_semver_.has_value()) {
-      update_available_ = (compare_semver(best->version, *current_semver_) == std::strong_ordering::greater);
+    if (config_generation_ == check_gen) {
+      last_check_ms_ = NXDROP_TU::now_epoch_ms();
+      latest_release_ = best;
+      update_available_ = false;
+      if (best.has_value() && current_semver_.has_value()) {
+        update_available_ = (compare_semver(best->version, *current_semver_) == std::strong_ordering::greater);
+      }
     }
     state_ = UpdateState::Idle;
     stage_message_.clear();
@@ -2534,7 +2572,7 @@ UpdateActionResult SelfUpdater::apply_async() {
   {
     const std::scoped_lock lock(mu_);
     join_worker_if_finished_locked();
-    if (busy_) {
+    if (busy_ || state_ == UpdateState::Restarting) {
       return UpdateActionResult{
           .outcome = UpdateActionResult::Outcome::Busy,
           .error = "another update operation is already in progress",
@@ -2671,6 +2709,17 @@ void SelfUpdater::run_apply_worker(const std::string &archive_url, const std::st
     return;
   }
 
+  if (is_stop_requested()) {
+    (void)::unlink(staged_path.c_str());
+    const std::scoped_lock lock(mu_);
+    state_ = UpdateState::Idle;
+    stage_message_.clear();
+    error_.clear();
+    busy_ = false;
+    worker_done_ = true;
+    return;
+  }
+
   // Back up the currently running binary so rollback restores the exact prior build.
   std::string backup_src;
   struct stat target_st{};
@@ -2711,6 +2760,7 @@ void SelfUpdater::run_apply_worker(const std::string &archive_url, const std::st
   RestartCallback restart_cb;
   {
     const std::scoped_lock lock(mu_);
+    committed_update_ = true;
     state_ = UpdateState::Restarting;
     stage_message_ = "Restarting into updated binary...";
     error_.clear();
@@ -2720,7 +2770,7 @@ void SelfUpdater::run_apply_worker(const std::string &archive_url, const std::st
     worker_done_ = true;
     restart_cb = on_request_restart_;
   }
-  if (restart_cb) {
+  if (restart_cb && !is_stop_requested()) {
     restart_cb(install_target.target_path);
   }
 }
@@ -2731,7 +2781,7 @@ UpdateActionResult SelfUpdater::rollback_async() {
   {
     const std::scoped_lock lock(mu_);
     join_worker_if_finished_locked();
-    if (busy_) {
+    if (busy_ || state_ == UpdateState::Restarting) {
       return UpdateActionResult{
           .outcome = UpdateActionResult::Outcome::Busy,
           .error = "another update operation is already in progress",
@@ -2788,6 +2838,16 @@ void SelfUpdater::run_rollback_worker(const UpdateInstallTarget &install_target,
     return;
   }
 
+  if (is_stop_requested()) {
+    const std::scoped_lock lock(mu_);
+    state_ = UpdateState::Idle;
+    stage_message_.clear();
+    error_.clear();
+    busy_ = false;
+    worker_done_ = true;
+    return;
+  }
+
   struct stat target_st{};
   const bool target_exists = (::stat(install_target.target_path.c_str(), &target_st) == 0);
   if (target_exists) {
@@ -2829,6 +2889,7 @@ void SelfUpdater::run_rollback_worker(const UpdateInstallTarget &install_target,
   RestartCallback restart_cb;
   {
     const std::scoped_lock lock(mu_);
+    committed_update_ = true;
     state_ = UpdateState::Restarting;
     stage_message_ = "Restarting into previous binary...";
     error_.clear();
@@ -2836,7 +2897,7 @@ void SelfUpdater::run_rollback_worker(const UpdateInstallTarget &install_target,
     worker_done_ = true;
     restart_cb = on_request_restart_;
   }
-  if (restart_cb) {
+  if (restart_cb && !is_stop_requested()) {
     restart_cb(install_target.target_path);
   }
 }

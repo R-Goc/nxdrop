@@ -42,6 +42,12 @@ void install_signal_handlers() noexcept {
   sigemptyset(&hup_sa.sa_mask);
   hup_sa.sa_flags = 0;
   ::sigaction(SIGHUP, &hup_sa, nullptr);
+
+  struct sigaction pipe_sa{};
+  pipe_sa.sa_handler = SIG_IGN;
+  sigemptyset(&pipe_sa.sa_mask);
+  pipe_sa.sa_flags = 0;
+  ::sigaction(SIGPIPE, &pipe_sa, nullptr);
 }
 
 void print_usage() {

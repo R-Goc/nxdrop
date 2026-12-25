@@ -463,6 +463,8 @@ TEST_CASE("Install target resolution and kill switches", "[update][install]") {
   const auto cfg_disabled =
       update_detail::resolve_install_target(false, "linux-x86_64", false, tmp.path.string(), std::nullopt);
   CHECK(cfg_disabled.mode == InstallMode::CheckOnly);
+  CHECK(cfg_disabled.pending_marker_path == (tmp.path / "pending_update").string());
+  CHECK(cfg_disabled.rollback_reason_path == (tmp.path / "last_rollback_reason").string());
 
   const auto managed =
       update_detail::resolve_install_target(true, "linux-x86_64", false, tmp.path.string(), std::nullopt);

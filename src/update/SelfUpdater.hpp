@@ -253,8 +253,11 @@ private:
   std::string rollback_version_;
   std::string last_rollback_reason_;
   std::int64_t last_check_ms_{0};
+  std::uint64_t config_generation_{0};
   bool busy_{false};
   bool worker_done_{false};
+  bool pending_marker_on_boot_{false};
+  bool committed_update_{false};
   std::atomic<bool> stop_requested_{false};
   std::thread worker_thread_;
   RestartCallback on_request_restart_{}; // NOLINT(readability-redundant-member-init)
