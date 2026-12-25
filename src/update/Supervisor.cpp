@@ -163,14 +163,7 @@ void reset_child_signals() noexcept {
 [[nodiscard]] SupervisorOptions resolve_effective_options(const SupervisorOptions &opts) {
   SupervisorOptions out = opts;
   if (out.image_bin_path.empty()) {
-    const std::string env_image = read_env_nonempty("NXDROP_IMAGE_BIN");
-    if (!env_image.empty()) {
-      if (update_detail::is_safe_abs_path(env_image)) {
-        out.image_bin_path = env_image;
-      }
-    } else {
-      out.image_bin_path = update_detail::read_self_exe_path();
-    }
+    out.image_bin_path = update_detail::read_self_exe_path();
   }
   if (!out.image_bin_path.empty()) {
     std::error_code ec;

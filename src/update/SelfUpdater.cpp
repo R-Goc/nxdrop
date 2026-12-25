@@ -39,6 +39,8 @@
 #include <sys/time.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+extern char **environ; // NOLINT(readability-redundant-declaration)
 #include <zstd.h>
 
 namespace nxdrop {
@@ -1453,7 +1455,7 @@ void clear_cloexec_flag(int fd) noexcept {
 
 std::atomic<std::uint64_t> g_update_tmp_seq{0};
 
-void setup_child_stdio_and_exec(int read_fd, int write_fd, const std::string &bin_path, char *const *argv) noexcept {
+void setup_child_stdio_and_exec(int read_fd, int write_fd, int bin_fd, char *const *argv) noexcept {
   (void)::close(read_fd);
   const int wflags = ::fcntl(write_fd, F_GETFL, 0);
   if (wflags >= 0) {
@@ -1494,7 +1496,8 @@ void setup_child_stdio_and_exec(int read_fd, int write_fd, const std::string &bi
   if (!is_running_under_sanitizer()) {
     (void)::prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
   }
-  ::execv(bin_path.c_str(), argv);
+  clear_cloexec_flag(bin_fd);
+  ::fexecve(bin_fd, argv, environ);
   ::_exit(127);
 }
 
@@ -2263,14 +2266,39 @@ Status copy_file_atomic(const std::string &src_path, const std::string &dst_path
 }
 
 Result<ExecResult> exec_capture(const std::string &bin_path, const std::vector<std::string> &args, int timeout_ms) {
-  if (!is_safe_abs_path(bin_path)) {
+  if (!is_safe_abs_path(bin_path) || bin_path.contains("..")) {
     return std::unexpected(
         Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "preflight binary path is invalid"});
   }
-  struct stat bin_st{};
-  if (::lstat(bin_path.c_str(), &bin_st) != 0 || !S_ISREG(bin_st.st_mode)) {
+  std::error_code ec;
+  const std::filesystem::file_status bin_fs = std::filesystem::symlink_status(bin_path, ec);
+  if (ec || !std::filesystem::is_regular_file(bin_fs)) {
     return std::unexpected(
         Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "preflight binary is not a regular file"});
+  }
+  const std::filesystem::path canon_bin = std::filesystem::canonical(bin_path, ec);
+  if (ec || canon_bin.empty() || !is_safe_abs_path(canon_bin.string())) {
+    return std::unexpected(
+        Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "failed to resolve preflight binary"});
+  }
+  const std::string resolved_bin = canon_bin.string();
+  NXDROP_TU::UniqueFd bin_fd(::open(resolved_bin.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
+  if (bin_fd.fd < 0) {
+    return std::unexpected(
+        Error{.code = ErrorCode::InvalidArgument, .sys_errno = errno, .message = "failed to open preflight binary"});
+  }
+  struct stat bin_st{};
+  if (::fstat(bin_fd.fd, &bin_st) != 0 || !S_ISREG(bin_st.st_mode)) {
+    return std::unexpected(
+        Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "preflight binary is not a regular file"});
+  }
+  if (bin_fd.fd < 3) {
+    const int moved = ::fcntl(bin_fd.fd, F_DUPFD_CLOEXEC, 3);
+    if (moved < 0) {
+      return std::unexpected(
+          Error{.code = ErrorCode::IoError, .sys_errno = errno, .message = "failed to relocate preflight binary fd"});
+    }
+    bin_fd = NXDROP_TU::UniqueFd(moved);
   }
   std::array<int, 2> pipe_fds{-1, -1};
   if (::pipe2(pipe_fds.data(), O_CLOEXEC | O_NONBLOCK) != 0) {
@@ -2280,9 +2308,10 @@ Result<ExecResult> exec_capture(const std::string &bin_path, const std::vector<s
   NXDROP_TU::UniqueFd read_fd(pipe_fds[0]);
   NXDROP_TU::UniqueFd write_fd(pipe_fds[1]);
 
+  std::string argv0 = "nxdrop";
   std::vector<char *> argv;
   argv.reserve(args.size() + 2U);
-  argv.push_back(const_cast<char *>(bin_path.c_str()));
+  argv.push_back(argv0.data());
   for (const std::string &a : args) {
     argv.push_back(const_cast<char *>(a.c_str()));
   }
@@ -2294,9 +2323,10 @@ Result<ExecResult> exec_capture(const std::string &bin_path, const std::vector<s
         Error{.code = ErrorCode::IoError, .sys_errno = errno, .message = "fork failed for preflight check"});
   }
   if (pid == 0) {
-    NXDROP_TU::setup_child_stdio_and_exec(read_fd.fd, write_fd.fd, bin_path, argv.data());
+    NXDROP_TU::setup_child_stdio_and_exec(read_fd.fd, write_fd.fd, bin_fd.fd, argv.data());
   }
 
+  bin_fd.reset();
   write_fd.reset();
   ExecResult out{};
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
