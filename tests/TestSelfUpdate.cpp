@@ -137,15 +137,19 @@ bool wait_until_terminal(const SelfUpdater &updater, int timeout_ms = 5000) {
 TEST_CASE("SemVer 2.0.0 parsing and comparison", "[update][semver]") {
   const auto v012 = parse_semver("v0.1.2");
   REQUIRE(v012.has_value());
-  CHECK(v012->major == 0);
-  CHECK(v012->minor == 1);
-  CHECK(v012->patch == 2);
-  CHECK(v012->prerelease.empty());
-  CHECK(format_semver(*v012) == "0.1.2");
+  if (v012.has_value()) {
+    CHECK(v012->major == 0);
+    CHECK(v012->minor == 1);
+    CHECK(v012->patch == 2);
+    CHECK(v012->prerelease.empty());
+    CHECK(format_semver(*v012) == "0.1.2");
+  }
 
   const auto v_build = parse_semver("V1.2.3+build.45");
   REQUIRE(v_build.has_value());
-  CHECK(format_semver(*v_build) == "1.2.3");
+  if (v_build.has_value()) {
+    CHECK(format_semver(*v_build) == "1.2.3");
+  }
 
   // Reject malformed / leading zeros
   CHECK_FALSE(parse_semver("").has_value());
@@ -170,10 +174,16 @@ TEST_CASE("SemVer 2.0.0 parsing and comparison", "[update][semver]") {
   for (std::size_t i = 0; i < ordered.size(); ++i) {
     const auto a = parse_semver(ordered[i]);
     REQUIRE(a.has_value());
+    if (!a.has_value()) {
+      continue;
+    }
     CHECK((*a <=> *a) == std::strong_ordering::equal);
     for (std::size_t j = i + 1; j < ordered.size(); ++j) {
       const auto b = parse_semver(ordered[j]);
       REQUIRE(b.has_value());
+      if (!b.has_value()) {
+        continue;
+      }
       CHECK(compare_semver(*a, *b) == std::strong_ordering::less);
       CHECK(compare_semver(*b, *a) == std::strong_ordering::greater);
     }
@@ -269,11 +279,15 @@ TEST_CASE("GitHub release JSON parsing and channel selection", "[update][json]")
 
   const auto stable = update_detail::select_best_release(*rels, UpdateChannel::Stable);
   REQUIRE(stable.has_value());
-  CHECK(stable->tag_name == "v0.1.9");
+  if (stable.has_value()) {
+    CHECK(stable->tag_name == "v0.1.9");
+  }
 
   const auto pre = update_detail::select_best_release(*rels, UpdateChannel::Prerelease);
   REQUIRE(pre.has_value());
-  CHECK(pre->tag_name == "v0.2.0-rc.1");
+  if (pre.has_value()) {
+    CHECK(pre->tag_name == "v0.2.0-rc.1");
+  }
 
   // Malformed JSON / depth exceeded / size limit
   CHECK_FALSE(update_detail::parse_releases_json("{}").has_value());
@@ -526,11 +540,10 @@ TEST_CASE("Full end-to-end self-update, execv restart, and manual rollback", "[u
           [&](const httplib::Request &, httplib::Response &res) { res.set_content(sums_bytes, "text/plain"); });
   std::thread server_thread([&] { svr.listen_after_bind(); });
 
-  // Run apply + execv in a forked child process to verify identical PID across execv().
+  // Run apply in the parent process (TSan-safe: no threads created after fork),
+  // then fork a child solely to execv() the staged replacement and verify same PID.
   std::string restart_target;
-  const pid_t child = ::fork();
-  REQUIRE(child >= 0);
-  if (child == 0) {
+  {
     SelfUpdateTestHooks hooks{};
     hooks.releases_url_override = base_url + "/releases";
     hooks.allow_insecure_http_for_test = true;
@@ -542,22 +555,20 @@ TEST_CASE("Full end-to-end self-update, execv restart, and manual rollback", "[u
     hooks.disable_env_override = false;
 
     SelfUpdater updater(UpdatesConfig{}, config_path, [&](const std::string &path) { restart_target = path; }, hooks);
-    if (!updater.check_for_updates()) {
-      ::_exit(10);
-    }
+    REQUIRE(updater.check_for_updates().has_value());
     const auto applied = updater.apply_async();
-    if (applied.outcome != UpdateActionResult::Outcome::Accepted) {
-      ::_exit(11);
-    }
-    if (!NXDROP_TU::wait_until_terminal(updater)) {
-      ::_exit(12);
-    }
+    REQUIRE(applied.outcome == UpdateActionResult::Outcome::Accepted);
+    REQUIRE(NXDROP_TU::wait_until_terminal(updater));
     updater.stop();
-    if (updater.status().state != UpdateState::Restarting || restart_target.empty()) {
-      ::_exit(13);
-    }
-    char *argv[] = {restart_target.data(), nullptr};
-    ::execv(restart_target.c_str(), argv);
+    REQUIRE(updater.status().state == UpdateState::Restarting);
+    REQUIRE_FALSE(restart_target.empty());
+  }
+
+  const pid_t child = ::fork();
+  REQUIRE(child >= 0);
+  if (child == 0) {
+    std::array<char *, 2> argv{restart_target.data(), nullptr};
+    ::execv(restart_target.c_str(), argv.data());
     ::_exit(14);
   }
 

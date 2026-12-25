@@ -120,28 +120,28 @@ struct UpdateInstallTarget {
 };
 
 struct UpdateStatusSnapshot {
+  std::int64_t last_check_ms{0};
   std::string current_version;
   std::string target;
+  std::string apply_disabled_reason;
+  std::string stage_message;
+  std::string error;
+  std::string latest_version;
+  std::string latest_tag;
+  std::string latest_html_url;
+  std::string latest_published_at;
+  std::string rollback_version;
+  std::string last_rollback_reason;
+  std::uint32_t check_interval_secs{86400};
   UpdateChannel channel{UpdateChannel::Stable};
   bool auto_check{false};
   bool allow_self_update{true};
-  std::uint32_t check_interval_secs{86400};
   InstallMode install_mode{InstallMode::CheckOnly};
   bool apply_supported{false};
-  std::string apply_disabled_reason;
   UpdateState state{UpdateState::Idle};
-  std::string stage_message;
-  std::string error;
   bool update_available{false};
-  std::string latest_version;
-  std::string latest_tag;
   bool latest_prerelease{false};
-  std::string latest_html_url;
-  std::string latest_published_at;
   bool rollback_available{false};
-  std::string rollback_version;
-  std::string last_rollback_reason;
-  std::int64_t last_check_ms{0};
 };
 
 [[nodiscard]] std::string format_update_status_json(const UpdateStatusSnapshot &snap);

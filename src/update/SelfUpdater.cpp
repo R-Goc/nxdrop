@@ -1486,8 +1486,40 @@ struct ExecResult {
   std::string output;
 };
 
+[[nodiscard]] bool is_safe_abs_path(std::string_view path) noexcept {
+  if (path.empty() || path.front() != '/') {
+    return false;
+  }
+  for (const unsigned char c : path) {
+    if (c < 0x20U || c == 0x7FU) {
+      return false;
+    }
+  }
+  std::size_t pos = 0;
+  for (;;) {
+    const std::size_t slash = path.find('/', pos);
+    const std::string_view seg = (slash == std::string_view::npos) ? path.substr(pos) : path.substr(pos, slash - pos);
+    if (seg == "..") {
+      return false;
+    }
+    if (slash == std::string_view::npos) {
+      return true;
+    }
+    pos = slash + 1U;
+  }
+}
+
 [[nodiscard]] Result<ExecResult> exec_capture(const std::string &bin_path, const std::vector<std::string> &args,
                                               int timeout_ms) {
+  if (!is_safe_abs_path(bin_path)) {
+    return std::unexpected(
+        Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "preflight binary path is invalid"});
+  }
+  struct stat bin_st{};
+  if (::lstat(bin_path.c_str(), &bin_st) != 0 || !S_ISREG(bin_st.st_mode)) {
+    return std::unexpected(
+        Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "preflight binary is not a regular file"});
+  }
   int pipe_fds[2] = {-1, -1};
   if (::pipe2(pipe_fds, O_CLOEXEC | O_NONBLOCK) != 0) {
     return std::unexpected(
@@ -2110,7 +2142,24 @@ UpdateInstallTarget resolve_install_target(bool allow_self_update, std::string_v
   }
 
   if (!bin_dir.empty()) {
-    const std::filesystem::path dir(bin_dir);
+    if (!NXDROP_TU::is_safe_abs_path(bin_dir)) {
+      out.mode = InstallMode::CheckOnly;
+      out.disabled_reason = "NXDROP_UPDATE_BIN_DIR must be a clean absolute path";
+      return out;
+    }
+    std::error_code ec;
+    const std::filesystem::path raw_dir(bin_dir);
+    if (!std::filesystem::is_directory(raw_dir, ec) || ec) {
+      out.mode = InstallMode::CheckOnly;
+      out.disabled_reason = "install directory does not exist or is not a directory";
+      return out;
+    }
+    const std::filesystem::path dir = std::filesystem::canonical(raw_dir, ec);
+    if (ec) {
+      out.mode = InstallMode::CheckOnly;
+      out.disabled_reason = "failed to resolve canonical install directory";
+      return out;
+    }
     out.bin_dir = dir.string();
     out.target_path = (dir / "nxdrop").string();
     out.prev_path = (dir / "nxdrop.prev").string();

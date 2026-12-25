@@ -6,6 +6,8 @@ REPO_ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 ENTRYPOINT="$REPO_ROOT/packaging/docker/docker-entrypoint.sh"
 
 TMPDIR="$(mktemp -d "${TMPDIR:-/tmp}/nxdrop_entrypoint_test.XXXXXX")"
+chmod 0755 "$TMPDIR"
+export NXDROP_ALLOW_ROOT=1
 trap 'rm -rf "$TMPDIR"' EXIT
 
 make_fake_bin() {

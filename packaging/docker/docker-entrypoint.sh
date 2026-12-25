@@ -177,7 +177,7 @@ if [ "$(id -u)" = "0" ]; then
   if [ "$update_bin_dir" != "/var/lib/nxdrop/bin" ]; then
     chown -R nxdrop:nxdrop "$update_bin_dir" 2>/dev/null || true
   fi
-  if command -v setpriv >/dev/null 2>&1; then
+  if command -v setpriv >/dev/null 2>&1 && id -u nxdrop >/dev/null 2>&1; then
     uid="$(id -u nxdrop)"
     gid="$(id -g nxdrop)"
     if setpriv --reuid="$uid" --regid="$gid" --clear-groups \
