@@ -183,8 +183,9 @@ recover_and_select_bin() {
 }
 
 if [ "$(id -u)" = "0" ]; then
-  mkdir -p /etc/nxdrop/lists /var/lib/nxdrop
+  mkdir -p /etc/nxdrop/lists /var/lib/nxdrop /var/lib/nxdrop/staging
   mkdir -p "$update_bin_dir" 2>/dev/null || true
+  chmod 0700 /var/lib/nxdrop/staging 2>/dev/null || true
   can_drop=0
   uid=""
   gid=""
@@ -200,18 +201,21 @@ if [ "$(id -u)" = "0" ]; then
   recover_and_select_bin 1 "$can_drop"
   if [ "$can_drop" = "1" ]; then
     if setpriv --reuid="$uid" --regid="$gid" --clear-groups \
-      --inh-caps=+net_bind_service --ambient-caps=+net_bind_service \
-      sh -c 'test -w /etc/nxdrop && test -w /var/lib/nxdrop' 2>/dev/null; then
+      sh -c 'test -w /var/lib/nxdrop && (test -w /etc/nxdrop || test -r /etc/nxdrop/config.toml)' 2>/dev/null; then
       exec setpriv --reuid="$uid" --regid="$gid" --clear-groups \
-        --inh-caps=+net_bind_service --ambient-caps=+net_bind_service "$chosen_bin" "$@"
+        --bounding-set=-all,+net_bind_service \
+        --inh-caps=+net_bind_service --ambient-caps=+net_bind_service \
+        --no-new-privs "$chosen_bin" "$@"
     fi
   fi
   if [ "${NXDROP_ALLOW_ROOT:-0}" != "1" ]; then
-    echo "nxdrop: unable to drop privileges to 'nxdrop' with writable /etc/nxdrop and /var/lib/nxdrop; run with --user and writable volumes, allow CAP_SETUID/CAP_SETGID/CAP_CHOWN, or set NXDROP_ALLOW_ROOT=1" >&2
+    echo "nxdrop: unable to drop privileges to 'nxdrop' with writable /var/lib/nxdrop and accessible /etc/nxdrop (writable or readable /etc/nxdrop/config.toml); run with --user and writable volumes, allow CAP_SETUID/CAP_SETGID/CAP_CHOWN, or set NXDROP_ALLOW_ROOT=1" >&2
     exit 1
   fi
 else
   mkdir -p "$update_bin_dir" 2>/dev/null || true
+  mkdir -p /var/lib/nxdrop/staging 2>/dev/null || true
+  chmod 0700 /var/lib/nxdrop/staging 2>/dev/null || true
   recover_and_select_bin 0 0
 fi
 

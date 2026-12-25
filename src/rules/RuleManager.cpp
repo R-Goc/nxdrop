@@ -356,6 +356,7 @@ Result<RulesOverview> RuleManager::add_filter_list(FilterListConfig fl) {
         Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "filter list requires url or path"});
   }
 
+  const bool caller_provided_path = !fl.path.empty();
   std::string reserved_path;
   {
     const std::scoped_lock lock(mu_);
@@ -363,7 +364,14 @@ Result<RulesOverview> RuleManager::add_filter_list(FilterListConfig fl) {
       return std::unexpected(
           Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "filter list already exists"});
     }
-    if (fl.path.empty()) {
+    if (caller_provided_path) {
+      const auto within = is_path_within_directory(fl.path, lists_dir_);
+      if (!within || !*within) {
+        return std::unexpected(Error{.code = ErrorCode::InvalidArgument,
+                                     .sys_errno = 0,
+                                     .message = "filter list path must be inside lists_dir"});
+      }
+    } else {
       const std::string stem = sanitize_list_filename(fl.name);
       fl.path = (std::filesystem::path(lists_dir_) / (stem + ".txt")).string();
     }

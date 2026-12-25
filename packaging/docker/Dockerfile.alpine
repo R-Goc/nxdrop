@@ -105,19 +105,18 @@ RUN apk add --no-cache \
     liburing \
     ca-certificates \
     tzdata \
-    libcap \
     setpriv && \
     addgroup -S nxdrop && \
     adduser -S -G nxdrop -H -D -h /var/lib/nxdrop nxdrop && \
-    mkdir -p /etc/nxdrop/lists /var/lib/nxdrop/bin && \
-    chown -R nxdrop:nxdrop /etc/nxdrop /var/lib/nxdrop
+    mkdir -p /etc/nxdrop/lists /var/lib/nxdrop/bin /var/lib/nxdrop/staging && \
+    chown -R nxdrop:nxdrop /etc/nxdrop /var/lib/nxdrop && \
+    chmod 0700 /var/lib/nxdrop/staging
 
 COPY --from=builder /out/nxdrop /usr/local/bin/nxdrop
 COPY packaging/docker/config.toml.example /etc/nxdrop/config.toml.example
 COPY packaging/docker/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 
-RUN chmod 0755 /usr/local/bin/docker-entrypoint.sh && \
-    setcap 'cap_net_bind_service=+eip' /usr/local/bin/nxdrop
+RUN chmod 0755 /usr/local/bin/docker-entrypoint.sh
 
 ENV NXDROP_DATA_DIR=/var/lib/nxdrop \
     NXDROP_UPDATE_BIN_DIR=/var/lib/nxdrop/bin

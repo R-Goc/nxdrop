@@ -32,6 +32,7 @@ define Package/nxdrop
   TITLE:=High-performance C++23 DNS ad and threat blocker
   URL:=https://github.com/R-Goc/nxdrop
   DEPENDS:=+libstdcpp +libpcre2 +libopenssl +libzstd +libnghttp2 +libnghttp3 +libngtcp2
+  USERID:=nxdrop:nxdrop
 endef
 
 define Package/nxdrop/description
@@ -61,8 +62,12 @@ define Package/nxdrop/install
 	$(INSTALL_BIN) $(PKG_INSTALL_DIR)/usr/bin/nxdrop $(1)/usr/sbin/nxdrop
 	$(INSTALL_DIR) $(1)/etc/init.d
 	$(INSTALL_BIN) ./files/nxdrop.init $(1)/etc/init.d/nxdrop
+	$(INSTALL_DIR) $(1)/etc/capabilities
+	$(INSTALL_DATA) ./files/nxdrop.capabilities.json $(1)/etc/capabilities/nxdrop.json
 	$(INSTALL_DIR) $(1)/etc/nxdrop
+	$(INSTALL_DIR) $(1)/etc/nxdrop/lists
 	$(INSTALL_CONF) ./files/config.toml.example $(1)/etc/nxdrop/config.toml
+	$(INSTALL_DIR) $(1)/var/lib/nxdrop
 endef
 
 $(eval $(call BuildPackage,nxdrop))

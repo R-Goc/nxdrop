@@ -8,8 +8,10 @@
 #include <cstdint>
 #include <cstdio>
 #include <fcntl.h>
+#include <filesystem>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <vector>
 
 namespace nxdrop {
 namespace {
@@ -51,6 +53,95 @@ struct FdGuard {
     written += static_cast<std::size_t>(n);
   }
   return {};
+}
+
+void strip_trailing_separators(std::filesystem::path &path) {
+  while (path != path.root_path() && path.filename().empty()) {
+    path = path.parent_path();
+  }
+}
+
+[[nodiscard]] Result<std::filesystem::path> resolve_path_for_containment(std::string_view raw) {
+  std::error_code ec;
+  std::filesystem::path cur = std::filesystem::absolute(std::filesystem::path(raw), ec);
+  if (ec) {
+    return std::unexpected(
+        Error{.code = ErrorCode::IoError, .sys_errno = ec.value(), .message = "failed to resolve path"});
+  }
+  strip_trailing_separators(cur);
+
+  constexpr int kMaxSymlinkHops = 40;
+  int symlink_hops = 0;
+  std::vector<std::filesystem::path> tail;
+
+  for (;;) {
+    ec.clear();
+    const std::filesystem::file_status st = std::filesystem::symlink_status(cur, ec);
+    if (!ec) {
+      if (std::filesystem::is_symlink(st)) {
+        if (++symlink_hops > kMaxSymlinkHops) {
+          return std::unexpected(
+              Error{.code = ErrorCode::InvalidArgument, .sys_errno = ELOOP, .message = "too many symlink levels"});
+        }
+        ec.clear();
+        std::filesystem::path target = std::filesystem::read_symlink(cur, ec);
+        if (ec) {
+          return std::unexpected(
+              Error{.code = ErrorCode::IoError, .sys_errno = ec.value(), .message = "failed to read symlink"});
+        }
+        cur = target.is_absolute() ? std::move(target) : (cur.parent_path() / target);
+        strip_trailing_separators(cur);
+        for (auto it = tail.rbegin(); it != tail.rend(); ++it) {
+          cur /= *it;
+        }
+        tail.clear();
+        strip_trailing_separators(cur);
+        continue;
+      }
+
+      ec.clear();
+      std::filesystem::path resolved = std::filesystem::canonical(cur, ec);
+      if (ec) {
+        return std::unexpected(
+            Error{.code = ErrorCode::IoError, .sys_errno = ec.value(), .message = "failed to canonicalize path"});
+      }
+      strip_trailing_separators(resolved);
+
+      std::int64_t depth = 0;
+      for (auto it = tail.rbegin(); it != tail.rend(); ++it) {
+        if (*it == "..") {
+          if (depth == 0) {
+            return std::unexpected(Error{
+                .code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "path escapes existing directory"});
+          }
+          --depth;
+        } else if (!it->empty() && *it != ".") {
+          ++depth;
+        }
+        resolved /= *it;
+      }
+
+      std::filesystem::path normalized = resolved.lexically_normal();
+      strip_trailing_separators(normalized);
+      return normalized;
+    }
+
+    if (ec != std::errc::no_such_file_or_directory) {
+      return std::unexpected(
+          Error{.code = ErrorCode::IoError, .sys_errno = ec.value(), .message = "failed to inspect path"});
+    }
+
+    const std::filesystem::path parent = cur.parent_path();
+    if (parent == cur || parent.empty()) {
+      return std::unexpected(
+          Error{.code = ErrorCode::IoError, .sys_errno = ec.value(), .message = "failed to resolve path ancestor"});
+    }
+    if (const std::filesystem::path name = cur.filename(); !name.empty()) {
+      tail.push_back(name);
+    }
+    cur = parent;
+    strip_trailing_separators(cur);
+  }
 }
 
 } // namespace NXDROP_TU
@@ -169,6 +260,34 @@ Status write_file_atomic(std::string_view path, std::string_view data, std::uint
         Error{.code = ErrorCode::IoError, .sys_errno = err, .message = "failed to atomically replace file"});
   }
   return {};
+}
+
+Result<bool> is_path_within_directory(std::string_view candidate_path, std::string_view base_dir) {
+  if (candidate_path.empty() || base_dir.empty() || candidate_path.find('\0') != std::string_view::npos ||
+      base_dir.find('\0') != std::string_view::npos) {
+    return std::unexpected(
+        Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "path and base_dir must not be empty"});
+  }
+
+  const auto resolved_base = NXDROP_TU::resolve_path_for_containment(base_dir);
+  if (!resolved_base) {
+    return std::unexpected(resolved_base.error());
+  }
+  const auto resolved_candidate = NXDROP_TU::resolve_path_for_containment(candidate_path);
+  if (!resolved_candidate) {
+    return std::unexpected(resolved_candidate.error());
+  }
+
+  auto base_it = resolved_base->begin();
+  const auto base_end = resolved_base->end();
+  auto cand_it = resolved_candidate->begin();
+  const auto cand_end = resolved_candidate->end();
+  for (; base_it != base_end; ++base_it, ++cand_it) {
+    if (cand_it == cand_end || *cand_it != *base_it) {
+      return false;
+    }
+  }
+  return cand_it != cand_end;
 }
 
 } // namespace nxdrop
