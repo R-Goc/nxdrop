@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 #include <update/SelfUpdater.hpp>
+#include <update/Supervisor.hpp>
 
 #include <algorithm>
 #include <arpa/inet.h>
@@ -19,6 +20,7 @@
 #include <filesystem>
 #include <format>
 #include <limits>
+#include <linux/capability.h>
 #include <memory>
 #include <netdb.h>
 #include <netinet/in.h>
@@ -29,12 +31,16 @@
 #include <poll.h>
 #include <print>
 #include <rules/ListFetcher.hpp>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+extern char **environ; // NOLINT(readability-redundant-declaration)
 #include <zstd.h>
 
 namespace nxdrop {
@@ -1214,7 +1220,8 @@ private:
     // Restore blocking mode and apply SO_RCVTIMEO / SO_SNDTIMEO.
     const int flags = ::fcntl(fd.fd, F_GETFL, 0);
     if (flags >= 0) {
-      (void)::fcntl(fd.fd, F_SETFL, flags & ~O_NONBLOCK);
+      const unsigned int cleared = static_cast<unsigned int>(flags) & ~static_cast<unsigned int>(O_NONBLOCK);
+      (void)::fcntl(fd.fd, F_SETFL, static_cast<int>(cleared));
     }
     const int tv_ms = std::max(1000, remaining_ms(deadline));
     timeval tv{};
@@ -1421,147 +1428,81 @@ fetch_single_hop(const ParsedUrl &u, std::size_t max_bytes, std::string_view acc
   return true;
 }
 
-[[nodiscard]] std::string read_self_exe_path() {
-  std::array<char, 4096> buf{};
-  const ssize_t n = ::readlink("/proc/self/exe", buf.data(), buf.size() - 1U);
-  if (n <= 0) {
-    return {};
-  }
-  buf[static_cast<std::size_t>(n)] = '\0';
-  return {buf.data(), static_cast<std::size_t>(n)};
+[[nodiscard]] bool is_running_under_sanitizer() noexcept {
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+  return true;
+#elifdef __has_feature
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+  return true;
+#else
+  return false;
+#endif
+#else
+  return false;
+#endif
 }
 
-void fsync_parent_dir(const std::filesystem::path &path) noexcept {
-  const std::filesystem::path parent = path.parent_path();
-  const std::string parent_str = parent.empty() ? std::string(".") : parent.string();
-  const UniqueFd dir_fd(::open(parent_str.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
-  if (dir_fd.fd >= 0) {
-    (void)::fsync(dir_fd.fd);
+void clear_cloexec_flag(int fd) noexcept {
+  const int flags = ::fcntl(fd, F_GETFD, 0);
+  if (flags >= 0) {
+    const auto uflags = static_cast<unsigned int>(flags);
+    const auto mask = static_cast<unsigned int>(FD_CLOEXEC);
+    if ((uflags & mask) != 0U) {
+      (void)::fcntl(fd, F_SETFD, static_cast<int>(uflags & ~mask));
+    }
   }
 }
 
 std::atomic<std::uint64_t> g_update_tmp_seq{0};
 
-[[nodiscard]] std::string make_unique_tmp_path(const std::string &base, std::string_view tag) {
-  const std::uint64_t seq = g_update_tmp_seq.fetch_add(1, std::memory_order_relaxed);
-  return std::format("{}.{}.{}.{}", base, tag, ::getpid(), seq);
-}
-
-[[nodiscard]] Status copy_file_atomic(const std::string &src_path, const std::string &dst_path, std::uint32_t mode) {
-  const UniqueFd src(::open(src_path.c_str(), O_RDONLY | O_CLOEXEC));
-  if (src.fd < 0) {
-    return std::unexpected(
-        Error{.code = ErrorCode::IoError, .sys_errno = errno, .message = "failed to open source binary for backup"});
-  }
-  const std::string tmp_path = make_unique_tmp_path(dst_path, "tmp");
-  UniqueFd dst(::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, static_cast<mode_t>(mode)));
-  if (dst.fd < 0) {
-    return std::unexpected(
-        Error{.code = ErrorCode::IoError, .sys_errno = errno, .message = "failed to create temp backup binary"});
-  }
-  std::array<char, 65536> buf{};
-  for (;;) {
-    const ssize_t n = ::read(src.fd, buf.data(), buf.size());
-    if (n < 0) {
-      if (errno == EINTR) {
-        continue;
-      }
-      const int err = errno;
-      dst.reset();
-      (void)::unlink(tmp_path.c_str());
-      return std::unexpected(
-          Error{.code = ErrorCode::IoError, .sys_errno = err, .message = "failed reading current binary for backup"});
-    }
-    if (n == 0) {
-      break;
-    }
-    std::size_t off = 0;
-    const auto count = static_cast<std::size_t>(n);
-    while (off < count) {
-      const ssize_t w = ::write(dst.fd, buf.data() + off, count - off);
-      if (w < 0) {
-        if (errno == EINTR) {
-          continue;
-        }
-        const int err = errno;
-        dst.reset();
-        (void)::unlink(tmp_path.c_str());
-        return std::unexpected(
-            Error{.code = ErrorCode::IoError, .sys_errno = err, .message = "failed writing backup binary"});
-      }
-      off += static_cast<std::size_t>(w);
-    }
-  }
-  if (::fchmod(dst.fd, static_cast<mode_t>(mode)) != 0 || ::fsync(dst.fd) != 0) {
-    const int err = errno;
-    dst.reset();
-    (void)::unlink(tmp_path.c_str());
-    return std::unexpected(
-        Error{.code = ErrorCode::IoError, .sys_errno = err, .message = "failed syncing backup binary"});
-  }
-  dst.reset();
-  if (::rename(tmp_path.c_str(), dst_path.c_str()) != 0) {
-    const int err = errno;
-    (void)::unlink(tmp_path.c_str());
-    return std::unexpected(
-        Error{.code = ErrorCode::IoError, .sys_errno = err, .message = "failed renaming backup binary"});
-  }
-  return {};
-}
-
-struct ExecResult {
-  bool exited_ok{false};
-  bool timed_out{false};
-  int exit_code{-1};
-  std::string output;
-};
-
-[[nodiscard]] bool is_safe_abs_path(std::string_view path) noexcept {
-  if (path.empty() || path.front() != '/') {
-    return false;
-  }
-  for (const unsigned char c : path) {
-    if (c < 0x20U || c == 0x7FU) {
-      return false;
-    }
-  }
-  std::size_t pos = 0;
-  for (;;) {
-    const std::size_t slash = path.find('/', pos);
-    const std::string_view seg = (slash == std::string_view::npos) ? path.substr(pos) : path.substr(pos, slash - pos);
-    if (seg == "..") {
-      return false;
-    }
-    if (slash == std::string_view::npos) {
-      return true;
-    }
-    pos = slash + 1U;
-  }
-}
-
-void setup_child_stdio_and_exec(int read_fd, int write_fd, const std::string &bin_path, char *const *argv) noexcept {
+void setup_child_stdio_and_exec(int read_fd, int write_fd, int bin_fd, char *const *argv) noexcept {
   (void)::close(read_fd);
   const int wflags = ::fcntl(write_fd, F_GETFL, 0);
   if (wflags >= 0) {
-    (void)::fcntl(write_fd, F_SETFL, wflags & ~O_NONBLOCK);
+    const unsigned int cleared = static_cast<unsigned int>(wflags) & ~static_cast<unsigned int>(O_NONBLOCK);
+    (void)::fcntl(write_fd, F_SETFL, static_cast<int>(cleared));
   }
-  (void)::dup2(write_fd, STDOUT_FILENO);
-  if (write_fd != STDOUT_FILENO) {
+  if (write_fd == STDOUT_FILENO) {
+    clear_cloexec_flag(STDOUT_FILENO);
+  } else {
+    (void)::dup2(write_fd, STDOUT_FILENO);
     (void)::close(write_fd);
   }
   const int devnull = ::open("/dev/null", O_RDWR | O_CLOEXEC);
   if (devnull >= 0) {
-    (void)::dup2(devnull, STDIN_FILENO);
-    (void)::dup2(devnull, STDERR_FILENO);
+    if (devnull == STDIN_FILENO) {
+      clear_cloexec_flag(STDIN_FILENO);
+    } else {
+      (void)::dup2(devnull, STDIN_FILENO);
+    }
+    if (devnull == STDERR_FILENO) {
+      clear_cloexec_flag(STDERR_FILENO);
+    } else {
+      (void)::dup2(devnull, STDERR_FILENO);
+    }
     if (devnull != STDIN_FILENO && devnull != STDERR_FILENO) {
       (void)::close(devnull);
     }
   }
-  ::execv(bin_path.c_str(), argv);
+#ifdef PR_CAP_AMBIENT_CLEAR_ALL
+  (void)::prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0);
+#endif
+  __user_cap_header_struct hdr{};
+  hdr.version = _LINUX_CAPABILITY_VERSION_3;
+  hdr.pid = 0;
+  std::array<__user_cap_data_struct, _LINUX_CAPABILITY_U32S_3> data{};
+  (void)::syscall(SYS_capset, &hdr, data.data());
+  (void)::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+  if (!is_running_under_sanitizer()) {
+    (void)::prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
+  }
+  clear_cloexec_flag(bin_fd);
+  ::fexecve(bin_fd, argv, environ);
   ::_exit(127);
 }
 
-void drain_child_stdout(UniqueFd &read_fd, pid_t pid, std::chrono::steady_clock::time_point deadline, ExecResult &out) {
+void drain_child_stdout(UniqueFd &read_fd, pid_t pid, std::chrono::steady_clock::time_point deadline,
+                        update_detail::ExecResult &out) {
   std::array<char, 1024> buf{};
   while (read_fd.fd >= 0) {
     const int rem = remaining_ms(deadline);
@@ -1598,7 +1539,7 @@ void drain_child_stdout(UniqueFd &read_fd, pid_t pid, std::chrono::steady_clock:
   read_fd.reset();
 }
 
-void reap_child_process(pid_t pid, std::chrono::steady_clock::time_point deadline, ExecResult &out) {
+void reap_child_process(pid_t pid, std::chrono::steady_clock::time_point deadline, update_detail::ExecResult &out) {
   int wstatus = 0;
   for (;;) {
     const pid_t wrc = ::waitpid(pid, &wstatus, out.timed_out ? 0 : WNOHANG);
@@ -1623,58 +1564,6 @@ void reap_child_process(pid_t pid, std::chrono::steady_clock::time_point deadlin
     out.exit_code = WEXITSTATUS(wstatus);
     out.exited_ok = (out.exit_code == 0);
   }
-}
-
-[[nodiscard]] Result<ExecResult> exec_capture(const std::string &bin_path, const std::vector<std::string> &args,
-                                              int timeout_ms) {
-  if (!is_safe_abs_path(bin_path)) {
-    return std::unexpected(
-        Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "preflight binary path is invalid"});
-  }
-  struct stat bin_st{};
-  if (::lstat(bin_path.c_str(), &bin_st) != 0 || !S_ISREG(bin_st.st_mode)) {
-    return std::unexpected(
-        Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "preflight binary is not a regular file"});
-  }
-  std::array<int, 2> pipe_fds{-1, -1};
-  if (::pipe2(pipe_fds.data(), O_CLOEXEC | O_NONBLOCK) != 0) {
-    return std::unexpected(
-        Error{.code = ErrorCode::IoError, .sys_errno = errno, .message = "pipe2 failed for preflight check"});
-  }
-  UniqueFd read_fd(pipe_fds[0]);
-  UniqueFd write_fd(pipe_fds[1]);
-
-  std::vector<char *> argv;
-  argv.reserve(args.size() + 2U);
-  argv.push_back(const_cast<char *>(bin_path.c_str()));
-  for (const std::string &a : args) {
-    argv.push_back(const_cast<char *>(a.c_str()));
-  }
-  argv.push_back(nullptr);
-
-  const pid_t pid = ::fork();
-  if (pid < 0) {
-    return std::unexpected(
-        Error{.code = ErrorCode::IoError, .sys_errno = errno, .message = "fork failed for preflight check"});
-  }
-  if (pid == 0) {
-    setup_child_stdio_and_exec(read_fd.fd, write_fd.fd, bin_path, argv.data());
-  }
-
-  write_fd.reset();
-  ExecResult out{};
-  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
-  drain_child_stdout(read_fd, pid, deadline, out);
-  reap_child_process(pid, deadline, out);
-  return out;
-}
-
-[[nodiscard]] std::optional<std::string> read_small_text_file(const std::string &path, std::size_t max_bytes = 4096U) {
-  auto res = read_file_to_string(path, max_bytes);
-  if (!res) {
-    return std::nullopt;
-  }
-  return std::string(trim_ascii(*res));
 }
 
 } // namespace NXDROP_TU
@@ -1985,7 +1874,7 @@ Result<std::string> compute_sha256_hex(std::string_view data) {
   std::string out;
   out.reserve(64U);
   for (std::size_t i = 0; i < 32U; ++i) {
-    const unsigned char b = digest[i];
+    const unsigned int b = digest[i];
     out.push_back(kHex[(b >> 4U) & 0x0FU]);
     out.push_back(kHex[b & 0x0FU]);
   }
@@ -2154,7 +2043,7 @@ namespace {
 
   if (!bin_dir.empty()) {
     is_managed_dir = true;
-    if (!NXDROP_TU::is_safe_abs_path(bin_dir)) {
+    if (!is_safe_abs_path(bin_dir)) {
       path_error = "NXDROP_UPDATE_BIN_DIR must be a clean absolute path";
       return false;
     }
@@ -2179,8 +2068,7 @@ namespace {
   }
 
   is_managed_dir = false;
-  const std::string exe_path =
-      exe_path_override.has_value() ? std::string(*exe_path_override) : NXDROP_TU::read_self_exe_path();
+  const std::string exe_path = exe_path_override.has_value() ? std::string(*exe_path_override) : read_self_exe_path();
   if (exe_path.empty() || exe_path.ends_with(" (deleted)")) {
     path_error = "running binary path is unavailable or deleted";
     return false;
@@ -2246,25 +2134,301 @@ UpdateInstallTarget resolve_install_target(bool allow_self_update, std::string_v
   return out;
 }
 
+bool is_dir_writable_and_exec(std::string_view dir, std::string &reason_out) {
+  return NXDROP_TU::is_dir_writable_and_exec(std::filesystem::path(dir), reason_out);
+}
+
+bool is_safe_abs_path(std::string_view path) noexcept {
+  if (path.empty() || path.front() != '/') {
+    return false;
+  }
+  for (const unsigned char c : path) {
+    if (c < 0x20U || c == 0x7FU) {
+      return false;
+    }
+  }
+  std::size_t pos = 0;
+  for (;;) {
+    const std::size_t slash = path.find('/', pos);
+    const std::string_view seg = (slash == std::string_view::npos) ? path.substr(pos) : path.substr(pos, slash - pos);
+    if (seg == "..") {
+      return false;
+    }
+    if (slash == std::string_view::npos) {
+      return true;
+    }
+    pos = slash + 1U;
+  }
+}
+
+std::string read_self_exe_path() {
+  std::array<char, 4096> buf{};
+  const ssize_t n = ::readlink("/proc/self/exe", buf.data(), buf.size() - 1U);
+  if (n <= 0) {
+    return {};
+  }
+  buf[static_cast<std::size_t>(n)] = '\0';
+  return {buf.data(), static_cast<std::size_t>(n)};
+}
+
+void fsync_parent_dir(std::string_view path) noexcept {
+  const std::filesystem::path parent = std::filesystem::path(path).parent_path();
+  const std::string parent_str = parent.empty() ? std::string(".") : parent.string();
+  const NXDROP_TU::UniqueFd dir_fd(::open(parent_str.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+  if (dir_fd.fd >= 0) {
+    (void)::fsync(dir_fd.fd);
+  }
+}
+
+std::string make_unique_tmp_path(const std::string &base, std::string_view tag) {
+  const std::uint64_t seq = NXDROP_TU::g_update_tmp_seq.fetch_add(1, std::memory_order_relaxed);
+  return std::format("{}.{}.{}.{}", base, tag, ::getpid(), seq);
+}
+
+Status copy_file_atomic(const std::string &src_path, const std::string &dst_path, std::uint32_t mode) {
+  if (!is_safe_abs_path(src_path) || !is_safe_abs_path(dst_path) || src_path.contains("..") ||
+      dst_path.contains("..")) {
+    return std::unexpected(
+        Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "binary copy path is invalid"});
+  }
+  std::error_code ec;
+  const std::filesystem::file_status src_st = std::filesystem::symlink_status(src_path, ec);
+  if (ec || !std::filesystem::is_regular_file(src_st)) {
+    return std::unexpected(Error{.code = ErrorCode::IoError,
+                                 .sys_errno = ec ? ec.value() : ELOOP,
+                                 .message = "source binary is missing or not a regular file"});
+  }
+  const std::filesystem::path canon_src = std::filesystem::canonical(src_path, ec);
+  if (ec || canon_src.empty() || !is_safe_abs_path(canon_src.string())) {
+    return std::unexpected(
+        Error{.code = ErrorCode::IoError, .sys_errno = ec.value(), .message = "failed to resolve source binary"});
+  }
+  const std::string resolved_src = canon_src.string();
+  const NXDROP_TU::UniqueFd src(::open(resolved_src.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
+  if (src.fd < 0) {
+    return std::unexpected(
+        Error{.code = ErrorCode::IoError, .sys_errno = errno, .message = "failed to open source binary for backup"});
+  }
+  const std::string tmp_path = make_unique_tmp_path(dst_path, "tmp");
+  NXDROP_TU::UniqueFd dst(::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, static_cast<mode_t>(mode)));
+  if (dst.fd < 0) {
+    return std::unexpected(
+        Error{.code = ErrorCode::IoError, .sys_errno = errno, .message = "failed to create temp backup binary"});
+  }
+  std::array<char, 65536> buf{};
+  for (;;) {
+    const ssize_t n = ::read(src.fd, buf.data(), buf.size());
+    if (n < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      const int err = errno;
+      dst.reset();
+      (void)::unlink(tmp_path.c_str());
+      return std::unexpected(
+          Error{.code = ErrorCode::IoError, .sys_errno = err, .message = "failed reading current binary for backup"});
+    }
+    if (n == 0) {
+      break;
+    }
+    std::size_t off = 0;
+    const auto count = static_cast<std::size_t>(n);
+    while (off < count) {
+      const ssize_t w = ::write(dst.fd, buf.data() + off, count - off);
+      if (w < 0) {
+        if (errno == EINTR) {
+          continue;
+        }
+        const int err = errno;
+        dst.reset();
+        (void)::unlink(tmp_path.c_str());
+        return std::unexpected(
+            Error{.code = ErrorCode::IoError, .sys_errno = err, .message = "failed writing backup binary"});
+      }
+      off += static_cast<std::size_t>(w);
+    }
+  }
+  if (::fchmod(dst.fd, static_cast<mode_t>(mode)) != 0 || ::fsync(dst.fd) != 0) {
+    const int err = errno;
+    dst.reset();
+    (void)::unlink(tmp_path.c_str());
+    return std::unexpected(
+        Error{.code = ErrorCode::IoError, .sys_errno = err, .message = "failed syncing backup binary"});
+  }
+  dst.reset();
+  if (::rename(tmp_path.c_str(), dst_path.c_str()) != 0) {
+    const int err = errno;
+    (void)::unlink(tmp_path.c_str());
+    return std::unexpected(
+        Error{.code = ErrorCode::IoError, .sys_errno = err, .message = "failed renaming backup binary"});
+  }
+  return {};
+}
+
+Result<ExecResult> exec_capture(const std::string &bin_path, const std::vector<std::string> &args, int timeout_ms) {
+  if (!is_safe_abs_path(bin_path) || bin_path.contains("..")) {
+    return std::unexpected(
+        Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "preflight binary path is invalid"});
+  }
+  std::error_code ec;
+  const std::filesystem::file_status bin_fs = std::filesystem::symlink_status(bin_path, ec);
+  if (ec || !std::filesystem::is_regular_file(bin_fs)) {
+    return std::unexpected(
+        Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "preflight binary is not a regular file"});
+  }
+  const std::filesystem::path canon_bin = std::filesystem::canonical(bin_path, ec);
+  if (ec || canon_bin.empty() || !is_safe_abs_path(canon_bin.string())) {
+    return std::unexpected(
+        Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "failed to resolve preflight binary"});
+  }
+  const std::string resolved_bin = canon_bin.string();
+  NXDROP_TU::UniqueFd bin_fd(::open(resolved_bin.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
+  if (bin_fd.fd < 0) {
+    return std::unexpected(
+        Error{.code = ErrorCode::InvalidArgument, .sys_errno = errno, .message = "failed to open preflight binary"});
+  }
+  struct stat bin_st{};
+  if (::fstat(bin_fd.fd, &bin_st) != 0 || !S_ISREG(bin_st.st_mode)) {
+    return std::unexpected(
+        Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "preflight binary is not a regular file"});
+  }
+  if (bin_fd.fd < 3) {
+    const int moved = ::fcntl(bin_fd.fd, F_DUPFD_CLOEXEC, 3);
+    if (moved < 0) {
+      return std::unexpected(
+          Error{.code = ErrorCode::IoError, .sys_errno = errno, .message = "failed to relocate preflight binary fd"});
+    }
+    bin_fd = NXDROP_TU::UniqueFd(moved);
+  }
+  std::array<int, 2> pipe_fds{-1, -1};
+  if (::pipe2(pipe_fds.data(), O_CLOEXEC | O_NONBLOCK) != 0) {
+    return std::unexpected(
+        Error{.code = ErrorCode::IoError, .sys_errno = errno, .message = "pipe2 failed for preflight check"});
+  }
+  NXDROP_TU::UniqueFd read_fd(pipe_fds[0]);
+  NXDROP_TU::UniqueFd write_fd(pipe_fds[1]);
+
+  std::string argv0 = "nxdrop";
+  std::vector<char *> argv;
+  argv.reserve(args.size() + 2U);
+  argv.push_back(argv0.data());
+  for (const std::string &a : args) {
+    argv.push_back(const_cast<char *>(a.c_str()));
+  }
+  argv.push_back(nullptr);
+
+  const pid_t pid = ::fork();
+  if (pid < 0) {
+    return std::unexpected(
+        Error{.code = ErrorCode::IoError, .sys_errno = errno, .message = "fork failed for preflight check"});
+  }
+  if (pid == 0) {
+    NXDROP_TU::setup_child_stdio_and_exec(read_fd.fd, write_fd.fd, bin_fd.fd, argv.data());
+  }
+
+  bin_fd.reset();
+  write_fd.reset();
+  ExecResult out{};
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+  NXDROP_TU::drain_child_stdout(read_fd, pid, deadline, out);
+  NXDROP_TU::reap_child_process(pid, deadline, out);
+  return out;
+}
+
+Status run_preflight(const std::string &binary_path, const std::string &config_path,
+                     const std::optional<SemVer> &expected_version, std::optional<SemVer> *out_detected_version) {
+  const auto ver_res = exec_capture(binary_path, {"--version"}, NXDROP_TU::kPreflightTimeoutMs);
+  if (!ver_res) {
+    return std::unexpected(ver_res.error());
+  }
+  if (ver_res->timed_out) {
+    return std::unexpected(
+        Error{.code = ErrorCode::IoError, .sys_errno = ETIMEDOUT, .message = "candidate binary --version timed out"});
+  }
+  if (!ver_res->exited_ok) {
+    return std::unexpected(
+        Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "candidate binary --version failed"});
+  }
+  const std::string_view trimmed = NXDROP_TU::trim_ascii(ver_res->output);
+  if (!trimmed.starts_with("nxdrop ")) {
+    return std::unexpected(Error{
+        .code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "candidate binary returned unexpected version"});
+  }
+  const std::string_view ver_sv = trimmed.substr(7U);
+  const auto parsed = parse_semver(ver_sv);
+  if (!parsed.has_value()) {
+    return std::unexpected(
+        Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "candidate binary version is invalid"});
+  }
+  if (expected_version.has_value()) {
+    if (trimmed != ("nxdrop " + format_semver(*expected_version))) {
+      return std::unexpected(Error{.code = ErrorCode::InvalidArgument,
+                                   .sys_errno = 0,
+                                   .message = "candidate binary version does not match release"});
+    }
+  }
+  if (out_detected_version != nullptr) {
+    *out_detected_version = *parsed;
+  }
+
+  if (!config_path.empty()) {
+    const auto cfg_res =
+        exec_capture(binary_path, {"--config", config_path, "--validate-config"}, NXDROP_TU::kPreflightTimeoutMs);
+    if (!cfg_res) {
+      return std::unexpected(cfg_res.error());
+    }
+    if (cfg_res->timed_out) {
+      return std::unexpected(Error{
+          .code = ErrorCode::IoError, .sys_errno = ETIMEDOUT, .message = "candidate config validation timed out"});
+    }
+    if (!cfg_res->exited_ok) {
+      return std::unexpected(Error{
+          .code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "candidate binary rejected current config"});
+    }
+  }
+  return {};
+}
+
+std::optional<std::string> read_small_text_file(const std::string &path, std::size_t max_bytes) {
+  auto res = read_file_to_string(path, max_bytes);
+  if (!res) {
+    return std::nullopt;
+  }
+  return std::string(NXDROP_TU::trim_ascii(*res));
+}
+
 } // namespace update_detail
 
 // --- SelfUpdater ---
 
 SelfUpdater::SelfUpdater(UpdatesConfig initial_cfg, std::string config_path, RestartCallback on_request_restart,
-                         SelfUpdateTestHooks test_hooks)
+                         SelfUpdateTestHooks test_hooks, SupervisorClient *supervisor)
     : cfg_(initial_cfg), config_path_(test_hooks.config_path_override.has_value() ? *test_hooks.config_path_override
                                                                                   : std::move(config_path)),
       current_version_str_(test_hooks.current_version_override.has_value() ? *test_hooks.current_version_override
                                                                            : std::string(kVersion)),
       current_semver_(parse_semver(current_version_str_)),
       target_(test_hooks.target_override.has_value() ? *test_hooks.target_override : std::string(kSelfUpdateTarget)),
-      on_request_restart_(std::move(on_request_restart)), test_hooks_(std::move(test_hooks)) {
+      on_request_restart_(std::move(on_request_restart)), test_hooks_(std::move(test_hooks)), supervisor_(supervisor) {
+  // Query supervisor boot info outside mu_ unconditionally so rollback metadata,
+  // staging_dir_, and update_bin_dir_ are populated even when self-update is disabled.
+  if (supervisor_ != nullptr) {
+    const auto boot = supervisor_->query_boot_info();
+    if (boot) {
+      boot_info_loaded_ = true;
+      update_bin_dir_ = boot->update_bin_dir;
+      staging_dir_ = boot->staging_dir;
+      rollback_available_ = boot->rollback_available;
+      rollback_version_ = boot->rollback_version;
+      last_rollback_reason_ = boot->last_rollback_reason;
+      boot_apply_disabled_reason_ = boot->apply_disabled_reason;
+    } else {
+      boot_info_loaded_ = false;
+      boot_info_error_ = std::string(boot.error().message);
+    }
+  }
   const std::scoped_lock lock(mu_);
   refresh_install_state_locked();
-  if (!install_target_.pending_marker_path.empty()) {
-    struct stat st{};
-    pending_marker_on_boot_ = (::stat(install_target_.pending_marker_path.c_str(), &st) == 0 && S_ISREG(st.st_mode));
-  }
 }
 
 SelfUpdater::~SelfUpdater() { stop(); }
@@ -2282,57 +2446,68 @@ void SelfUpdater::apply_config(const UpdatesConfig &cfg) {
 }
 
 void SelfUpdater::refresh_install_state_locked() {
-  const std::optional<std::string_view> bin_dir_ov =
-      test_hooks_.bin_dir_override.has_value() ? std::optional<std::string_view>(*test_hooks_.bin_dir_override)
-                                               : std::nullopt;
-  const std::optional<std::string_view> exe_path_ov =
-      test_hooks_.exe_path_override.has_value() ? std::optional<std::string_view>(*test_hooks_.exe_path_override)
-                                                : std::nullopt;
-  install_target_ = update_detail::resolve_install_target(cfg_.allow_self_update, target_,
-                                                          test_hooks_.disable_env_override, bin_dir_ov, exe_path_ov);
-
-  if (!install_target_.rollback_reason_path.empty()) {
-    if (const auto reason = NXDROP_TU::read_small_text_file(install_target_.rollback_reason_path);
-        reason.has_value() && !reason->empty()) {
-      last_rollback_reason_ = *reason;
-    }
+  install_target_ = UpdateInstallTarget{};
+  if (supervisor_ != nullptr && boot_info_loaded_) {
+    const std::filesystem::path bin_dir(update_bin_dir_);
+    install_target_.bin_dir = update_bin_dir_;
+    install_target_.target_path = (bin_dir / "nxdrop").string();
+    install_target_.prev_path = (bin_dir / "nxdrop.prev").string();
+    install_target_.pending_marker_path = (bin_dir / "pending_update").string();
+    install_target_.rollback_reason_path = (bin_dir / "last_rollback_reason").string();
   }
 
-  rollback_available_ = false;
-  rollback_version_.clear();
-  if (install_target_.mode != InstallMode::CheckOnly && !install_target_.prev_path.empty()) {
-    struct stat st{};
-    if (::stat(install_target_.prev_path.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
-      rollback_available_ = true;
-      if (const auto exec_res = NXDROP_TU::exec_capture(install_target_.prev_path, {"--version"}, 5000);
-          exec_res && exec_res->exited_ok) {
-        const std::string_view trimmed = NXDROP_TU::trim_ascii(exec_res->output);
-        if (trimmed.starts_with("nxdrop ")) {
-          const std::string_view ver_sv = trimmed.substr(7U);
-          if (const auto parsed = parse_semver(ver_sv); parsed.has_value()) {
-            rollback_version_ = format_semver(*parsed);
-          }
-        }
-      }
-    }
+  if (target_.empty()) {
+    install_target_.mode = InstallMode::CheckOnly;
+    install_target_.disabled_reason = "self-updates are not built for this platform";
+    return;
   }
+
+  bool disabled_by_env = false;
+  if (test_hooks_.disable_env_override.has_value()) {
+    disabled_by_env = *test_hooks_.disable_env_override;
+  } else {
+    const char *env_disable = std::getenv("NXDROP_DISABLE_SELF_UPDATE"); // NOLINT(concurrency-mt-unsafe)
+    disabled_by_env = (env_disable != nullptr && std::string_view(env_disable) == "1");
+  }
+  if (disabled_by_env) {
+    install_target_.mode = InstallMode::CheckOnly;
+    install_target_.disabled_reason = "disabled by NXDROP_DISABLE_SELF_UPDATE=1";
+    return;
+  }
+  if (!cfg_.allow_self_update) {
+    install_target_.mode = InstallMode::CheckOnly;
+    install_target_.disabled_reason = "disabled by updates.allow_self_update = false";
+    return;
+  }
+  if (supervisor_ == nullptr) {
+    install_target_.mode = InstallMode::CheckOnly;
+    install_target_.disabled_reason = "start with --supervise to enable self-updates";
+    return;
+  }
+  if (!boot_info_loaded_) {
+    install_target_.mode = InstallMode::CheckOnly;
+    install_target_.disabled_reason = boot_info_error_.empty() ? "supervisor boot info unavailable" : boot_info_error_;
+    return;
+  }
+  if (!boot_apply_disabled_reason_.empty()) {
+    install_target_.mode = InstallMode::CheckOnly;
+    install_target_.disabled_reason = boot_apply_disabled_reason_;
+    return;
+  }
+  install_target_.mode = InstallMode::ManagedDir;
 }
 
 void SelfUpdater::mark_startup_healthy() {
-  std::string pending_path;
+  const SupervisorClient *sup = nullptr;
   {
     const std::scoped_lock lock(mu_);
-    if (!pending_marker_on_boot_ || committed_update_) {
+    if (healthy_marked_ || committed_update_ || supervisor_ == nullptr) {
       return;
     }
-    pending_marker_on_boot_ = false;
-    pending_path = install_target_.pending_marker_path;
+    healthy_marked_ = true;
+    sup = supervisor_;
   }
-  if (!pending_path.empty()) {
-    if (::unlink(pending_path.c_str()) == 0) {
-      NXDROP_TU::fsync_parent_dir(pending_path);
-    }
-  }
+  [[maybe_unused]] const auto healthy_st = sup->mark_healthy();
 }
 
 void SelfUpdater::join_worker_if_finished_locked() {
@@ -2395,6 +2570,21 @@ UpdateStatusSnapshot SelfUpdater::status() const {
   return snap;
 }
 
+std::string SelfUpdater::staging_dir() const {
+  const std::scoped_lock lock(mu_);
+  return staging_dir_;
+}
+
+std::string SelfUpdater::update_bin_dir() const {
+  const std::scoped_lock lock(mu_);
+  return update_bin_dir_;
+}
+
+std::string SelfUpdater::rollback_reason_path() const {
+  const std::scoped_lock lock(mu_);
+  return install_target_.rollback_reason_path;
+}
+
 Result<std::string> SelfUpdater::fetch_url(std::string_view url, std::size_t max_bytes,
                                            std::string_view accept_header) const {
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(NXDROP_TU::kHttpTimeoutMs);
@@ -2438,61 +2628,6 @@ Result<std::string> SelfUpdater::fetch_url(std::string_view url, std::size_t max
   }
   return std::unexpected(
       Error{.code = ErrorCode::IoError, .sys_errno = 0, .message = "too many HTTP redirects during update fetch"});
-}
-
-Status SelfUpdater::run_preflight(const std::string &binary_path, const std::string &config_path,
-                                  const std::optional<SemVer> &expected_version,
-                                  std::optional<SemVer> *out_detected_version) {
-  const auto ver_res = NXDROP_TU::exec_capture(binary_path, {"--version"}, NXDROP_TU::kPreflightTimeoutMs);
-  if (!ver_res) {
-    return std::unexpected(ver_res.error());
-  }
-  if (ver_res->timed_out) {
-    return std::unexpected(
-        Error{.code = ErrorCode::IoError, .sys_errno = ETIMEDOUT, .message = "candidate binary --version timed out"});
-  }
-  if (!ver_res->exited_ok) {
-    return std::unexpected(
-        Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "candidate binary --version failed"});
-  }
-  const std::string_view trimmed = NXDROP_TU::trim_ascii(ver_res->output);
-  if (!trimmed.starts_with("nxdrop ")) {
-    return std::unexpected(Error{
-        .code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "candidate binary returned unexpected version"});
-  }
-  const std::string_view ver_sv = trimmed.substr(7U);
-  const auto parsed = parse_semver(ver_sv);
-  if (!parsed.has_value()) {
-    return std::unexpected(
-        Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "candidate binary version is invalid"});
-  }
-  if (expected_version.has_value()) {
-    if (trimmed != ("nxdrop " + format_semver(*expected_version))) {
-      return std::unexpected(Error{.code = ErrorCode::InvalidArgument,
-                                   .sys_errno = 0,
-                                   .message = "candidate binary version does not match release"});
-    }
-  }
-  if (out_detected_version != nullptr) {
-    *out_detected_version = *parsed;
-  }
-
-  if (!config_path.empty()) {
-    const auto cfg_res = NXDROP_TU::exec_capture(binary_path, {"--config", config_path, "--validate-config"},
-                                                 NXDROP_TU::kPreflightTimeoutMs);
-    if (!cfg_res) {
-      return std::unexpected(cfg_res.error());
-    }
-    if (cfg_res->timed_out) {
-      return std::unexpected(Error{
-          .code = ErrorCode::IoError, .sys_errno = ETIMEDOUT, .message = "candidate config validation timed out"});
-    }
-    if (!cfg_res->exited_ok) {
-      return std::unexpected(Error{
-          .code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "candidate binary rejected current config"});
-    }
-  }
-  return {};
 }
 
 Result<UpdateStatusSnapshot> SelfUpdater::check_for_updates() {
@@ -2566,8 +2701,8 @@ UpdateActionResult SelfUpdater::apply_async() {
   std::string archive_filename;
   std::string pkg_name;
   SemVer expected_version{};
-  UpdateInstallTarget install_target;
-  std::string config_path;
+  std::string staging_dir;
+  std::string target_path;
 
   {
     const std::scoped_lock lock(mu_);
@@ -2580,7 +2715,7 @@ UpdateActionResult SelfUpdater::apply_async() {
       };
     }
     refresh_install_state_locked();
-    if (install_target_.mode == InstallMode::CheckOnly) {
+    if (install_target_.mode == InstallMode::CheckOnly || supervisor_ == nullptr) {
       return UpdateActionResult{
           .outcome = UpdateActionResult::Outcome::Rejected,
           .error = install_target_.disabled_reason.empty() ? "self-update apply is disabled"
@@ -2619,8 +2754,8 @@ UpdateActionResult SelfUpdater::apply_async() {
     archive_url = archive_asset->download_url;
     sums_url = sums_asset->download_url;
     expected_version = latest_release_->version;
-    install_target = install_target_;
-    config_path = config_path_;
+    staging_dir = staging_dir_;
+    target_path = install_target_.target_path;
     busy_ = true;
     worker_done_ = false;
     state_ = UpdateState::Downloading;
@@ -2629,8 +2764,8 @@ UpdateActionResult SelfUpdater::apply_async() {
 
     worker_thread_ = std::thread(
         [this, a_url = std::move(archive_url), s_url = std::move(sums_url), a_file = std::move(archive_filename),
-         p_name = std::move(pkg_name), exp_ver = std::move(expected_version), inst = std::move(install_target),
-         cfg_p = std::move(config_path)] { run_apply_worker(a_url, s_url, a_file, p_name, exp_ver, inst, cfg_p); });
+         p_name = std::move(pkg_name), exp_ver = std::move(expected_version), stg = std::move(staging_dir),
+         tgt = std::move(target_path)] { run_apply_worker(a_url, s_url, a_file, p_name, exp_ver, stg, tgt); });
   }
 
   return UpdateActionResult{
@@ -2642,8 +2777,8 @@ UpdateActionResult SelfUpdater::apply_async() {
 
 void SelfUpdater::run_apply_worker(const std::string &archive_url, const std::string &sums_url,
                                    const std::string &archive_filename, const std::string &pkg_name,
-                                   const SemVer &expected_version, const UpdateInstallTarget &install_target,
-                                   const std::string &config_path) {
+                                   const SemVer &expected_version, const std::string &staging_dir,
+                                   const std::string &target_path) {
   auto sums_res = fetch_url(sums_url, kMaxSha256SumsBytes, "*/*");
   if (!sums_res) {
     const std::scoped_lock lock(mu_);
@@ -2689,23 +2824,12 @@ void SelfUpdater::run_apply_worker(const std::string &archive_url, const std::st
     return;
   }
 
-  const std::string staged_path = NXDROP_TU::make_unique_tmp_path(install_target.target_path, "staged");
-  if (const auto wr = write_file_atomic(staged_path, *bin_res, 0755U); !wr) {
+  const std::uint64_t seq = NXDROP_TU::g_update_tmp_seq.fetch_add(1, std::memory_order_relaxed);
+  const std::string staged_filename = std::format("nxdrop.{}.{}", ::getpid(), seq);
+  const std::string staged_path = (std::filesystem::path(staging_dir) / staged_filename).string();
+  if (const auto wr = write_file_atomic(staged_path, *bin_res, 0600U); !wr) {
     const std::scoped_lock lock(mu_);
     set_error_locked(std::string(wr.error().message));
-    return;
-  }
-
-  {
-    const std::scoped_lock lock(mu_);
-    state_ = UpdateState::Preflight;
-    stage_message_ = "Running pre-flight checks on new binary...";
-  }
-
-  if (const auto pf = run_preflight(staged_path, config_path, expected_version, nullptr); !pf) {
-    (void)::unlink(staged_path.c_str());
-    const std::scoped_lock lock(mu_);
-    set_error_locked(std::string(pf.error().message));
     return;
   }
 
@@ -2720,42 +2844,20 @@ void SelfUpdater::run_apply_worker(const std::string &archive_url, const std::st
     return;
   }
 
-  // Back up the currently running binary so rollback restores the exact prior build.
-  std::string backup_src;
-  struct stat target_st{};
-  if (::stat(install_target.target_path.c_str(), &target_st) == 0 && S_ISREG(target_st.st_mode)) {
-    backup_src = install_target.target_path;
-  } else if (test_hooks_.exe_path_override.has_value()) {
-    backup_src = *test_hooks_.exe_path_override;
-  } else {
-    backup_src = NXDROP_TU::read_self_exe_path();
-  }
-  if (!backup_src.empty() && !backup_src.ends_with(" (deleted)")) {
-    if (const auto bk = NXDROP_TU::copy_file_atomic(backup_src, install_target.prev_path, 0755U); !bk) {
-      (void)::unlink(staged_path.c_str());
-      const std::scoped_lock lock(mu_);
-      set_error_locked(std::string(bk.error().message));
-      return;
-    }
+  {
+    const std::scoped_lock lock(mu_);
+    state_ = UpdateState::Preflight;
+    stage_message_ = "Running pre-flight checks on new binary...";
   }
 
-  const std::string marker_body = std::format("{} -> {}\n", current_version_str_, format_semver(expected_version));
-  if (const auto mk = write_file_atomic(install_target.pending_marker_path, marker_body, 0644U); !mk) {
+  std::string apply_err;
+  if (const auto apply_st = supervisor_->request_apply(staged_filename, format_semver(expected_version), &apply_err);
+      !apply_st) {
     (void)::unlink(staged_path.c_str());
     const std::scoped_lock lock(mu_);
-    set_error_locked(std::string(mk.error().message));
+    set_error_locked(apply_err.empty() ? std::string(apply_st.error().message) : std::move(apply_err));
     return;
   }
-
-  if (::rename(staged_path.c_str(), install_target.target_path.c_str()) != 0) {
-    const int err = errno;
-    (void)::unlink(staged_path.c_str());
-    (void)::unlink(install_target.pending_marker_path.c_str());
-    const std::scoped_lock lock(mu_);
-    set_error_locked(std::format("failed to atomically replace binary: errno {}", err));
-    return;
-  }
-  NXDROP_TU::fsync_parent_dir(install_target.target_path);
 
   RestartCallback restart_cb;
   {
@@ -2771,13 +2873,12 @@ void SelfUpdater::run_apply_worker(const std::string &archive_url, const std::st
     restart_cb = on_request_restart_;
   }
   if (restart_cb && !is_stop_requested()) {
-    restart_cb(install_target.target_path);
+    restart_cb(target_path);
   }
 }
 
 UpdateActionResult SelfUpdater::rollback_async() {
-  UpdateInstallTarget install_target;
-  std::string config_path;
+  std::string target_path;
   {
     const std::scoped_lock lock(mu_);
     join_worker_if_finished_locked();
@@ -2789,7 +2890,7 @@ UpdateActionResult SelfUpdater::rollback_async() {
       };
     }
     refresh_install_state_locked();
-    if (install_target_.mode == InstallMode::CheckOnly) {
+    if (install_target_.mode == InstallMode::CheckOnly || supervisor_ == nullptr) {
       return UpdateActionResult{
           .outcome = UpdateActionResult::Outcome::Rejected,
           .error = install_target_.disabled_reason.empty() ? "self-update rollback is disabled"
@@ -2797,23 +2898,21 @@ UpdateActionResult SelfUpdater::rollback_async() {
           .snapshot = {},
       };
     }
-    if (!rollback_available_ || install_target_.prev_path.empty()) {
+    if (!rollback_available_) {
       return UpdateActionResult{
           .outcome = UpdateActionResult::Outcome::Rejected,
           .error = "no previous binary available for rollback",
           .snapshot = {},
       };
     }
-    install_target = install_target_;
-    config_path = config_path_;
+    target_path = install_target_.target_path;
     busy_ = true;
     worker_done_ = false;
     state_ = UpdateState::Preflight;
     stage_message_ = "Validating previous binary for rollback...";
     error_.clear();
 
-    worker_thread_ = std::thread(
-        [this, inst = std::move(install_target), cfg_p = std::move(config_path)] { run_rollback_worker(inst, cfg_p); });
+    worker_thread_ = std::thread([this, tgt = std::move(target_path)] { run_rollback_worker(tgt); });
   }
 
   return UpdateActionResult{
@@ -2823,21 +2922,7 @@ UpdateActionResult SelfUpdater::rollback_async() {
   };
 }
 
-void SelfUpdater::run_rollback_worker(const UpdateInstallTarget &install_target, const std::string &config_path) {
-  struct stat prev_st{};
-  if (::stat(install_target.prev_path.c_str(), &prev_st) != 0 || !S_ISREG(prev_st.st_mode)) {
-    const std::scoped_lock lock(mu_);
-    set_error_locked("previous binary is missing or not a regular file");
-    return;
-  }
-
-  std::optional<SemVer> prev_ver;
-  if (const auto pf = run_preflight(install_target.prev_path, config_path, std::nullopt, &prev_ver); !pf) {
-    const std::scoped_lock lock(mu_);
-    set_error_locked(std::string(pf.error().message));
-    return;
-  }
-
+void SelfUpdater::run_rollback_worker(const std::string &target_path) {
   if (is_stop_requested()) {
     const std::scoped_lock lock(mu_);
     state_ = UpdateState::Idle;
@@ -2848,43 +2933,12 @@ void SelfUpdater::run_rollback_worker(const UpdateInstallTarget &install_target,
     return;
   }
 
-  struct stat target_st{};
-  const bool target_exists = (::stat(install_target.target_path.c_str(), &target_st) == 0);
-  if (target_exists) {
-    const std::string target_staged = NXDROP_TU::make_unique_tmp_path(install_target.target_path, "rb_target");
-    const std::string prev_staged = NXDROP_TU::make_unique_tmp_path(install_target.prev_path, "rb_prev");
-    if (const auto cp_prev = NXDROP_TU::copy_file_atomic(install_target.target_path, prev_staged, 0755U); !cp_prev) {
-      const std::scoped_lock lock(mu_);
-      set_error_locked(std::string(cp_prev.error().message));
-      return;
-    }
-    if (const auto cp_tgt = NXDROP_TU::copy_file_atomic(install_target.prev_path, target_staged, 0755U); !cp_tgt) {
-      (void)::unlink(prev_staged.c_str());
-      const std::scoped_lock lock(mu_);
-      set_error_locked(std::string(cp_tgt.error().message));
-      return;
-    }
-    if (::rename(target_staged.c_str(), install_target.target_path.c_str()) != 0) {
-      const int err = errno;
-      (void)::unlink(target_staged.c_str());
-      (void)::unlink(prev_staged.c_str());
-      const std::scoped_lock lock(mu_);
-      set_error_locked(std::format("failed to atomically restore previous binary: errno {}", err));
-      return;
-    }
-    if (::rename(prev_staged.c_str(), install_target.prev_path.c_str()) != 0) {
-      (void)::unlink(prev_staged.c_str());
-    }
-  } else {
-    if (::rename(install_target.prev_path.c_str(), install_target.target_path.c_str()) != 0) {
-      const int err = errno;
-      const std::scoped_lock lock(mu_);
-      set_error_locked(std::format("failed to restore previous binary: errno {}", err));
-      return;
-    }
+  std::string rb_err;
+  if (const auto rb_st = supervisor_->request_rollback(&rb_err); !rb_st) {
+    const std::scoped_lock lock(mu_);
+    set_error_locked(rb_err.empty() ? std::string(rb_st.error().message) : std::move(rb_err));
+    return;
   }
-  (void)::unlink(install_target.pending_marker_path.c_str());
-  NXDROP_TU::fsync_parent_dir(install_target.target_path);
 
   RestartCallback restart_cb;
   {
@@ -2898,7 +2952,7 @@ void SelfUpdater::run_rollback_worker(const UpdateInstallTarget &install_target,
     restart_cb = on_request_restart_;
   }
   if (restart_cb && !is_stop_requested()) {
-    restart_cb(install_target.target_path);
+    restart_cb(target_path);
   }
 }
 

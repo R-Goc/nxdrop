@@ -80,12 +80,12 @@ listen = "0.0.0.0:8080"
 # tls_cert = "/etc/nxdrop/admin-cert.pem"
 # tls_key = "/etc/nxdrop/admin-key.pem"
 session_ttl_secs = 86400
-query_log_path = "/var/lib/nxdrop/queries.tsv"
+query_log_path = "/var/lib/nxdrop/data/queries.tsv"
 query_log_flush_secs = 60
 query_log_compress = true
 query_log_max_bytes = 0
 query_log_retention_days = 30
-stats_path = "/var/lib/nxdrop/stats.bin"
+stats_path = "/var/lib/nxdrop/data/stats.bin"
 
 [updates]
 allow_self_update = true

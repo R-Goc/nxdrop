@@ -5,6 +5,7 @@
 #include <atomic>
 #include <chrono>
 #include <common/BumpArena.hpp>
+#include <common/FileUtil.hpp>
 #include <config/Config.hpp>
 #include <cstdint>
 #include <cstring>
@@ -1415,4 +1416,223 @@ TEST_CASE("RuleEngine evaluates separated multi-star wildcards without backtrack
       check_single("*a*b*\n", "zzza111b222", "zzzb111a222");
     }
   }
+}
+
+TEST_CASE("is_path_within_directory enforces strict containment across missing segments and symlinks",
+          "[common][fileutil][security]") {
+  const auto root = std::filesystem::temp_directory_path() /
+                    std::format("nxdrop_containment_test_{}", static_cast<std::uint64_t>(::getpid()));
+  std::filesystem::remove_all(root);
+  const auto base = root / "lists";
+  const auto sibling = root / "lists2";
+  const auto outside = root / "outside";
+  std::filesystem::create_directories(base / "sub");
+  std::filesystem::create_directories(sibling);
+  std::filesystem::create_directories(outside);
+
+  const auto outside_file = outside / "secret.txt";
+  {
+    std::ofstream ofs(outside_file);
+    ofs << "secret\n";
+  }
+
+  const auto symlink_file = base / "escape_file.txt";
+  std::filesystem::create_symlink(outside_file, symlink_file);
+  const auto dangling_symlink = base / "escape_dangling.txt";
+  std::filesystem::create_symlink(outside / "missing_secret.txt", dangling_symlink);
+  const auto symlink_dir = base / "escape_dir";
+  std::filesystem::create_symlink(outside, symlink_dir);
+  const auto internal_symlink = base / "internal_link.txt";
+  std::filesystem::create_symlink(base / "sub" / "ok.txt", internal_symlink);
+
+  // Empty inputs fail with InvalidArgument.
+  const auto empty_cand = is_path_within_directory("", base.string());
+  REQUIRE_FALSE(empty_cand.has_value());
+  CHECK(empty_cand.error().code == ErrorCode::InvalidArgument);
+  const auto empty_base = is_path_within_directory((base / "a.txt").string(), "");
+  REQUIRE_FALSE(empty_base.has_value());
+  CHECK(empty_base.error().code == ErrorCode::InvalidArgument);
+
+  // Direct child and nested non-existent child are allowed.
+  const auto direct = is_path_within_directory((base / "a.txt").string(), base.string());
+  REQUIRE(direct.has_value());
+  CHECK(*direct);
+
+  const auto nested = is_path_within_directory((base / "new" / "deep" / "list.txt").string(), base.string());
+  REQUIRE(nested.has_value());
+  CHECK(*nested);
+
+  const auto norm_inside = is_path_within_directory((base / "sub" / ".." / "inside.txt").string(), base.string());
+  REQUIRE(norm_inside.has_value());
+  CHECK(*norm_inside);
+
+  const auto internal_link_res = is_path_within_directory(internal_symlink.string(), base.string());
+  REQUIRE(internal_link_res.has_value());
+  CHECK(*internal_link_res);
+
+  // Equal path (including trailing slash / dot) is rejected.
+  const auto equal = is_path_within_directory(base.string(), base.string());
+  REQUIRE(equal.has_value());
+  CHECK_FALSE(*equal);
+
+  const auto equal_dot = is_path_within_directory((base / ".").string(), base.string());
+  REQUIRE(equal_dot.has_value());
+  CHECK_FALSE(*equal_dot);
+
+  const auto equal_slash = is_path_within_directory(base.string() + "/", base.string());
+  REQUIRE(equal_slash.has_value());
+  CHECK_FALSE(*equal_slash);
+
+  // Sibling prefix directory does not match.
+  const auto sib_res = is_path_within_directory((sibling / "feed.txt").string(), base.string());
+  REQUIRE(sib_res.has_value());
+  CHECK_FALSE(*sib_res);
+
+  // Traversal via '..' is rejected.
+  const auto dotdot = is_path_within_directory((base / ".." / "outside" / "secret.txt").string(), base.string());
+  REQUIRE(dotdot.has_value());
+  CHECK_FALSE(*dotdot);
+
+  const auto dotdot_missing =
+      is_path_within_directory((base / "missing" / ".." / ".." / "outside.txt").string(), base.string());
+  REQUIRE_FALSE(dotdot_missing.has_value());
+  CHECK(dotdot_missing.error().code == ErrorCode::InvalidArgument);
+
+  // Symlink escapes (existing file, dangling file, directory symlink) are rejected.
+  const auto sym_file_res = is_path_within_directory(symlink_file.string(), base.string());
+  REQUIRE(sym_file_res.has_value());
+  CHECK_FALSE(*sym_file_res);
+
+  const auto sym_dangling_res = is_path_within_directory(dangling_symlink.string(), base.string());
+  REQUIRE(sym_dangling_res.has_value());
+  CHECK_FALSE(*sym_dangling_res);
+
+  const auto sym_dir_res = is_path_within_directory((symlink_dir / "new.txt").string(), base.string());
+  REQUIRE(sym_dir_res.has_value());
+  CHECK_FALSE(*sym_dir_res);
+
+  // Missing component followed by '..' exposing a symlink must still resolve the symlink and fail containment.
+  const auto missing_dotdot_sym =
+      is_path_within_directory((base / "missing" / ".." / "escape_dir" / "payload.txt").string(), base.string());
+  REQUIRE(missing_dotdot_sym.has_value());
+  CHECK_FALSE(*missing_dotdot_sym);
+
+  // An outside symlink pointing inside base_dir must be rejected so atomic rename cannot replace it outside base_dir.
+  const auto outside_link_to_inside = outside / "link_to_inside.txt";
+  std::filesystem::create_symlink(base / "sub" / "ok.txt", outside_link_to_inside);
+  const auto outside_link_res = is_path_within_directory(outside_link_to_inside.string(), base.string());
+  REQUIRE(outside_link_res.has_value());
+  CHECK_FALSE(*outside_link_res);
+
+  std::filesystem::remove_all(root);
+}
+
+TEST_CASE("RuleManager::add_filter_list rejects paths outside lists_dir and accepts contained paths",
+          "[rules][lists][security]") {
+  const auto root = std::filesystem::temp_directory_path() /
+                    std::format("nxdrop_add_list_contain_{}", static_cast<std::uint64_t>(::getpid()));
+  std::filesystem::remove_all(root);
+  const auto lists_dir = root / "lists";
+  const auto outside_dir = root / "outside";
+  std::filesystem::create_directories(lists_dir);
+  std::filesystem::create_directories(outside_dir);
+
+  const auto outside_file = outside_dir / "outside.txt";
+  {
+    std::ofstream ofs(outside_file);
+    ofs << "||outside.test^\n";
+  }
+  const auto valid_file = lists_dir / "allowed.txt";
+  {
+    std::ofstream ofs(valid_file);
+    ofs << "||contained.test^\n";
+  }
+  const auto symlink_escape = lists_dir / "escape.txt";
+  std::filesystem::create_symlink(outside_file, symlink_escape);
+  const auto symlink_escape_dir = lists_dir / "escape_dir";
+  std::filesystem::create_symlink(outside_dir, symlink_escape_dir);
+  const auto outside_link_to_inside = outside_dir / "outside_link.txt";
+  std::filesystem::create_symlink(valid_file, outside_link_to_inside);
+
+  RuleStore store;
+  RuleManager mgr({}, {}, lists_dir.string(), 0, &store, nullptr);
+  REQUIRE(mgr.reload().has_value());
+
+  const auto rel_escape = mgr.add_filter_list(FilterListConfig{
+      .name = "rel-escape",
+      .path = "../outside.txt",
+      .url = "",
+      .enabled = true,
+      .whitelist = false,
+      .clients = {},
+      .tags = {},
+  });
+  REQUIRE_FALSE(rel_escape.has_value());
+  CHECK(rel_escape.error().code == ErrorCode::InvalidArgument);
+  CHECK(rel_escape.error().message == "filter list path must be inside lists_dir");
+
+  const auto abs_escape = mgr.add_filter_list(FilterListConfig{
+      .name = "abs-escape",
+      .path = outside_file.string(),
+      .url = "",
+      .enabled = true,
+      .whitelist = false,
+      .clients = {},
+      .tags = {},
+  });
+  REQUIRE_FALSE(abs_escape.has_value());
+  CHECK(abs_escape.error().code == ErrorCode::InvalidArgument);
+  CHECK(abs_escape.error().message == "filter list path must be inside lists_dir");
+
+  const auto sym_escape = mgr.add_filter_list(FilterListConfig{
+      .name = "sym-escape",
+      .path = symlink_escape.string(),
+      .url = "",
+      .enabled = true,
+      .whitelist = false,
+      .clients = {},
+      .tags = {},
+  });
+  REQUIRE_FALSE(sym_escape.has_value());
+  CHECK(sym_escape.error().code == ErrorCode::InvalidArgument);
+  CHECK(sym_escape.error().message == "filter list path must be inside lists_dir");
+
+  const auto missing_dotdot_escape = mgr.add_filter_list(FilterListConfig{
+      .name = "missing-dotdot-escape",
+      .path = (lists_dir / "missing" / ".." / "escape_dir" / "payload.txt").string(),
+      .url = "",
+      .enabled = true,
+      .whitelist = false,
+      .clients = {},
+      .tags = {},
+  });
+  REQUIRE_FALSE(missing_dotdot_escape.has_value());
+  CHECK(missing_dotdot_escape.error().code == ErrorCode::InvalidArgument);
+
+  const auto outside_link_escape = mgr.add_filter_list(FilterListConfig{
+      .name = "outside-link-escape",
+      .path = outside_link_to_inside.string(),
+      .url = "",
+      .enabled = true,
+      .whitelist = false,
+      .clients = {},
+      .tags = {},
+  });
+  REQUIRE_FALSE(outside_link_escape.has_value());
+  CHECK(outside_link_escape.error().code == ErrorCode::InvalidArgument);
+
+  const auto ok = mgr.add_filter_list(FilterListConfig{
+      .name = "valid-contained",
+      .path = valid_file.string(),
+      .url = "",
+      .enabled = true,
+      .whitelist = false,
+      .clients = {},
+      .tags = {},
+  });
+  REQUIRE(ok.has_value());
+  CHECK(store.load()->match("contained.test").action == MatchAction::Block);
+  CHECK(store.load()->match("outside.test").action == MatchAction::Allow);
+
+  std::filesystem::remove_all(root);
 }

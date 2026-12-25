@@ -17,6 +17,8 @@ inline constexpr std::size_t kDefaultMaxFileBytes = std::size_t{64} * 1024U * 10
 
 [[nodiscard]] Status write_file_atomic(std::string_view path, std::string_view data, std::uint32_t mode = 0640U);
 
+[[nodiscard]] Result<bool> is_path_within_directory(std::string_view candidate_path, std::string_view base_dir);
+
 namespace detail {
 [[nodiscard]] std::uint64_t peek_atomic_write_seq() noexcept;
 } // namespace detail

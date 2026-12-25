@@ -115,6 +115,7 @@ public:
   DnsServer &operator=(DnsServer &&) = delete;
 
   [[nodiscard]] Status poll_once(int timeout_ms);
+  void ensure_async_workers_started();
   void run();
   void stop() noexcept;
 
@@ -233,6 +234,7 @@ private:
 
   std::mutex job_mu_;
   std::condition_variable job_cv_;
+  bool workers_started_{false};
   bool workers_stopping_{false};
   std::deque<PendingQueryJob> pending_jobs_;
 

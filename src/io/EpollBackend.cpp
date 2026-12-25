@@ -328,6 +328,12 @@ Status epoll_submit_read_batch(void *raw_ctx, std::span<const FileReadReq> reqs)
 
   {
     const std::scoped_lock lock(ctx->work_mu);
+    if (ctx->disk_workers.empty() && !ctx->stopping) {
+      ctx->disk_workers.reserve(kEpollDiskIoThreads);
+      for (std::uint32_t i = 0; i < kEpollDiskIoThreads; ++i) {
+        ctx->disk_workers.emplace_back(&EpollContext::worker_loop, ctx);
+      }
+    }
     ctx->work_batches.push_back(std::move(batch));
   }
   ctx->work_cv.notify_one();
@@ -747,11 +753,6 @@ Result<IoBackend> create_epoll_backend(const IoBackendConfig &config) {
   ctx->free_file_slots.resize(kIoBackendMaxFiles);
   for (std::uint32_t i = 0; i < kIoBackendMaxFiles; ++i) {
     ctx->free_file_slots[i] = kIoBackendMaxFiles - 1 - i;
-  }
-
-  ctx->disk_workers.reserve(kEpollDiskIoThreads);
-  for (std::uint32_t i = 0; i < kEpollDiskIoThreads; ++i) {
-    ctx->disk_workers.emplace_back(&EpollContext::worker_loop, ctx);
   }
 
   return IoBackend{

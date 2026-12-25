@@ -20,6 +20,8 @@
 
 namespace nxdrop {
 
+class SupervisorClient;
+
 inline constexpr std::string_view kUpdateRepoSlug = "R-Goc/nxdrop";
 inline constexpr std::string_view kDefaultReleasesApiUrl =
     "https://api.github.com/repos/R-Goc/nxdrop/releases?per_page=20";
@@ -197,6 +199,26 @@ resolve_install_target(bool allow_self_update, std::string_view target,
                        std::optional<std::string_view> bin_dir_override = std::nullopt,
                        std::optional<std::string_view> exe_path_override = std::nullopt);
 
+struct ExecResult {
+  bool exited_ok{false};
+  bool timed_out{false};
+  int exit_code{-1};
+  std::string output;
+};
+
+[[nodiscard]] bool is_safe_abs_path(std::string_view path) noexcept;
+[[nodiscard]] bool is_dir_writable_and_exec(std::string_view dir, std::string &reason_out);
+[[nodiscard]] std::string read_self_exe_path();
+void fsync_parent_dir(std::string_view path) noexcept;
+[[nodiscard]] std::string make_unique_tmp_path(const std::string &base, std::string_view tag);
+[[nodiscard]] Status copy_file_atomic(const std::string &src_path, const std::string &dst_path, std::uint32_t mode);
+[[nodiscard]] Result<ExecResult> exec_capture(const std::string &bin_path, const std::vector<std::string> &args,
+                                              int timeout_ms);
+[[nodiscard]] Status run_preflight(const std::string &binary_path, const std::string &config_path,
+                                   const std::optional<SemVer> &expected_version,
+                                   std::optional<SemVer> *out_detected_version);
+[[nodiscard]] std::optional<std::string> read_small_text_file(const std::string &path, std::size_t max_bytes = 4096U);
+
 } // namespace update_detail
 
 class SelfUpdater {
@@ -204,7 +226,7 @@ public:
   using RestartCallback = std::function<void(const std::string &exec_path)>;
 
   SelfUpdater(UpdatesConfig initial_cfg, std::string config_path, RestartCallback on_request_restart = {},
-              SelfUpdateTestHooks test_hooks = {});
+              SelfUpdateTestHooks test_hooks = {}, SupervisorClient *supervisor = nullptr);
   ~SelfUpdater();
 
   SelfUpdater(const SelfUpdater &) = delete;
@@ -217,6 +239,9 @@ public:
   void stop();
 
   [[nodiscard]] UpdateStatusSnapshot status() const;
+  [[nodiscard]] std::string staging_dir() const;
+  [[nodiscard]] std::string update_bin_dir() const;
+  [[nodiscard]] std::string rollback_reason_path() const;
   [[nodiscard]] Result<UpdateStatusSnapshot> check_for_updates();
   [[nodiscard]] UpdateActionResult apply_async();
   [[nodiscard]] UpdateActionResult rollback_async();
@@ -227,14 +252,10 @@ private:
   void set_error_locked(std::string message);
   void run_apply_worker(const std::string &archive_url, const std::string &sums_url,
                         const std::string &archive_filename, const std::string &pkg_name,
-                        const SemVer &expected_version, const UpdateInstallTarget &install_target,
-                        const std::string &config_path);
-  void run_rollback_worker(const UpdateInstallTarget &install_target, const std::string &config_path);
+                        const SemVer &expected_version, const std::string &staging_dir, const std::string &target_path);
+  void run_rollback_worker(const std::string &target_path);
   [[nodiscard]] Result<std::string> fetch_url(std::string_view url, std::size_t max_bytes,
                                               std::string_view accept_header) const;
-  [[nodiscard]] static Status run_preflight(const std::string &binary_path, const std::string &config_path,
-                                            const std::optional<SemVer> &expected_version,
-                                            std::optional<SemVer> *out_detected_version);
   [[nodiscard]] bool is_stop_requested() const noexcept { return stop_requested_.load(std::memory_order_acquire); }
 
   mutable std::mutex mu_;
@@ -244,6 +265,11 @@ private:
   std::optional<SemVer> current_semver_;
   std::string target_;
   UpdateInstallTarget install_target_{};
+  std::string staging_dir_;
+  std::string update_bin_dir_;
+  std::string boot_apply_disabled_reason_;
+  std::string boot_info_error_;
+  bool boot_info_loaded_{false};
   UpdateState state_{UpdateState::Idle};
   std::string stage_message_;
   std::string error_;
@@ -256,12 +282,13 @@ private:
   std::uint64_t config_generation_{0};
   bool busy_{false};
   bool worker_done_{false};
-  bool pending_marker_on_boot_{false};
+  bool healthy_marked_{false};
   bool committed_update_{false};
   std::atomic<bool> stop_requested_{false};
   std::thread worker_thread_;
   RestartCallback on_request_restart_{}; // NOLINT(readability-redundant-member-init)
   SelfUpdateTestHooks test_hooks_{};
+  SupervisorClient *supervisor_{nullptr};
 };
 
 class UpdateCheckScheduler {

@@ -19,6 +19,7 @@
 #include <string>
 #include <string_view>
 #include <unistd.h>
+#include <update/Supervisor.hpp>
 #include <vector>
 
 namespace {
@@ -51,11 +52,12 @@ void install_signal_handlers() noexcept {
 }
 
 void print_usage() {
-  std::println("Usage: nxdrop [--config <path>] [--init-config] [--validate-config] [--check-backend] "
+  std::println("Usage: nxdrop [--supervise] [--config <path>] [--init-config] [--validate-config] [--check-backend] "
                "[--hash-password [password]] [--version] [--help]");
 }
 
 struct CliOptions {
+  bool supervise{false};
   bool check_backend{false};
   bool init_config{false};
   bool validate_config{false};
@@ -70,7 +72,9 @@ struct CliOptions {
   CliOptions opts{};
   for (std::size_t i = 1; i < args.size(); ++i) {
     const std::string_view arg(args[i]);
-    if (arg == "--check-backend") {
+    if (arg == "--supervise") {
+      opts.supervise = true;
+    } else if (arg == "--check-backend") {
       opts.check_backend = true;
     } else if (arg == "--init-config") {
       opts.init_config = true;
@@ -287,6 +291,17 @@ int run(std::span<char *const> args) {
     std::println("nxdrop {}", nxdrop::kVersion);
     return 0;
   }
+  if (opts->supervise) {
+    nxdrop::SupervisorOptions sup_opts{};
+    sup_opts.config_path = opts->config_path;
+    for (std::size_t i = 1; i < args.size(); ++i) {
+      const std::string_view arg(args[i]);
+      if (arg != "--supervise") {
+        sup_opts.worker_args.emplace_back(arg);
+      }
+    }
+    return nxdrop::run_supervisor(sup_opts);
+  }
   if (opts->hash_password) {
     return run_hash_password(opts->hash_password_arg);
   }
@@ -317,30 +332,9 @@ int run(std::span<char *const> args) {
     if (const int rc = bootstrap_admin_password_from_env(*cfg_res, opts->config_path); rc != 0) {
       return rc;
     }
-    std::string restart_exec_path;
-    const int rc = nxdrop::run_daemon(*cfg_res, opts->config_path,
-                                      nxdrop::DaemonSignals{.stop_requested = &g_stop_requested,
-                                                            .reload_requested = &g_reload_requested,
-                                                            .restart_exec_path = &restart_exec_path});
-    if (rc == 0 && !restart_exec_path.empty()) {
-      std::vector<std::string> argv_storage;
-      argv_storage.reserve(args.size());
-      argv_storage.push_back(restart_exec_path);
-      for (std::size_t i = 1; i < args.size(); ++i) {
-        argv_storage.emplace_back(args[i]);
-      }
-      std::vector<char *> exec_argv;
-      exec_argv.reserve(argv_storage.size() + 1U);
-      for (std::string &arg : argv_storage) {
-        exec_argv.push_back(arg.data());
-      }
-      exec_argv.push_back(nullptr);
-      std::println("nxdrop: execv restarting into '{}'", restart_exec_path);
-      ::execv(restart_exec_path.c_str(), exec_argv.data());
-      std::println(stderr, "nxdrop: execv('{}') failed: errno {}", restart_exec_path, errno);
-      return 1;
-    }
-    return rc;
+    return nxdrop::run_daemon(
+        *cfg_res, opts->config_path,
+        nxdrop::DaemonSignals{.stop_requested = &g_stop_requested, .reload_requested = &g_reload_requested});
   }
   return probe_io_backend(false);
 }

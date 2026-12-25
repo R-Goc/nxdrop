@@ -1,0 +1,17 @@
+{
+  "bounding": [
+    "cap_net_bind_service"
+  ],
+  "effective": [
+    "cap_net_bind_service"
+  ],
+  "permitted": [
+    "cap_net_bind_service"
+  ],
+  "inheritable": [
+    "cap_net_bind_service"
+  ],
+  "ambient": [
+    "cap_net_bind_service"
+  ]
+}
