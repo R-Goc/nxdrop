@@ -109,7 +109,7 @@ RUN apk add --no-cache \
     setpriv && \
     addgroup -S nxdrop && \
     adduser -S -G nxdrop -H -D -h /var/lib/nxdrop nxdrop && \
-    mkdir -p /etc/nxdrop/lists /var/lib/nxdrop && \
+    mkdir -p /etc/nxdrop/lists /var/lib/nxdrop/bin && \
     chown -R nxdrop:nxdrop /etc/nxdrop /var/lib/nxdrop
 
 COPY --from=builder /out/nxdrop /usr/local/bin/nxdrop
@@ -119,7 +119,8 @@ COPY packaging/docker/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 RUN chmod 0755 /usr/local/bin/docker-entrypoint.sh && \
     setcap 'cap_net_bind_service=+eip' /usr/local/bin/nxdrop
 
-ENV NXDROP_DATA_DIR=/var/lib/nxdrop
+ENV NXDROP_DATA_DIR=/var/lib/nxdrop \
+    NXDROP_UPDATE_BIN_DIR=/var/lib/nxdrop/bin
 
 VOLUME ["/etc/nxdrop", "/var/lib/nxdrop"]
 
