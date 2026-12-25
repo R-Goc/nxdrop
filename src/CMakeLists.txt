@@ -75,6 +75,7 @@ add_library(nxdrop_core STATIC
     transport/EncryptedListener.cpp
     transport/QuicTransport.cpp
     transport/UpstreamEndpoint.cpp
+    update/SelfUpdater.cpp
 )
 
 target_include_directories(nxdrop_core PUBLIC

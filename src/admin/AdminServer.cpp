@@ -2681,6 +2681,78 @@ struct AdminServer::Impl {
     res.set_content(NXDROP_TU::format_clients_overview_json(*result), "application/json");
   }
 
+  void handle_get_update_status(const httplib::Request &req, httplib::Response &res) const {
+    if (!check_auth(req, res)) {
+      return;
+    }
+    if (!config.on_get_update_status) {
+      res.status = 501;
+      res.set_content(R"({"error":"self-update status handler not configured"})", "application/json");
+      return;
+    }
+    const UpdateStatusSnapshot snap = config.on_get_update_status();
+    res.status = 200;
+    res.set_content(format_update_status_json(snap), "application/json");
+  }
+
+  void handle_check_self_update(const httplib::Request &req, httplib::Response &res) const {
+    if (!check_auth(req, res) || !check_json_content_type(req, res)) {
+      return;
+    }
+    if (!config.on_check_self_update) {
+      res.status = 501;
+      res.set_content(R"({"error":"self-update check handler not configured"})", "application/json");
+      return;
+    }
+    const auto result = config.on_check_self_update();
+    if (!result) {
+      res.status = (result.error().code == ErrorCode::WouldBlock) ? 409 : 502;
+      if (config.on_get_update_status) {
+        UpdateStatusSnapshot snap = config.on_get_update_status();
+        snap.error = std::string(result.error().message);
+        res.set_content(format_update_status_json(snap), "application/json");
+      } else {
+        res.set_content(std::format(R"({{"error":"{}"}})", escape_json_string(result.error().message)),
+                        "application/json");
+      }
+      return;
+    }
+    res.status = 200;
+    res.set_content(format_update_status_json(*result), "application/json");
+  }
+
+  void handle_update_action(const httplib::Request &req, httplib::Response &res,
+                            const std::function<UpdateActionResult()> &handler, const char *missing_msg) const {
+    if (!check_auth(req, res) || !check_json_content_type(req, res)) {
+      return;
+    }
+    if (!handler) {
+      res.status = 501;
+      res.set_content(std::format(R"({{"error":"{}"}})", missing_msg), "application/json");
+      return;
+    }
+    const UpdateActionResult result = handler();
+    UpdateStatusSnapshot snap = result.snapshot;
+    if (snap.current_version.empty() && config.on_get_update_status) {
+      snap = config.on_get_update_status();
+    }
+    if (!result.error.empty()) {
+      snap.error = result.error;
+    }
+    switch (result.outcome) {
+    case UpdateActionResult::Outcome::Accepted:
+      res.status = 202;
+      break;
+    case UpdateActionResult::Outcome::Busy:
+      res.status = 409;
+      break;
+    case UpdateActionResult::Outcome::Rejected:
+      res.status = 400;
+      break;
+    }
+    res.set_content(format_update_status_json(snap), "application/json");
+  }
+
   void register_routes() {
     server->Get("/", [](const httplib::Request &req, httplib::Response &res) {
       res.status = 200;
@@ -2754,6 +2826,16 @@ struct AdminServer::Impl {
                  [this](const httplib::Request &req, httplib::Response &res) { handle_upsert_client(req, res); });
     server->Delete("/api/clients",
                    [this](const httplib::Request &req, httplib::Response &res) { handle_remove_client(req, res); });
+    server->Get("/api/update/status",
+                [this](const httplib::Request &req, httplib::Response &res) { handle_get_update_status(req, res); });
+    server->Post("/api/update/check",
+                 [this](const httplib::Request &req, httplib::Response &res) { handle_check_self_update(req, res); });
+    server->Post("/api/update/apply", [this](const httplib::Request &req, httplib::Response &res) {
+      handle_update_action(req, res, config.on_apply_self_update, "self-update apply handler not configured");
+    });
+    server->Post("/api/update/rollback", [this](const httplib::Request &req, httplib::Response &res) {
+      handle_update_action(req, res, config.on_rollback_self_update, "self-update rollback handler not configured");
+    });
   }
 
   [[nodiscard]] Status start() {

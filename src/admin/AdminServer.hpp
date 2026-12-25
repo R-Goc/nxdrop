@@ -17,6 +17,7 @@
 #include <rules/RuleEngine.hpp>
 #include <string>
 #include <string_view>
+#include <update/SelfUpdater.hpp>
 #include <vector>
 
 namespace nxdrop {
@@ -113,6 +114,11 @@ struct AdminServerConfig {
       on_upsert_client{}; // NOLINT(readability-redundant-member-init)
   std::function<Result<ClientsOverview>(std::string_view)>
       on_remove_client{}; // NOLINT(readability-redundant-member-init)
+
+  std::function<UpdateStatusSnapshot()> on_get_update_status{};         // NOLINT(readability-redundant-member-init)
+  std::function<Result<UpdateStatusSnapshot>()> on_check_self_update{}; // NOLINT(readability-redundant-member-init)
+  std::function<UpdateActionResult()> on_apply_self_update{};           // NOLINT(readability-redundant-member-init)
+  std::function<UpdateActionResult()> on_rollback_self_update{};        // NOLINT(readability-redundant-member-init)
 };
 
 class AdminServer {
