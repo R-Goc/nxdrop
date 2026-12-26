@@ -956,12 +956,12 @@ TEST_CASE("preflight exec_capture enforces Landlock, seccomp, cap-drop, and mini
   write_seed(config_path, "[server]\nlisten_udp = \"127.0.0.1:5353\"\n");
   write_seed(sibling_secret, "top-secret");
 
-  REQUIRE(::setenv("NXDROP_TEST_SECRET_ENV", "leaked", 1) == 0);
+  REQUIRE(::setenv("NXDROP_TEST_SECRET_ENV", "leaked", 1) == 0); // NOLINT(concurrency-mt-unsafe)
   const auto res = update_detail::exec_capture(
       NXDROP_TEST_PREFLIGHT_HELPER_PATH,
       {"--probe-sandbox", config_path.string(), sibling_secret.string(), forbidden_write.string()}, 5000,
       config_path.string());
-  (void)::unsetenv("NXDROP_TEST_SECRET_ENV");
+  (void)::unsetenv("NXDROP_TEST_SECRET_ENV"); // NOLINT(concurrency-mt-unsafe)
 
   REQUIRE(res.has_value());
   REQUIRE_FALSE(res->timed_out);
@@ -988,25 +988,17 @@ TEST_CASE("preflight exec_capture enforces Landlock, seccomp, cap-drop, and mini
   CHECK(kv["no_new_privs"] == "1");
   CHECK(kv["caps_all_zero"] == "1");
 
-#if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
-  bool sanitizer = false;
-#ifdef __has_feature
-#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
-  sanitizer = true;
-#endif
-#endif
-  if (!sanitizer) {
-#if defined(SYS_landlock_create_ruleset)
-    if (::syscall(SYS_landlock_create_ruleset, nullptr, 0, LANDLOCK_CREATE_RULESET_VERSION) > 0) {
+  if constexpr (!test_under_sanitizer()) {
+    if (host_supports_landlock()) {
       CHECK(kv["sibling_read_errno"] == "EACCES");
       CHECK(kv["forbidden_write_errno"] == "EACCES");
       CHECK_FALSE(std::filesystem::exists(forbidden_write));
     }
-#endif
-    CHECK(kv["socket_errno"] == "EPERM");
-    CHECK(kv["fork_errno"] == "EPERM");
+    if (host_supports_seccomp()) {
+      CHECK(kv["socket_errno"] == "EPERM");
+      CHECK(kv["fork_errno"] == "EPERM");
+    }
   }
-#endif
 }
 
 TEST_CASE("run_preflight succeeds on real nxdrop binary under preflight sandbox", "[sandbox][update]") {
@@ -1026,5 +1018,7 @@ TEST_CASE("run_preflight succeeds on real nxdrop binary under preflight sandbox"
   INFO("Preflight error: " << (pf ? std::string{} : pf.error().message));
   REQUIRE(pf.has_value());
   REQUIRE(detected.has_value());
-  CHECK(*detected == *expected);
+  if (detected.has_value() && expected.has_value()) {
+    CHECK(*detected == *expected);
+  }
 }

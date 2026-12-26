@@ -16,8 +16,8 @@
 
 namespace nxdrop {
 
-inline constexpr std::size_t kMaxReleaseManifestBytes = 16U * 1024U;
-inline constexpr std::size_t kMaxReleaseSigFileBytes = 32U * 1024U;
+inline constexpr std::size_t kMaxReleaseManifestBytes = std::size_t{16} * 1024U;
+inline constexpr std::size_t kMaxReleaseSigFileBytes = std::size_t{32} * 1024U;
 inline constexpr std::size_t kMaxReleaseSignatures = 4U;
 inline constexpr std::size_t kMlDsa87PublicKeyBytes = 2592U;
 inline constexpr std::size_t kMlDsa87SignatureBytes = 4627U;

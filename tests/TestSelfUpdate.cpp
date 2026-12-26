@@ -139,7 +139,7 @@ bool wait_until_terminal(const SelfUpdater &updater, int timeout_ms = 5000) {
 }
 
 std::string encode_base64_for_test(std::span<const std::uint8_t> data) {
-  static constexpr char kAlphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  static constexpr std::string_view kAlphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
   std::string out;
   out.reserve(((data.size() + 2U) / 3U) * 4U);
   for (std::size_t i = 0; i < data.size(); i += 3U) {
@@ -176,7 +176,7 @@ struct EphemeralMlDsa87Key {
   EphemeralMlDsa87Key(const EphemeralMlDsa87Key &) = delete;
   EphemeralMlDsa87Key &operator=(const EphemeralMlDsa87Key &) = delete;
 
-  std::vector<std::uint8_t> sign(std::string_view message) const {
+  [[nodiscard]] std::vector<std::uint8_t> sign(std::string_view message) const {
     EVP_MD_CTX *ctx = EVP_MD_CTX_new();
     REQUIRE(ctx != nullptr);
     REQUIRE(EVP_DigestSignInit_ex(ctx, nullptr, nullptr, nullptr, nullptr, pkey, nullptr) == 1);
@@ -190,7 +190,7 @@ struct EphemeralMlDsa87Key {
     return sig;
   }
 
-  OwnedTrustedReleaseKey to_owned(std::string_view key_id) const {
+  [[nodiscard]] OwnedTrustedReleaseKey to_owned(std::string_view key_id) const {
     return OwnedTrustedReleaseKey{
         .key_id = std::string(key_id),
         .algorithm = ReleaseSignatureAlgorithm::MlDsa87,
@@ -268,7 +268,7 @@ void patch_helper_slot(std::string &elf, std::string_view prefix, std::size_t sl
 
 std::string make_preflight_helper_elf(std::string_view version, std::string_view action = "exit0") {
   static const std::string kBaseElf = [] {
-    const auto data = read_file_to_string(NXDROP_TEST_PREFLIGHT_HELPER_PATH, 16U * 1024U * 1024U);
+    const auto data = read_file_to_string(NXDROP_TEST_PREFLIGHT_HELPER_PATH, std::size_t{16} * 1024U * 1024U);
     REQUIRE(data.has_value());
     return *data;
   }();
@@ -807,7 +807,9 @@ TEST_CASE("Supervisor binary selection and crash recovery", "[update][supervisor
     CHECK_FALSE(sel->recovered_from_crash);
     CHECK_FALSE(sel->boot_info.rollback_available);
     REQUIRE(sel->version.has_value());
-    CHECK(format_semver(*sel->version) == "0.1.2");
+    if (sel->version.has_value()) {
+      CHECK(format_semver(*sel->version) == "0.1.2");
+    }
   }
 
   // 2. Equal signed managed binary is selected over image binary.
@@ -821,7 +823,9 @@ TEST_CASE("Supervisor binary selection and crash recovery", "[update][supervisor
     CHECK(sel->exec_path == (dir / "bin" / "nxdrop").string());
     CHECK(sel->using_managed_binary);
     REQUIRE(sel->version.has_value());
-    CHECK(format_semver(*sel->version) == "0.1.2");
+    if (sel->version.has_value()) {
+      CHECK(format_semver(*sel->version) == "0.1.2");
+    }
   }
 
   // 3. Newer signed managed binary is selected over image binary.
@@ -838,7 +842,9 @@ TEST_CASE("Supervisor binary selection and crash recovery", "[update][supervisor
     CHECK(sel->boot_info.rollback_available);
     CHECK(sel->boot_info.rollback_version == "0.1.2");
     REQUIRE(sel->version.has_value());
-    CHECK(format_semver(*sel->version) == "0.2.0");
+    if (sel->version.has_value()) {
+      CHECK(format_semver(*sel->version) == "0.2.0");
+    }
   }
 
   // 4. Newer image binary supersedes older managed binary and cleans stale artifacts.
@@ -874,12 +880,14 @@ TEST_CASE("Supervisor binary selection and crash recovery", "[update][supervisor
     CHECK(sel->exec_path == (dir / "bin" / "nxdrop").string());
     CHECK(sel->using_managed_binary);
     REQUIRE(sel->version.has_value());
-    CHECK(format_semver(*sel->version) == "0.1.5");
+    if (sel->version.has_value()) {
+      CHECK(format_semver(*sel->version) == "0.1.5");
+    }
     CHECK_FALSE(std::filesystem::exists(dir / "bin" / "pending_update"));
     CHECK(std::filesystem::exists(dir / "bin" / "nxdrop.manifest"));
     CHECK(std::filesystem::exists(dir / "bin" / "nxdrop.sig"));
     CHECK(sel->boot_info.last_rollback_reason.contains("restored prior binary"));
-    const auto restored = read_file_to_string((dir / "bin" / "nxdrop").string(), 16U * 1024U * 1024U);
+    const auto restored = read_file_to_string((dir / "bin" / "nxdrop").string(), std::size_t{16} * 1024U * 1024U);
     REQUIRE(restored.has_value());
     CHECK(*restored == NXDROP_TU::make_preflight_helper_elf("0.1.5"));
   }
@@ -1051,7 +1059,7 @@ TEST_CASE("End-to-end run_supervisor lifecycle, apply, healthy, rollback, and re
   CHECK_FALSE(std::filesystem::exists(bin_dir / "nxdrop"));
   CHECK_FALSE(std::filesystem::exists(bin_dir / "nxdrop.manifest"));
   CHECK_FALSE(std::filesystem::exists(bin_dir / "nxdrop.sig"));
-  const auto prev_bin = read_file_to_string((bin_dir / "nxdrop.prev").string(), 16U * 1024U * 1024U);
+  const auto prev_bin = read_file_to_string((bin_dir / "nxdrop.prev").string(), std::size_t{16} * 1024U * 1024U);
   REQUIRE(prev_bin.has_value());
   CHECK(*prev_bin == v020_elf);
   CHECK(std::filesystem::exists(bin_dir / "nxdrop.prev.manifest"));
@@ -1468,7 +1476,7 @@ TEST_CASE("Release manifest parsing and validation", "[update][signature]") {
   CHECK_FALSE(update_detail::parse_release_manifest(bad_archive).has_value());
 
   // Oversized manifest rejected
-  std::string oversized(kMaxReleaseManifestBytes + 1U, 'a');
+  const std::string oversized(kMaxReleaseManifestBytes + 1U, 'a');
   CHECK_FALSE(update_detail::parse_release_manifest(oversized).has_value());
 }
 
@@ -1638,12 +1646,14 @@ TEST_CASE("Cross-tool verification of release_sign.py output in C++", "[update][
   REQUIRE(header_text.has_value());
   std::vector<std::uint8_t> pub_bytes;
   pub_bytes.reserve(kMlDsa87PublicKeyBytes);
-  for (std::size_t pos = header_text->find("0x"); pos != std::string::npos; pos = header_text->find("0x", pos + 4U)) {
-    if (pos + 4U > header_text->size()) {
-      break;
+  if (header_text.has_value()) {
+    for (std::size_t pos = header_text->find("0x"); pos != std::string::npos; pos = header_text->find("0x", pos + 4U)) {
+      if (pos + 4U > header_text->size()) {
+        break;
+      }
+      const auto byte_val = static_cast<std::uint8_t>(std::stoul(header_text->substr(pos + 2U, 2U), nullptr, 16));
+      pub_bytes.push_back(byte_val);
     }
-    const auto byte_val = static_cast<std::uint8_t>(std::stoul(header_text->substr(pos + 2U, 2U), nullptr, 16));
-    pub_bytes.push_back(byte_val);
   }
   REQUIRE(pub_bytes.size() == kMlDsa87PublicKeyBytes);
 

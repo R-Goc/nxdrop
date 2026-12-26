@@ -263,6 +263,9 @@ void unlink_prev_artifacts(const std::filesystem::path &bin_dir) noexcept {
 
 [[nodiscard]] Result<std::string> read_bounded_regular_file(const std::string &path, std::size_t max_bytes,
                                                             bool require_single_link, std::string_view label) {
+  if (!update_detail::is_safe_abs_path(path) || path.contains("..")) {
+    return std::unexpected(Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = label});
+  }
   const UniqueFd fd(::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
   if (fd.fd < 0) {
     return std::unexpected(Error{.code = ErrorCode::IoError, .sys_errno = errno, .message = label});
@@ -304,6 +307,10 @@ void unlink_prev_artifacts(const std::filesystem::path &bin_dir) noexcept {
 }
 
 [[nodiscard]] Status write_new_file_excl_sync(const std::string &path, std::string_view data, std::uint32_t mode) {
+  if (!update_detail::is_safe_abs_path(path) || path.contains("..")) {
+    return std::unexpected(
+        Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "metadata temp file path is invalid"});
+  }
   UniqueFd dst(::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, static_cast<mode_t>(mode)));
   if (dst.fd < 0) {
     return std::unexpected(
@@ -337,6 +344,10 @@ void unlink_prev_artifacts(const std::filesystem::path &bin_dir) noexcept {
 [[nodiscard]] Status compute_file_sha256_and_size(const std::string &path, std::uint64_t max_bytes,
                                                   std::optional<std::uint64_t> expected_size,
                                                   std::array<std::uint8_t, 32> &sha_out, std::uint64_t &size_out) {
+  if (!update_detail::is_safe_abs_path(path) || path.contains("..")) {
+    return std::unexpected(
+        Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "binary verification path is invalid"});
+  }
   const UniqueFd fd(::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
   if (fd.fd < 0) {
     return std::unexpected(
