@@ -10,6 +10,7 @@
 #include <cerrno>
 #include <charconv>
 #include <chrono>
+#include <common/Version.hpp>
 #include <cstdint>
 #include <cstring>
 #include <dns/DnsMessage.hpp>
@@ -38,6 +39,8 @@
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
+#include <unordered_map>
+#include <update/SelfUpdater.hpp>
 #include <vector>
 
 using namespace nxdrop;
@@ -936,4 +939,86 @@ TEST_CASE("apply_sandbox detects ReadWrite overlap with protected_bin_dir", "[sa
   REQUIRE(run_forked_pod(ok_res, &run_non_overlap_child, &bin_str));
   CHECK(ok_res.apply_ok);
   CHECK_FALSE(ok_res.saw_overlap_warning);
+}
+
+TEST_CASE("preflight exec_capture enforces Landlock, seccomp, cap-drop, and minimal envp", "[sandbox][update]") {
+  const TempDir tmp("nxdrop_preflight_probe");
+  const auto config_path = tmp.path / "config.toml";
+  const auto sibling_secret = tmp.path / "sibling_secret.txt";
+  const auto forbidden_write = tmp.path / "forbidden_write.txt";
+
+  const auto write_seed = [](const std::filesystem::path &p, std::string_view text) {
+    const int fd = ::open(p.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600U);
+    REQUIRE(fd >= 0);
+    REQUIRE(write_all_fd(fd, text.data(), text.size()));
+    (void)::close(fd);
+  };
+  write_seed(config_path, "[server]\nlisten_udp = \"127.0.0.1:5353\"\n");
+  write_seed(sibling_secret, "top-secret");
+
+  REQUIRE(::setenv("NXDROP_TEST_SECRET_ENV", "leaked", 1) == 0); // NOLINT(concurrency-mt-unsafe)
+  const auto res = update_detail::exec_capture(
+      NXDROP_TEST_PREFLIGHT_HELPER_PATH,
+      {"--probe-sandbox", config_path.string(), sibling_secret.string(), forbidden_write.string()}, 5000,
+      config_path.string());
+  (void)::unsetenv("NXDROP_TEST_SECRET_ENV"); // NOLINT(concurrency-mt-unsafe)
+
+  REQUIRE(res.has_value());
+  REQUIRE_FALSE(res->timed_out);
+  REQUIRE(res->exited_ok);
+
+  std::unordered_map<std::string, std::string> kv;
+  std::size_t pos = 0;
+  while (pos < res->output.size()) {
+    const std::size_t nl = res->output.find('\n', pos);
+    const std::string_view line = (nl == std::string_view::npos) ? std::string_view(res->output).substr(pos)
+                                                                 : std::string_view(res->output).substr(pos, nl - pos);
+    if (const std::size_t eq = line.find('='); eq != std::string_view::npos) {
+      kv.emplace(std::string(line.substr(0, eq)), std::string(line.substr(eq + 1U)));
+    }
+    if (nl == std::string_view::npos) {
+      break;
+    }
+    pos = nl + 1U;
+  }
+
+  INFO("Probe output:\n" << res->output);
+  CHECK(kv["config_read"] == "ok");
+  CHECK(kv["secret_env_present"] == "0");
+  CHECK(kv["no_new_privs"] == "1");
+  CHECK(kv["caps_all_zero"] == "1");
+
+  if constexpr (!test_under_sanitizer()) {
+    if (host_supports_landlock()) {
+      CHECK(kv["sibling_read_errno"] == "EACCES");
+      CHECK(kv["forbidden_write_errno"] == "EACCES");
+      CHECK_FALSE(std::filesystem::exists(forbidden_write));
+    }
+    if (host_supports_seccomp()) {
+      CHECK(kv["socket_errno"] == "EPERM");
+      CHECK(kv["fork_errno"] == "EPERM");
+    }
+  }
+}
+
+TEST_CASE("run_preflight succeeds on real nxdrop binary under preflight sandbox", "[sandbox][update]") {
+  const TempDir tmp("nxdrop_real_preflight");
+  const auto config_path = tmp.path / "config.toml";
+  constexpr std::string_view kCfg =
+      "[server]\nlisten_udp = \"127.0.0.1:5353\"\n[upstreams]\nservers = [\"udp://1.1.1.1:53\"]\n";
+  const int fd = ::open(config_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600U);
+  REQUIRE(fd >= 0);
+  REQUIRE(write_all_fd(fd, kCfg.data(), kCfg.size()));
+  (void)::close(fd);
+
+  const std::optional<SemVer> expected = parse_semver(kVersion);
+  REQUIRE(expected.has_value());
+  std::optional<SemVer> detected;
+  const Status pf = update_detail::run_preflight(NXDROP_BIN_PATH, config_path.string(), std::nullopt, &detected);
+  INFO("Preflight error: " << (pf ? std::string{} : pf.error().message));
+  REQUIRE(pf.has_value());
+  REQUIRE(detected.has_value());
+  if (detected.has_value() && expected.has_value()) {
+    CHECK(*detected == *expected);
+  }
 }

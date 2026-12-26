@@ -1,4 +1,13 @@
 # SPDX-License-Identifier: BSD-3-Clause
+add_executable(nxdrop_test_preflight_helper
+    TestPreflightHelper.cpp
+)
+target_precompile_headers(nxdrop_test_preflight_helper PRIVATE ${CMAKE_SOURCE_DIR}/src/Pch.hpp)
+if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+    target_compile_options(nxdrop_test_preflight_helper PRIVATE "SHELL:-Xclang -fno-pch-timestamp")
+endif()
+target_compile_options(nxdrop_test_preflight_helper PRIVATE -Wall -Wextra)
+
 add_executable(nxdrop_tests
     TestConcurrency.cpp
     TestDns.cpp
@@ -12,7 +21,7 @@ add_executable(nxdrop_tests
 
 target_link_libraries(nxdrop_tests PRIVATE nxdrop_core Catch2::Catch2WithMain)
 target_precompile_headers(nxdrop_tests PRIVATE ${CMAKE_SOURCE_DIR}/src/Pch.hpp)
-add_dependencies(nxdrop_tests nxdrop)
+add_dependencies(nxdrop_tests nxdrop nxdrop_test_preflight_helper)
 
 set_target_properties(nxdrop_tests PROPERTIES
     UNITY_BUILD ON
@@ -21,6 +30,8 @@ set_target_properties(nxdrop_tests PROPERTIES
 )
 target_compile_definitions(nxdrop_tests PRIVATE
     $<$<NOT:$<BOOL:$<TARGET_PROPERTY:UNITY_BUILD>>>:NXDROP_TU=nxdrop_local_detail>
+    NXDROP_TEST_PREFLIGHT_HELPER_PATH="$<TARGET_FILE:nxdrop_test_preflight_helper>"
+    NXDROP_BIN_PATH="$<TARGET_FILE:nxdrop>"
 )
 
 if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
