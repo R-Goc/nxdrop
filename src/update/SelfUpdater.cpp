@@ -20,7 +20,6 @@
 #include <filesystem>
 #include <format>
 #include <limits>
-#include <linux/capability.h>
 #include <memory>
 #include <netdb.h>
 #include <netinet/in.h>
@@ -31,12 +30,11 @@
 #include <poll.h>
 #include <print>
 #include <rules/ListFetcher.hpp>
+#include <sandbox/Sandbox.hpp>
 #include <span>
-#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
-#include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -1434,18 +1432,9 @@ fetch_single_hop(const ParsedUrl &u, std::size_t max_bytes, std::string_view acc
   return true;
 }
 
-[[nodiscard]] bool is_running_under_sanitizer() noexcept {
-#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
-  return true;
-#elifdef __has_feature
-#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
-  return true;
-#else
-  return false;
-#endif
-#else
-  return false;
-#endif
+[[nodiscard]] bool env_flag_enabled(const char *name) noexcept {
+  const char *val = std::getenv(name); // NOLINT(concurrency-mt-unsafe)
+  return val != nullptr && std::string_view(val) == "1";
 }
 
 void clear_cloexec_flag(int fd) noexcept {
@@ -1461,7 +1450,8 @@ void clear_cloexec_flag(int fd) noexcept {
 
 std::atomic<std::uint64_t> g_update_tmp_seq{0};
 
-void setup_child_stdio_and_exec(int read_fd, int write_fd, int bin_fd, char *const *argv) noexcept {
+void setup_child_stdio_and_exec(int read_fd, int write_fd, int bin_fd, char *const *argv, char *const *envp,
+                                const PreparedPreflightSandbox &prepared) noexcept {
   (void)::close(read_fd);
   const int wflags = ::fcntl(write_fd, F_GETFL, 0);
   if (wflags >= 0) {
@@ -1490,20 +1480,11 @@ void setup_child_stdio_and_exec(int read_fd, int write_fd, int bin_fd, char *con
       (void)::close(devnull);
     }
   }
-#ifdef PR_CAP_AMBIENT_CLEAR_ALL
-  (void)::prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0);
-#endif
-  __user_cap_header_struct hdr{};
-  hdr.version = _LINUX_CAPABILITY_VERSION_3;
-  hdr.pid = 0;
-  std::array<__user_cap_data_struct, _LINUX_CAPABILITY_U32S_3> data{};
-  (void)::syscall(SYS_capset, &hdr, data.data());
-  (void)::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
-  if (!is_running_under_sanitizer()) {
-    (void)::prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
+  if (!apply_prepared_preflight_sandbox_in_child(prepared)) {
+    ::_exit(126);
   }
   clear_cloexec_flag(bin_fd);
-  ::fexecve(bin_fd, argv, environ);
+  ::fexecve(bin_fd, argv, envp);
   ::_exit(127);
 }
 
@@ -2271,7 +2252,8 @@ Status copy_file_atomic(const std::string &src_path, const std::string &dst_path
   return {};
 }
 
-Result<ExecResult> exec_capture(const std::string &bin_path, const std::vector<std::string> &args, int timeout_ms) {
+Result<ExecResult> exec_capture(const std::string &bin_path, const std::vector<std::string> &args, int timeout_ms,
+                                std::string_view allowed_ro_config_path) {
   if (!is_safe_abs_path(bin_path) || bin_path.contains("..")) {
     return std::unexpected(
         Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "preflight binary path is invalid"});
@@ -2306,6 +2288,28 @@ Result<ExecResult> exec_capture(const std::string &bin_path, const std::vector<s
     }
     bin_fd = NXDROP_TU::UniqueFd(moved);
   }
+
+  auto prepared = prepare_preflight_sandbox(PreflightSandboxInputs{
+      .binary_path = resolved_bin,
+      .config_path = std::string(allowed_ro_config_path),
+      .require_sandbox = NXDROP_TU::env_flag_enabled("NXDROP_REQUIRE_SANDBOX"),
+      .allow_core_dumps = NXDROP_TU::env_flag_enabled("NXDROP_ALLOW_CORE_DUMPS"),
+      .disable_sandbox = NXDROP_TU::env_flag_enabled("NXDROP_DISABLE_SANDBOX"),
+  });
+  if (!prepared) {
+    return std::unexpected(prepared.error());
+  }
+
+  // Minimal allowlisted envp: empty except TZ if set in parent environment.
+  std::string tz_entry;
+  if (const char *tz = std::getenv("TZ"); tz != nullptr && *tz != '\0') { // NOLINT(concurrency-mt-unsafe)
+    tz_entry = "TZ=";
+    tz_entry += tz;
+  }
+  std::array<char *, 2> exec_envp{nullptr, nullptr};
+  if (!tz_entry.empty()) {
+    exec_envp[0] = tz_entry.data();
+  }
   std::array<int, 2> pipe_fds{-1, -1};
   if (::pipe2(pipe_fds.data(), O_CLOEXEC | O_NONBLOCK) != 0) {
     return std::unexpected(
@@ -2329,7 +2333,7 @@ Result<ExecResult> exec_capture(const std::string &bin_path, const std::vector<s
         Error{.code = ErrorCode::IoError, .sys_errno = errno, .message = "fork failed for preflight check"});
   }
   if (pid == 0) {
-    NXDROP_TU::setup_child_stdio_and_exec(read_fd.fd, write_fd.fd, bin_fd.fd, argv.data());
+    NXDROP_TU::setup_child_stdio_and_exec(read_fd.fd, write_fd.fd, bin_fd.fd, argv.data(), exec_envp.data(), *prepared);
   }
 
   bin_fd.reset();
@@ -2378,8 +2382,8 @@ Status run_preflight(const std::string &binary_path, const std::string &config_p
   }
 
   if (!config_path.empty()) {
-    const auto cfg_res =
-        exec_capture(binary_path, {"--config", config_path, "--validate-config"}, NXDROP_TU::kPreflightTimeoutMs);
+    const auto cfg_res = exec_capture(binary_path, {"--config", config_path, "--validate-config"},
+                                      NXDROP_TU::kPreflightTimeoutMs, config_path);
     if (!cfg_res) {
       return std::unexpected(cfg_res.error());
     }

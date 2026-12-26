@@ -255,6 +255,51 @@ std::string make_valid_manifest() {
          "binary_sha256=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb binary_size=222222\n";
 }
 
+void patch_helper_slot(std::string &elf, std::string_view prefix, std::size_t slot_size, std::string_view value) {
+  const std::size_t pos = elf.find(prefix);
+  REQUIRE(pos != std::string::npos);
+  REQUIRE(elf.find(prefix, pos + prefix.size()) == std::string::npos);
+  const std::size_t max_val_len = slot_size - prefix.size() - 1U;
+  REQUIRE(value.size() <= max_val_len);
+  const std::size_t val_pos = pos + prefix.size();
+  std::memset(elf.data() + val_pos, '\0', slot_size - prefix.size());
+  std::memcpy(elf.data() + val_pos, value.data(), value.size());
+}
+
+std::string make_preflight_helper_elf(std::string_view version, std::string_view action = "exit0") {
+  static const std::string kBaseElf = [] {
+    const auto data = read_file_to_string(NXDROP_TEST_PREFLIGHT_HELPER_PATH, 16U * 1024U * 1024U);
+    REQUIRE(data.has_value());
+    return *data;
+  }();
+  std::string out = kBaseElf;
+  patch_helper_slot(out, "NXDROP_VER_SLOT=", 48U, version);
+  patch_helper_slot(out, "NXDROP_ACT_SLOT=", 64U, action);
+  return out;
+}
+
+bool run_host_tool(const std::string &path, const std::vector<std::string> &args) {
+  std::vector<char *> argv;
+  argv.reserve(args.size() + 2U);
+  argv.push_back(const_cast<char *>(path.c_str()));
+  for (const std::string &a : args) {
+    argv.push_back(const_cast<char *>(a.c_str()));
+  }
+  argv.push_back(nullptr);
+  const pid_t pid = ::fork();
+  if (pid < 0) {
+    return false;
+  }
+  if (pid == 0) {
+    ::execv(path.c_str(), argv.data());
+    ::_exit(127);
+  }
+  int wstatus = 0;
+  while (::waitpid(pid, &wstatus, 0) < 0 && errno == EINTR) {
+  }
+  return WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0;
+}
+
 } // namespace NXDROP_TU
 } // namespace
 
@@ -727,17 +772,14 @@ TEST_CASE("Supervisor binary selection and crash recovery", "[update][supervisor
   const NXDROP_TU::EphemeralMlDsa87Key key;
   const std::vector<OwnedTrustedReleaseKey> trusted = {key.to_owned("test-key-1")};
 
-  const auto make_fake_script = [](std::string_view ver) {
-    return std::format("#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"nxdrop {}\"; exit "
-                       "0; fi\nexit 0\n",
-                       ver);
-  };
-  const auto make_fake_bin = [&](const std::filesystem::path &path, std::string_view ver) {
-    REQUIRE(write_file_atomic(path.string(), make_fake_script(ver), 0755U).has_value());
+  const auto make_fake_bin = [&](const std::filesystem::path &path, std::string_view ver,
+                                 std::string_view action = "exit0") {
+    REQUIRE(write_file_atomic(path.string(), NXDROP_TU::make_preflight_helper_elf(ver, action), 0755U).has_value());
   };
   const auto make_signed_bin = [&](const std::filesystem::path &path, std::string_view ver,
-                                   std::string_view target = "linux-x86_64") {
-    NXDROP_TU::write_signed_binary(path, make_fake_script(ver), ver, key, "test-key-1", target, 0755U);
+                                   std::string_view target = "linux-x86_64", std::string_view action = "exit0") {
+    NXDROP_TU::write_signed_binary(path, NXDROP_TU::make_preflight_helper_elf(ver, action), ver, key, "test-key-1",
+                                   target, 0755U);
   };
   const auto make_opts = [&](const std::filesystem::path &case_dir) {
     std::filesystem::create_directories(case_dir / "bin");
@@ -837,9 +879,9 @@ TEST_CASE("Supervisor binary selection and crash recovery", "[update][supervisor
     CHECK(std::filesystem::exists(dir / "bin" / "nxdrop.manifest"));
     CHECK(std::filesystem::exists(dir / "bin" / "nxdrop.sig"));
     CHECK(sel->boot_info.last_rollback_reason.contains("restored prior binary"));
-    const auto restored = read_file_to_string((dir / "bin" / "nxdrop").string(), 1024U);
+    const auto restored = read_file_to_string((dir / "bin" / "nxdrop").string(), 16U * 1024U * 1024U);
     REQUIRE(restored.has_value());
-    CHECK(restored->contains("nxdrop 0.1.5"));
+    CHECK(*restored == NXDROP_TU::make_preflight_helper_elf("0.1.5"));
   }
 
   // 6. Crash recovery with pending_update and NO nxdrop.prev falls back to image binary.
@@ -900,8 +942,7 @@ TEST_CASE("Supervisor binary selection and crash recovery", "[update][supervisor
     const std::filesystem::path marker = dir / "evil_executed";
     make_fake_bin(opts.image_bin_path, "0.1.2");
     make_signed_bin(dir / "bin" / "nxdrop", "0.2.0");
-    const std::string evil = std::format("#!/bin/sh\ntouch \"{}\"\necho \"nxdrop 0.2.0\"\n", marker.string());
-    REQUIRE(write_file_atomic((dir / "bin" / "nxdrop").string(), evil, 0755U).has_value());
+    make_fake_bin(dir / "bin" / "nxdrop", "0.2.0", "touch_evil");
     const auto sel = supervisor_detail::recover_and_select_binary(opts, "0.1.2");
     REQUIRE(sel.has_value());
     CHECK(sel->exec_path == opts.image_bin_path);
@@ -917,8 +958,7 @@ TEST_CASE("Supervisor binary selection and crash recovery", "[update][supervisor
     const auto opts = make_opts(dir);
     const std::filesystem::path marker = dir / "evil_executed";
     make_fake_bin(opts.image_bin_path, "0.1.2");
-    const std::string evil = std::format("#!/bin/sh\ntouch \"{}\"\necho \"nxdrop 0.2.0\"\n", marker.string());
-    REQUIRE(write_file_atomic((dir / "bin" / "nxdrop").string(), evil, 0755U).has_value());
+    make_fake_bin(dir / "bin" / "nxdrop", "0.2.0", "touch_evil");
     const auto sel = supervisor_detail::recover_and_select_binary(opts, "0.1.2");
     REQUIRE(sel.has_value());
     CHECK(sel->exec_path == opts.image_bin_path);
@@ -948,8 +988,7 @@ TEST_CASE("Supervisor binary selection and crash recovery", "[update][supervisor
     const auto opts = make_opts(dir);
     const std::filesystem::path marker = dir / "prev_executed";
     make_fake_bin(opts.image_bin_path, "0.1.2");
-    const std::string evil = std::format("#!/bin/sh\ntouch \"{}\"\necho \"nxdrop 0.1.0\"\n", marker.string());
-    REQUIRE(write_file_atomic((dir / "bin" / "nxdrop.prev").string(), evil, 0755U).has_value());
+    make_fake_bin(dir / "bin" / "nxdrop.prev", "0.1.0", "touch_prev");
     const auto sel = supervisor_detail::recover_and_select_binary(opts, "0.1.2");
     REQUIRE(sel.has_value());
     CHECK_FALSE(sel->boot_info.rollback_available);
@@ -975,76 +1014,14 @@ TEST_CASE("End-to-end run_supervisor lifecycle, apply, healthy, rollback, and re
               "[server]\nlisten_udp = \"127.0.0.1:5353\"\n[upstreams]\nservers = [\"udp://1.1.1.1:53\"]\n", 0644U)
               .has_value());
 
-  // Fake v0.2.0 binary that checks pending_update, verifies boot_info, calls HEALTHY, then ROLLBACK.
-  const std::string v020_script = std::format(R"(#! /bin/sh
-if [ "$1" = "--version" ]; then echo "nxdrop 0.2.0"; exit 0; fi
-if [ "$3" = "--validate-config" ]; then exit 0; fi
-exec python3 - <<'PY'
-import os, socket
-fd = int(os.environ['NXDROP_SUPERVISOR_FD'])
-sock = socket.socket(fileno=fd)
-def rpc(msg):
-    sock.sendall(msg.encode())
-    return sock.recv(9216).decode()
-assert os.path.exists("{}"), "pending_update must exist on Gen 2 boot"
-bi = rpc("BOOT_INFO")
-assert bi.startswith("OK\n1\t0.1.2\t"), f"unexpected boot info: {{bi!r}}"
-assert rpc("HEALTHY") == "OK"
-assert not os.path.exists("{}"), "pending_update must be removed after HEALTHY"
-assert rpc("ROLLBACK") == "OK"
-with open("{}", "a") as f:
-    f.write("GEN2_OK\n")
-PY
-)",
-                                              pending_path.string(), pending_path.string(), report_path.string());
+  // Fake v0.2.0 ELF binary that checks pending_update, verifies boot_info, calls HEALTHY, then ROLLBACK.
+  const std::string v020_elf = NXDROP_TU::make_preflight_helper_elf("0.2.0", "e2e_v020");
+  const std::filesystem::path v020_payload = tmp.path / "v020_payload";
+  NXDROP_TU::write_signed_binary(v020_payload, v020_elf, "0.2.0", key, "test-key-1", "linux-x86_64", 0600U);
 
-  const std::filesystem::path v020_payload = tmp.path / "v020_payload.sh";
-  NXDROP_TU::write_signed_binary(v020_payload, v020_script, "0.2.0", key, "test-key-1", "linux-x86_64", 0600U);
-
-  // Fake v0.1.2 image binary: Gen 1 tests rejections + APPLY; Gen 3 verifies rollback & exits 0.
-  const std::string v012_script = std::format(R"(#! /bin/sh
-if [ "$1" = "--version" ]; then echo "nxdrop 0.1.2"; exit 0; fi
-if [ "$3" = "--validate-config" ]; then exit 0; fi
-exec python3 - <<'PY'
-import os, shutil, socket
-fd = int(os.environ['NXDROP_SUPERVISOR_FD'])
-staging = os.environ['NXDROP_UPDATE_STAGING_DIR']
-report = "{}"
-sock = socket.socket(fileno=fd)
-def rpc(msg):
-    sock.sendall(msg.encode())
-    return sock.recv(9216).decode()
-bi = rpc("BOOT_INFO")
-assert bi.startswith("OK\n"), bi
-if not os.path.exists(report):
-    assert rpc("HEALTHY") == "OK"
-    assert rpc("APPLY\n../evil\n0.2.0").startswith("ERR\n")
-    sym = os.path.join(staging, "nxdrop.symlink")
-    if os.path.lexists(sym):
-        os.unlink(sym)
-    os.symlink("{}", sym)
-    assert rpc("APPLY\nnxdrop.symlink\n0.2.0").startswith("ERR\n")
-    assert not os.path.lexists(sym), "supervisor must clean rejected symlink"
-    staged = os.path.join(staging, "nxdrop.staged.1")
-    for suffix in ("", ".manifest", ".sig"):
-        shutil.copyfile("{}" + suffix, staged + suffix)
-        os.chmod(staged + suffix, 0o600)
-    assert rpc("APPLY\nnxdrop.staged.1\n0.2.0") == "OK"
-    pending = os.path.join(os.environ['NXDROP_UPDATE_BIN_DIR'], "pending_update")
-    assert os.path.exists(pending), "pending_update must be persisted before APPLY returns OK"
-    assert rpc("HEALTHY").startswith("ERR\n"), "retiring worker must not clear candidate pending_update"
-    assert os.path.exists(pending), "pending_update must survive retiring worker HEALTHY"
-    with open(report, "a") as f:
-        f.write("GEN1_OK\n")
-else:
-    assert "1\t0.2.0\t" in bi, f"expected rollback_version 0.2.0 in {{bi!r}}"
-    with open(report, "a") as f:
-        f.write("GEN3_OK\n")
-PY
-)",
-                                              report_path.string(), v020_payload.string(), v020_payload.string());
-
-  REQUIRE(write_file_atomic(image_bin.string(), v012_script, 0755U).has_value());
+  // Fake v0.1.2 ELF image binary: Gen 1 tests rejections + APPLY; Gen 3 verifies rollback & exits 0.
+  const std::string v012_elf = NXDROP_TU::make_preflight_helper_elf("0.1.2", "e2e_v012");
+  REQUIRE(write_file_atomic(image_bin.string(), v012_elf, 0755U).has_value());
 
   const SupervisorOptions opts{
       .image_bin_path = image_bin.string(),
@@ -1074,9 +1051,9 @@ PY
   CHECK_FALSE(std::filesystem::exists(bin_dir / "nxdrop"));
   CHECK_FALSE(std::filesystem::exists(bin_dir / "nxdrop.manifest"));
   CHECK_FALSE(std::filesystem::exists(bin_dir / "nxdrop.sig"));
-  const auto prev_bin = read_file_to_string((bin_dir / "nxdrop.prev").string(), 4096U);
+  const auto prev_bin = read_file_to_string((bin_dir / "nxdrop.prev").string(), 16U * 1024U * 1024U);
   REQUIRE(prev_bin.has_value());
-  CHECK(prev_bin->contains("nxdrop 0.2.0"));
+  CHECK(*prev_bin == v020_elf);
   CHECK(std::filesystem::exists(bin_dir / "nxdrop.prev.manifest"));
   CHECK(std::filesystem::exists(bin_dir / "nxdrop.prev.sig"));
 }
@@ -1096,9 +1073,7 @@ TEST_CASE("Full end-to-end SelfUpdater with SupervisorClient and AdminServer", "
               0644U)
               .has_value());
 
-  const std::string new_script = "#!/bin/sh\n"
-                                 "if [ \"$1\" = \"--version\" ]; then echo \"nxdrop 0.2.0\"; exit 0; fi\n"
-                                 "exit 0\n";
+  const std::string new_script = NXDROP_TU::make_preflight_helper_elf("0.2.0", "exit0");
   const std::string pkg_name = "nxdrop-v0.2.0-linux-x86_64";
   const std::string archive_name = pkg_name + ".tar.zst";
   std::string tar;
@@ -1638,28 +1613,16 @@ TEST_CASE("Cross-tool verification of release_sign.py output in C++", "[update][
   const auto manifest_path = tmp.path / "RELEASE_MANIFEST.txt";
   const auto sig_path = tmp.path / "RELEASE_MANIFEST.txt.sig";
 
-  const auto r_keygen = update_detail::exec_capture(
-      script.string(),
-      {"keygen", "--key-id", "ci-test-1", "--private-out", priv_pem.string(), "--header-out", keys_hpp.string()},
-      10000);
-  REQUIRE(r_keygen.has_value());
-  REQUIRE(r_keygen->exited_ok);
+  REQUIRE(NXDROP_TU::run_host_tool(script.string(), {"keygen", "--key-id", "ci-test-1", "--private-out",
+                                                     priv_pem.string(), "--header-out", keys_hpp.string()}));
 
-  const auto r_manifest = update_detail::exec_capture(script.string(),
-                                                      {"manifest", "--tag", "v0.2.0", "--channel", "stable",
-                                                       "--published-at", "2026-12-25T20:00:00Z", "--dist-dir",
-                                                       dist_dir.string(), "--out", manifest_path.string()},
-                                                      10000);
-  REQUIRE(r_manifest.has_value());
-  REQUIRE(r_manifest->exited_ok);
+  REQUIRE(NXDROP_TU::run_host_tool(script.string(), {"manifest", "--tag", "v0.2.0", "--channel", "stable",
+                                                     "--published-at", "2026-12-25T20:00:00Z", "--dist-dir",
+                                                     dist_dir.string(), "--out", manifest_path.string()}));
 
-  const auto r_sign =
-      update_detail::exec_capture(script.string(),
-                                  {"sign", "--manifest", manifest_path.string(), "--key-id", "ci-test-1",
-                                   "--private-key", priv_pem.string(), "--out", sig_path.string()},
-                                  10000);
-  REQUIRE(r_sign.has_value());
-  REQUIRE(r_sign->exited_ok);
+  REQUIRE(
+      NXDROP_TU::run_host_tool(script.string(), {"sign", "--manifest", manifest_path.string(), "--key-id", "ci-test-1",
+                                                 "--private-key", priv_pem.string(), "--out", sig_path.string()}));
 
   // Extract raw 2592-byte public key from the generated ReleaseKeys.hpp and verify in C++.
   const auto header_text = update_detail::read_small_text_file(keys_hpp.string(), 65536U);
@@ -1712,95 +1675,20 @@ TEST_CASE("Supervisor rejects tampered, untrusted, wrong-target, downgrade, and 
   const std::filesystem::path preflight_marker = tmp.path / "preflight_ran";
   const std::filesystem::path results_path = tmp.path / "sec_results.txt";
 
-  const std::string v020_worker = std::format(R"(#!/bin/sh
-if [ "$1" = "--version" ]; then echo "nxdrop 0.2.0"; exit 0; fi
-exec python3 - <<'PY'
-import os, socket
-fd = int(os.environ['NXDROP_SUPERVISOR_FD'])
-staging = os.environ['NXDROP_UPDATE_STAGING_DIR']
-sock = socket.socket(fileno=fd)
-def rpc(msg):
-    sock.sendall(msg.encode())
-    return sock.recv(512).decode()
-bi = rpc("BOOT_INFO")
-assert bi.startswith("OK\n"), bi
-def stage(name, bin_data, mf_data, sg_data):
-    p = os.path.join(staging, name)
-    for suf, data in (("", bin_data), (".manifest", mf_data), (".sig", sg_data)):
-        with open(p + suf, "wb") as f:
-            f.write(data)
-        os.chmod(p + suf, 0o600)
-    return p
-def load_case(tag):
-    base = "{}/case_" + tag
-    return (open(base, "rb").read(), open(base + ".manifest", "rb").read(), open(base + ".sig", "rb").read())
+  REQUIRE(write_file_atomic(image_bin.string(), NXDROP_TU::make_preflight_helper_elf("0.2.0", "sec_v020"), 0755U)
+              .has_value());
 
-# 1. Tampered staged binary must be rejected BEFORE chmod 0755 / preflight.
-b, m, s = load_case("tampered_bin")
-p = stage("nxdrop.t1", b + b"#tamper\n", m, s)
-r = rpc("APPLY\nnxdrop.t1\n0.2.1")
-assert r.startswith("ERR\n"), f"expected ERR for tampered bin, got {{r!r}}"
-for suf in ("", ".manifest", ".sig"):
-    assert not os.path.lexists(p + suf)
-
-# 2. Tampered manifest must be rejected.
-b, m, s = load_case("valid_021")
-p = stage("nxdrop.t2", b, m + b" ", s)
-r = rpc("APPLY\nnxdrop.t2\n0.2.1")
-assert r.startswith("ERR\n"), f"expected ERR for tampered manifest, got {{r!r}}"
-for suf in ("", ".manifest", ".sig"):
-    assert not os.path.lexists(p + suf)
-
-# 3. Untrusted key must be rejected.
-b, m, s = load_case("wrong_key")
-p = stage("nxdrop.t3", b, m, s)
-r = rpc("APPLY\nnxdrop.t3\n0.2.1")
-assert r.startswith("ERR\n"), f"expected ERR for wrong key, got {{r!r}}"
-
-# 4. Wrong target (linux-arm64 manifest on linux-x86_64 supervisor) must be rejected.
-b, m, s = load_case("wrong_target")
-p = stage("nxdrop.t4", b, m, s)
-r = rpc("APPLY\nnxdrop.t4\n0.2.1")
-assert r.startswith("ERR\n"), f"expected ERR for wrong target, got {{r!r}}"
-
-# 5. Downgrade (0.2.0 -> 0.1.5 signed) must be rejected.
-b, m, s = load_case("downgrade")
-p = stage("nxdrop.t5", b, m, s)
-r = rpc("APPLY\nnxdrop.t5\n0.1.5")
-assert r.startswith("ERR\n"), f"expected ERR for downgrade, got {{r!r}}"
-
-# 6. Same-version replay (0.2.0 -> 0.2.0 signed) must be rejected.
-b, m, s = load_case("replay")
-p = stage("nxdrop.t6", b, m, s)
-r = rpc("APPLY\nnxdrop.t6\n0.2.0")
-assert r.startswith("ERR\n"), f"expected ERR for replay, got {{r!r}}"
-
-# 7. Oversized staged filename (leaves no room for .manifest) must be rejected.
-r = rpc("APPLY\n" + ("a" * 120) + "\n0.2.1")
-assert r.startswith("ERR\n"), f"expected ERR for long filename, got {{r!r}}"
-
-with open("{}", "w") as f:
-    f.write("ALL_REJECTED\n")
-PY
-)",
-                                              tmp.path.string(), results_path.string());
-
-  REQUIRE(write_file_atomic(image_bin.string(), v020_worker, 0755U).has_value());
-
-  const std::string evil_bin =
-      std::format("#!/bin/sh\ntouch \"{}\"\necho \"nxdrop 0.2.1\"\n", preflight_marker.string());
-  NXDROP_TU::write_signed_binary(tmp.path / "case_tampered_bin", evil_bin, "0.2.1", key1, "key-1", "linux-x86_64");
-  NXDROP_TU::write_signed_binary(tmp.path / "case_valid_021", evil_bin, "0.2.1", key1, "key-1", "linux-x86_64");
-  NXDROP_TU::write_signed_binary(tmp.path / "case_wrong_key", evil_bin, "0.2.1", key2, "key-2", "linux-x86_64");
-  NXDROP_TU::write_signed_binary(tmp.path / "case_wrong_target", evil_bin, "0.2.1", key1, "key-1", "linux-arm64");
-  NXDROP_TU::write_signed_binary(
-      tmp.path / "case_downgrade",
-      std::format("#!/bin/sh\ntouch \"{}\"\necho \"nxdrop 0.1.5\"\n", preflight_marker.string()), "0.1.5", key1,
-      "key-1", "linux-x86_64");
-  NXDROP_TU::write_signed_binary(
-      tmp.path / "case_replay",
-      std::format("#!/bin/sh\ntouch \"{}\"\necho \"nxdrop 0.2.0\"\n", preflight_marker.string()), "0.2.0", key1,
-      "key-1", "linux-x86_64");
+  const std::string evil_021 = NXDROP_TU::make_preflight_helper_elf("0.2.1", "touch_preflight");
+  NXDROP_TU::write_signed_binary(tmp.path / "case_tampered_bin", evil_021, "0.2.1", key1, "key-1", "linux-x86_64");
+  NXDROP_TU::write_signed_binary(tmp.path / "case_valid_021", evil_021, "0.2.1", key1, "key-1", "linux-x86_64");
+  NXDROP_TU::write_signed_binary(tmp.path / "case_wrong_key", evil_021, "0.2.1", key2, "key-2", "linux-x86_64");
+  NXDROP_TU::write_signed_binary(tmp.path / "case_wrong_target", evil_021, "0.2.1", key1, "key-1", "linux-arm64");
+  NXDROP_TU::write_signed_binary(tmp.path / "case_downgrade",
+                                 NXDROP_TU::make_preflight_helper_elf("0.1.5", "touch_preflight"), "0.1.5", key1,
+                                 "key-1", "linux-x86_64");
+  NXDROP_TU::write_signed_binary(tmp.path / "case_replay",
+                                 NXDROP_TU::make_preflight_helper_elf("0.2.0", "touch_preflight"), "0.2.0", key1,
+                                 "key-1", "linux-x86_64");
 
   const SupervisorOptions opts{
       .image_bin_path = image_bin.string(),
@@ -1839,32 +1727,11 @@ TEST_CASE("Supervisor empty key store fails closed and dual-key rotation succeed
     std::filesystem::create_directories(dir / "staging");
     const std::filesystem::path img = dir / "image_nxdrop";
     const std::filesystem::path payload = dir / "payload_020";
-    const std::string p_script =
-        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"nxdrop 0.2.0\"; exit 0; fi\nexit 0\n";
-    NXDROP_TU::write_signed_binary(payload, p_script, "0.2.0", key1, "key-1", "linux-x86_64", 0600U);
+    const std::string p_elf = NXDROP_TU::make_preflight_helper_elf("0.2.0", "exit0");
+    NXDROP_TU::write_signed_binary(payload, p_elf, "0.2.0", key1, "key-1", "linux-x86_64", 0600U);
 
-    const std::string img_script = std::format(R"(#!/bin/sh
-if [ "$1" = "--version" ]; then echo "nxdrop 0.1.2"; exit 0; fi
-exec python3 - <<'PY'
-import os, shutil, socket
-fd = int(os.environ['NXDROP_SUPERVISOR_FD'])
-staging = os.environ['NXDROP_UPDATE_STAGING_DIR']
-sock = socket.socket(fileno=fd)
-def rpc(msg):
-    sock.sendall(msg.encode())
-    return sock.recv(512).decode()
-bi = rpc("BOOT_INFO")
-assert "self-update signing keys are not configured in this build" in bi, f"bad bi: {{bi!r}}"
-staged = os.path.join(staging, "nxdrop.empty.1")
-for suf in ("", ".manifest", ".sig"):
-    shutil.copyfile("{}" + suf, staged + suf)
-    os.chmod(staged + suf, 0o600)
-r = rpc("APPLY\nnxdrop.empty.1\n0.2.0")
-assert r.startswith("ERR\n") and "signing keys" in r, f"expected signing key error, got {{r!r}}"
-PY
-)",
-                                               payload.string());
-    REQUIRE(write_file_atomic(img.string(), img_script, 0755U).has_value());
+    REQUIRE(write_file_atomic(img.string(), NXDROP_TU::make_preflight_helper_elf("0.1.2", "empty_keys_v012"), 0755U)
+                .has_value());
 
     const SupervisorOptions opts{
         .image_bin_path = img.string(),
@@ -1893,47 +1760,17 @@ PY
     std::filesystem::create_directories(dir / "staging");
     const std::filesystem::path img = dir / "image_nxdrop";
     const std::filesystem::path marker = dir / "rotated_ok";
-    const std::string v020_script = std::format(R"(#!/bin/sh
-if [ "$1" = "--version" ]; then echo "nxdrop 0.2.0"; exit 0; fi
-exec python3 - <<'PY'
-import os, socket
-fd = int(os.environ['NXDROP_SUPERVISOR_FD'])
-sock = socket.socket(fileno=fd)
-sock.sendall(b"HEALTHY")
-assert sock.recv(512).decode() == "OK"
-with open("{}", "w") as f:
-    f.write("OK\n")
-PY
-)",
-                                                marker.string());
+    const std::string v020_elf = NXDROP_TU::make_preflight_helper_elf("0.2.0", "rot_v020");
     const std::string manifest = NXDROP_TU::make_manifest_for_artifact(
-        "0.2.0", "linux-x86_64", "nxdrop-v0.2.0-linux-x86_64.tar.zst", v020_script, v020_script);
+        "0.2.0", "linux-x86_64", "nxdrop-v0.2.0-linux-x86_64.tar.zst", v020_elf, v020_elf);
     const std::string dual_sig = NXDROP_TU::make_dual_sig_file(manifest, key1, "key-1", key2, "key-2");
     const std::filesystem::path payload = dir / "payload_rot";
-    REQUIRE(write_file_atomic(payload.string(), v020_script, 0600U).has_value());
+    REQUIRE(write_file_atomic(payload.string(), v020_elf, 0600U).has_value());
     REQUIRE(write_file_atomic(payload.string() + ".manifest", manifest, 0600U).has_value());
     REQUIRE(write_file_atomic(payload.string() + ".sig", dual_sig, 0600U).has_value());
 
-    const std::string img_script = std::format(R"(#!/bin/sh
-if [ "$1" = "--version" ]; then echo "nxdrop 0.1.2"; exit 0; fi
-exec python3 - <<'PY'
-import os, shutil, socket
-fd = int(os.environ['NXDROP_SUPERVISOR_FD'])
-staging = os.environ['NXDROP_UPDATE_STAGING_DIR']
-sock = socket.socket(fileno=fd)
-def rpc(msg):
-    sock.sendall(msg.encode())
-    return sock.recv(512).decode()
-staged = os.path.join(staging, "nxdrop.rot.1")
-for suf in ("", ".manifest", ".sig"):
-    shutil.copyfile("{}" + suf, staged + suf)
-    os.chmod(staged + suf, 0o600)
-r = rpc("APPLY\nnxdrop.rot.1\n0.2.0")
-assert r == "OK", f"expected OK for dual-key rotation, got {{r!r}}"
-PY
-)",
-                                               payload.string());
-    REQUIRE(write_file_atomic(img.string(), img_script, 0755U).has_value());
+    REQUIRE(
+        write_file_atomic(img.string(), NXDROP_TU::make_preflight_helper_elf("0.1.2", "rot_v012"), 0755U).has_value());
 
     const SupervisorOptions opts{
         .image_bin_path = img.string(),
@@ -1975,28 +1812,10 @@ TEST_CASE("Supervisor rollback verification rejects tampered backup and swaps ma
     const std::filesystem::path prev_exec_marker = dir / "prev_executed";
     const std::filesystem::path result_path = dir / "rb_res.txt";
 
-    const std::string img_script = std::format(R"(#!/bin/sh
-if [ "$1" = "--version" ]; then echo "nxdrop 0.2.0"; exit 0; fi
-exec python3 - <<'PY'
-import os, socket
-fd = int(os.environ['NXDROP_SUPERVISOR_FD'])
-sock = socket.socket(fileno=fd)
-def rpc(msg):
-    sock.sendall(msg.encode())
-    return sock.recv(512).decode()
-bi = rpc("BOOT_INFO")
-assert bi.startswith("OK\n0\t"), f"tampered prev must not be advertised as rollback_available: {{bi!r}}"
-r = rpc("ROLLBACK")
-assert r.startswith("ERR\n"), f"expected ERR for tampered prev rollback, got {{r!r}}"
-with open("{}", "w") as f:
-    f.write("RB_REJECTED\n")
-PY
-)",
-                                               result_path.string());
-    REQUIRE(write_file_atomic(img.string(), img_script, 0755U).has_value());
+    REQUIRE(write_file_atomic(img.string(), NXDROP_TU::make_preflight_helper_elf("0.2.0", "rb_tampered_v020"), 0755U)
+                .has_value());
 
-    const std::string evil_prev =
-        std::format("#!/bin/sh\ntouch \"{}\"\necho \"nxdrop 0.1.5\"\n", prev_exec_marker.string());
+    const std::string evil_prev = NXDROP_TU::make_preflight_helper_elf("0.1.5", "touch_prev");
     NXDROP_TU::write_signed_binary(dir / "bin" / "nxdrop.prev", evil_prev, "0.1.5", key, "key-1", "linux-x86_64");
     REQUIRE(write_file_atomic((dir / "bin" / "nxdrop.prev").string(), evil_prev + "#tamper\n", 0755U).has_value());
 
@@ -2032,44 +1851,14 @@ PY
     const std::filesystem::path img = dir / "image_nxdrop";
     const std::filesystem::path report = dir / "swap_report.txt";
 
-    REQUIRE(write_file_atomic(img.string(), "#!/bin/sh\necho \"nxdrop 0.1.0\"\n", 0755U).has_value());
+    REQUIRE(write_file_atomic(img.string(), NXDROP_TU::make_preflight_helper_elf("0.1.0", "exit0"), 0755U).has_value());
 
-    const std::string v030_script = std::format(R"(#!/bin/sh
-if [ "$1" = "--version" ]; then echo "nxdrop 0.3.0"; exit 0; fi
-exec python3 - <<'PY'
-import os, socket
-fd = int(os.environ['NXDROP_SUPERVISOR_FD'])
-sock = socket.socket(fileno=fd)
-def rpc(msg):
-    sock.sendall(msg.encode())
-    return sock.recv(512).decode()
-bi = rpc("BOOT_INFO")
-assert bi.startswith("OK\n1\t0.2.0\t"), f"expected rollback_version 0.2.0, got {{bi!r}}"
-assert rpc("ROLLBACK") == "OK"
-with open("{}", "a") as f:
-    f.write("V030_RB\n")
-PY
-)",
-                                                report.string());
-    const std::string v020_script = std::format(R"(#!/bin/sh
-if [ "$1" = "--version" ]; then echo "nxdrop 0.2.0"; exit 0; fi
-exec python3 - <<'PY'
-import os, socket
-fd = int(os.environ['NXDROP_SUPERVISOR_FD'])
-sock = socket.socket(fileno=fd)
-def rpc(msg):
-    sock.sendall(msg.encode())
-    return sock.recv(512).decode()
-bi = rpc("BOOT_INFO")
-assert bi.startswith("OK\n1\t0.3.0\t"), f"expected rollback_version 0.3.0 after swap, got {{bi!r}}"
-with open("{}", "a") as f:
-    f.write("V020_BOOT\n")
-PY
-)",
-                                                report.string());
-
-    NXDROP_TU::write_signed_binary(dir / "bin" / "nxdrop", v030_script, "0.3.0", key, "key-1", "linux-x86_64");
-    NXDROP_TU::write_signed_binary(dir / "bin" / "nxdrop.prev", v020_script, "0.2.0", key, "key-1", "linux-x86_64");
+    NXDROP_TU::write_signed_binary(dir / "bin" / "nxdrop",
+                                   NXDROP_TU::make_preflight_helper_elf("0.3.0", "rb_swap_v030"), "0.3.0", key, "key-1",
+                                   "linux-x86_64");
+    NXDROP_TU::write_signed_binary(dir / "bin" / "nxdrop.prev",
+                                   NXDROP_TU::make_preflight_helper_elf("0.2.0", "rb_swap_v020"), "0.2.0", key, "key-1",
+                                   "linux-x86_64");
 
     const SupervisorOptions opts{
         .image_bin_path = img.string(),

@@ -4,6 +4,7 @@
 
 #include <common/Result.hpp>
 #include <cstdint>
+#include <linux/filter.h>
 #include <string>
 #include <vector>
 
@@ -61,8 +62,37 @@ struct SandboxReport {
   std::vector<std::string> warnings;
 };
 
+struct PreflightSandboxInputs {
+  std::string binary_path;
+  std::string config_path;
+  bool require_sandbox{false};
+  bool allow_core_dumps{false};
+  bool disable_sandbox{false};
+};
+
+struct PreparedPreflightSandbox {
+  bool disabled{false};
+  bool set_no_dumpable{true};
+  bool drop_all_caps{true};
+  bool set_no_new_privs{true};
+  bool require_sandbox{false};
+  int landlock_ruleset_fd{-1};
+  std::vector<sock_filter> seccomp_filter;
+  bool landlock_ready{false};
+  bool seccomp_ready{false};
+
+  PreparedPreflightSandbox() = default;
+  ~PreparedPreflightSandbox();
+  PreparedPreflightSandbox(const PreparedPreflightSandbox &) = delete;
+  PreparedPreflightSandbox &operator=(const PreparedPreflightSandbox &) = delete;
+  PreparedPreflightSandbox(PreparedPreflightSandbox &&other) noexcept;
+  PreparedPreflightSandbox &operator=(PreparedPreflightSandbox &&other) noexcept;
+};
+
 [[nodiscard]] SandboxPlan build_sandbox_plan(const SandboxInputs &in);
 [[nodiscard]] Result<SandboxReport> apply_sandbox(const SandboxPlan &plan);
 [[nodiscard]] std::string format_sandbox_summary(const SandboxReport &report);
+[[nodiscard]] Result<PreparedPreflightSandbox> prepare_preflight_sandbox(const PreflightSandboxInputs &in);
+[[nodiscard]] bool apply_prepared_preflight_sandbox_in_child(const PreparedPreflightSandbox &prepared) noexcept;
 
 } // namespace nxdrop

@@ -202,7 +202,7 @@ void fsync_parent_dir(std::string_view path) noexcept;
 [[nodiscard]] std::string make_unique_tmp_path(const std::string &base, std::string_view tag);
 [[nodiscard]] Status copy_file_atomic(const std::string &src_path, const std::string &dst_path, std::uint32_t mode);
 [[nodiscard]] Result<ExecResult> exec_capture(const std::string &bin_path, const std::vector<std::string> &args,
-                                              int timeout_ms);
+                                              int timeout_ms, std::string_view allowed_ro_config_path = {});
 [[nodiscard]] Status run_preflight(const std::string &binary_path, const std::string &config_path,
                                    const std::optional<SemVer> &expected_version,
                                    std::optional<SemVer> *out_detected_version);
