@@ -897,6 +897,66 @@ void apply_supervisor_hardening() noexcept {
   return {};
 }
 
+[[nodiscard]] bool restore_managed_metadata(const std::filesystem::path &bin_dir, std::string_view manifest,
+                                            std::string_view sig) noexcept {
+  const std::string managed_manifest = (bin_dir / kManagedManifestName).string();
+  const std::string managed_sig = (bin_dir / kManagedSigName).string();
+  const auto mf_st = write_file_atomic(managed_manifest, manifest, 0644U);
+  const auto sg_st = write_file_atomic(managed_sig, sig, 0644U);
+  update_detail::fsync_parent_dir(managed_manifest);
+  return mf_st.has_value() && sg_st.has_value();
+}
+
+[[nodiscard]] Status promote_prev_copy_to_managed(const std::filesystem::path &bin_dir) {
+  const std::string managed_bin = (bin_dir / kManagedBinName).string();
+  const std::string managed_manifest = (bin_dir / kManagedManifestName).string();
+  const std::string managed_sig = (bin_dir / kManagedSigName).string();
+  const std::string prev_bin = (bin_dir / kPrevBinName).string();
+  const std::string prev_manifest = (bin_dir / kPrevManifestName).string();
+  const std::string prev_sig = (bin_dir / kPrevSigName).string();
+
+  const auto p_mf =
+      read_bounded_regular_file(prev_manifest, kMaxReleaseManifestBytes, false, "previous manifest unavailable");
+  if (!p_mf) {
+    return std::unexpected(p_mf.error());
+  }
+  const auto p_sg =
+      read_bounded_regular_file(prev_sig, kMaxReleaseSigFileBytes, false, "previous signature unavailable");
+  if (!p_sg) {
+    return std::unexpected(p_sg.error());
+  }
+
+  const std::string target_staged = update_detail::make_unique_tmp_path(managed_bin, "rec_bin");
+  const std::string target_mf_staged = update_detail::make_unique_tmp_path(managed_manifest, "rec_mf");
+  const std::string target_sg_staged = update_detail::make_unique_tmp_path(managed_sig, "rec_sg");
+  ScopeExit tmp_guard([&] {
+    (void)::unlink(target_staged.c_str());
+    (void)::unlink(target_mf_staged.c_str());
+    (void)::unlink(target_sg_staged.c_str());
+  });
+
+  if (const auto s = update_detail::copy_file_atomic(prev_bin, target_staged, 0755U); !s) {
+    return std::unexpected(s.error());
+  }
+  if (const auto s = write_new_file_excl_sync(target_mf_staged, *p_mf, 0644U); !s) {
+    return std::unexpected(s.error());
+  }
+  if (const auto s = write_new_file_excl_sync(target_sg_staged, *p_sg, 0644U); !s) {
+    return std::unexpected(s.error());
+  }
+
+  if (::rename(target_mf_staged.c_str(), managed_manifest.c_str()) != 0 ||
+      ::rename(target_sg_staged.c_str(), managed_sig.c_str()) != 0 ||
+      ::rename(target_staged.c_str(), managed_bin.c_str()) != 0) {
+    return std::unexpected(Error{.code = ErrorCode::IoError,
+                                 .sys_errno = errno,
+                                 .message = std::format("failed to restore previous binary: errno {}", errno)});
+  }
+  tmp_guard.dismiss();
+  update_detail::fsync_parent_dir(managed_bin);
+  return {};
+}
+
 [[nodiscard]] SupervisorResponse commit_verified_apply(const std::filesystem::path &bin_dir,
                                                        const SelectedBinaryInfo &selected, const SemVer &current_ver,
                                                        const SemVer &expected_ver, const std::string &private_copy,
@@ -921,6 +981,8 @@ void apply_supervisor_hardening() noexcept {
     return SupervisorResponse{.ok = false, .payload = {}, .error = std::string(bk.error().message)};
   }
 
+  std::string saved_cur_manifest;
+  std::string saved_cur_sig;
   std::string prev_manifest_tmp;
   std::string prev_sig_tmp;
   ScopeExit prev_meta_guard([&] {
@@ -942,13 +1004,15 @@ void apply_supervisor_hardening() noexcept {
     if (!cur_sig) {
       return SupervisorResponse{.ok = false, .payload = {}, .error = std::string(cur_sig.error().message)};
     }
+    saved_cur_manifest = *cur_manifest;
+    saved_cur_sig = *cur_sig;
     prev_manifest_tmp = update_detail::make_unique_tmp_path(prev_manifest, "sup_pmf");
-    if (const auto w = write_new_file_excl_sync(prev_manifest_tmp, *cur_manifest, 0644U); !w) {
+    if (const auto w = write_new_file_excl_sync(prev_manifest_tmp, saved_cur_manifest, 0644U); !w) {
       prev_manifest_tmp.clear();
       return SupervisorResponse{.ok = false, .payload = {}, .error = std::string(w.error().message)};
     }
     prev_sig_tmp = update_detail::make_unique_tmp_path(prev_sig, "sup_psg");
-    if (const auto w = write_new_file_excl_sync(prev_sig_tmp, *cur_sig, 0644U); !w) {
+    if (const auto w = write_new_file_excl_sync(prev_sig_tmp, saved_cur_sig, 0644U); !w) {
       prev_sig_tmp.clear();
       return SupervisorResponse{.ok = false, .payload = {}, .error = std::string(w.error().message)};
     }
@@ -994,15 +1058,29 @@ void apply_supervisor_hardening() noexcept {
         .ok = false, .payload = {}, .error = std::format("failed to persist pending_update: {}", mk.error().message)};
   }
   update_detail::fsync_parent_dir(pending_marker);
+  bool managed_meta_modified = false;
   ScopeExit pending_marker_guard([&] {
-    (void)::unlink(pending_marker.c_str());
-    update_detail::fsync_parent_dir(pending_marker);
+    bool safe_to_clear_pending = true;
+    if (managed_meta_modified) {
+      if (selected.using_managed_binary) {
+        safe_to_clear_pending = restore_managed_metadata(bin_dir, saved_cur_manifest, saved_cur_sig);
+      } else {
+        (void)::unlink(managed_manifest.c_str());
+        (void)::unlink(managed_sig.c_str());
+        update_detail::fsync_parent_dir(managed_manifest);
+      }
+    }
+    if (safe_to_clear_pending) {
+      (void)::unlink(pending_marker.c_str());
+      update_detail::fsync_parent_dir(pending_marker);
+    }
   });
 
   if (::rename(manifest_tmp.c_str(), managed_manifest.c_str()) != 0) {
     return SupervisorResponse{
         .ok = false, .payload = {}, .error = std::format("failed to install release manifest: errno {}", errno)};
   }
+  managed_meta_modified = true;
   manifest_tmp_guard.dismiss();
 
   if (::rename(sig_tmp.c_str(), managed_sig.c_str()) != 0) {
@@ -1166,11 +1244,13 @@ void apply_supervisor_hardening() noexcept {
   const std::string prev_sig = (bin_dir / kPrevSigName).string();
 
   if (!is_regular_non_symlink(managed_bin)) {
-    if (::rename(prev_manifest.c_str(), managed_manifest.c_str()) != 0 ||
-        ::rename(prev_sig.c_str(), managed_sig.c_str()) != 0 || ::rename(prev_bin.c_str(), managed_bin.c_str()) != 0) {
-      return SupervisorResponse{
-          .ok = false, .payload = {}, .error = std::format("failed to restore previous binary: errno {}", errno)};
+    if (const auto st = promote_prev_copy_to_managed(bin_dir); !st) {
+      unlink_managed_artifacts(bin_dir);
+      update_detail::fsync_parent_dir(managed_bin);
+      return SupervisorResponse{.ok = false, .payload = {}, .error = std::string(st.error().message)};
     }
+    unlink_prev_artifacts(bin_dir);
+    update_detail::fsync_parent_dir(prev_bin);
     return SupervisorResponse{.ok = true, .payload = {}, .error = {}};
   }
 
@@ -1221,16 +1301,39 @@ void apply_supervisor_hardening() noexcept {
     return SupervisorResponse{.ok = false, .payload = {}, .error = std::string(s.error().message)};
   }
 
-  if (::rename(target_mf_staged.c_str(), managed_manifest.c_str()) != 0 ||
-      ::rename(target_sg_staged.c_str(), managed_sig.c_str()) != 0 ||
-      ::rename(target_staged.c_str(), managed_bin.c_str()) != 0) {
+  bool managed_meta_modified = false;
+  if (::rename(target_mf_staged.c_str(), managed_manifest.c_str()) != 0) {
     return SupervisorResponse{
         .ok = false, .payload = {}, .error = std::format("failed to restore previous binary: errno {}", errno)};
   }
-  (void)::rename(prev_mf_staged.c_str(), prev_manifest.c_str());
-  (void)::rename(prev_sg_staged.c_str(), prev_sig.c_str());
-  (void)::rename(prev_staged.c_str(), prev_bin.c_str());
-  rb_guard.dismiss();
+  managed_meta_modified = true;
+  if (::rename(target_sg_staged.c_str(), managed_sig.c_str()) != 0 ||
+      ::rename(target_staged.c_str(), managed_bin.c_str()) != 0) {
+    const int err = errno;
+    if (managed_meta_modified) {
+      (void)restore_managed_metadata(bin_dir, *cur_mf, *cur_sg);
+    }
+    return SupervisorResponse{
+        .ok = false, .payload = {}, .error = std::format("failed to restore previous binary: errno {}", err)};
+  }
+  update_detail::fsync_parent_dir(managed_bin);
+
+  // Preserve the displaced release in nxdrop.prev*; if preservation fails partway, clear prev*
+  // rather than leaving mixed metadata behind.
+  const bool prev_ok = ::rename(prev_mf_staged.c_str(), prev_manifest.c_str()) == 0 &&
+                       ::rename(prev_sg_staged.c_str(), prev_sig.c_str()) == 0 &&
+                       ::rename(prev_staged.c_str(), prev_bin.c_str()) == 0;
+  if (prev_ok) {
+    rb_guard.dismiss();
+  } else {
+    const int err = errno;
+    std::println(
+        stderr,
+        "nxdrop supervisor: rollback succeeded, but failed preserving displaced release (errno {}); clearing prev slot",
+        err);
+    unlink_prev_artifacts(bin_dir);
+    update_detail::fsync_parent_dir(prev_bin);
+  }
   return SupervisorResponse{.ok = true, .payload = {}, .error = {}};
 }
 
@@ -1587,16 +1690,12 @@ Result<SelectedBinaryInfo> recover_and_select_binary(const SupervisorOptions &op
 
   if (NXDROP_TU::is_regular_non_symlink(pending_marker)) {
     std::string_view reason = NXDROP_TU::kReasonRevertedImage;
+    bool restored_prev = false;
     if (NXDROP_TU::is_regular_non_symlink(prev_bin, true) &&
-        NXDROP_TU::verify_binary_on_disk(prev_bin, prev_manifest, prev_sig, eff_target, trusted_keys).has_value()) {
-      if (::rename(prev_manifest.c_str(), managed_manifest.c_str()) == 0 &&
-          ::rename(prev_sig.c_str(), managed_sig.c_str()) == 0 &&
-          ::rename(prev_bin.c_str(), managed_bin.c_str()) == 0) {
-        reason = NXDROP_TU::kReasonRestoredPrev;
-      } else {
-        NXDROP_TU::unlink_managed_artifacts(bin_dir);
-        NXDROP_TU::unlink_prev_artifacts(bin_dir);
-      }
+        NXDROP_TU::verify_binary_on_disk(prev_bin, prev_manifest, prev_sig, eff_target, trusted_keys).has_value() &&
+        NXDROP_TU::promote_prev_copy_to_managed(bin_dir).has_value()) {
+      reason = NXDROP_TU::kReasonRestoredPrev;
+      restored_prev = true;
     } else {
       NXDROP_TU::unlink_managed_artifacts(bin_dir);
       NXDROP_TU::unlink_prev_artifacts(bin_dir);
@@ -1604,6 +1703,11 @@ Result<SelectedBinaryInfo> recover_and_select_binary(const SupervisorOptions &op
     (void)::unlink(pending_marker.c_str());
     [[maybe_unused]] const auto reason_st = write_file_atomic(reason_path, reason, 0644U);
     update_detail::fsync_parent_dir(pending_marker);
+    if (restored_prev) {
+      // Keep prev* intact until the promoted release and pending_update removal are synced on disk.
+      NXDROP_TU::unlink_prev_artifacts(bin_dir);
+      update_detail::fsync_parent_dir(prev_bin);
+    }
     out.recovered_from_crash = true;
   }
 

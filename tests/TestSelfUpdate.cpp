@@ -21,6 +21,7 @@
 #include <openssl/evp.h>
 #include <string>
 #include <string_view>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -942,20 +943,82 @@ TEST_CASE("Supervisor binary selection and crash recovery", "[update][supervisor
     CHECK(sel->exec_path == opts.image_bin_path);
     CHECK_FALSE(sel->using_managed_binary);
   }
+}
 
-  // 8. Tampered managed binary or missing .manifest/.sig is unlinked and never executed.
+TEST_CASE("Supervisor boot integrity and restartable recovery", "[update][supervisor][signature]") {
+  const NXDROP_TU::TempDirGuard tmp("nxdrop_sup_boot_sec");
+  const NXDROP_TU::EphemeralMlDsa87Key key;
+  const std::vector<OwnedTrustedReleaseKey> trusted = {key.to_owned("test-key-1")};
+
+  const auto make_fake_bin = [&](const std::filesystem::path &path, std::string_view ver,
+                                 std::string_view action = "exit0") {
+    REQUIRE(write_file_atomic(path.string(), NXDROP_TU::make_preflight_helper_elf(ver, action), 0755U).has_value());
+  };
+  const auto make_signed_bin = [&](const std::filesystem::path &path, std::string_view ver,
+                                   std::string_view target = "linux-x86_64", std::string_view action = "exit0") {
+    NXDROP_TU::write_signed_binary(path, NXDROP_TU::make_preflight_helper_elf(ver, action), ver, key, "test-key-1",
+                                   target, 0755U);
+  };
+  const auto make_opts = [&](const std::filesystem::path &case_dir) {
+    std::filesystem::create_directories(case_dir / "bin");
+    std::filesystem::create_directories(case_dir / "staging");
+    return SupervisorOptions{
+        .image_bin_path = (case_dir / "image_nxdrop").string(),
+        .update_bin_dir = (case_dir / "bin").string(),
+        .staging_dir = (case_dir / "staging").string(),
+        .config_path = {},
+        .worker_args = {},
+        .trusted_keys_override = trusted,
+        .target_override = std::string("linux-x86_64"),
+    };
+  };
+
+  // 1. Restartable crash recovery: pending_update with mixed managed metadata still restores intact nxdrop.prev*.
+  {
+    const auto dir = tmp.path / "rec_prev_restartable";
+    const auto opts = make_opts(dir);
+    make_fake_bin(opts.image_bin_path, "0.1.2");
+    make_signed_bin(dir / "bin" / "nxdrop", "0.2.0");
+    make_signed_bin(dir / "bin" / "nxdrop.prev", "0.1.5");
+    // Simulate a crash after partial managed metadata replacement while nxdrop.prev* remains complete.
+    REQUIRE(std::filesystem::copy_file(dir / "bin" / "nxdrop.prev.manifest", dir / "bin" / "nxdrop.manifest",
+                                       std::filesystem::copy_options::overwrite_existing));
+    REQUIRE(write_file_atomic((dir / "bin" / "pending_update").string(), "0.1.5 -> 0.2.0\n", 0644U).has_value());
+    const auto sel = supervisor_detail::recover_and_select_binary(opts, "0.1.2");
+    REQUIRE(sel.has_value());
+    CHECK(sel->recovered_from_crash);
+    CHECK(sel->exec_path == (dir / "bin" / "nxdrop").string());
+    CHECK(sel->using_managed_binary);
+    REQUIRE(sel->version.has_value());
+    if (sel->version.has_value()) {
+      CHECK(format_semver(*sel->version) == "0.1.5");
+    }
+    CHECK_FALSE(std::filesystem::exists(dir / "bin" / "pending_update"));
+    CHECK_FALSE(std::filesystem::exists(dir / "bin" / "nxdrop.prev"));
+    CHECK_FALSE(std::filesystem::exists(dir / "bin" / "nxdrop.prev.manifest"));
+    CHECK_FALSE(std::filesystem::exists(dir / "bin" / "nxdrop.prev.sig"));
+    CHECK(std::filesystem::exists(dir / "bin" / "nxdrop.manifest"));
+    CHECK(std::filesystem::exists(dir / "bin" / "nxdrop.sig"));
+    CHECK(sel->boot_info.last_rollback_reason.contains("restored prior binary"));
+  }
+
+  // 2. Tampered managed binary or missing .manifest/.sig is unlinked without spawning any child process.
   {
     const auto dir = tmp.path / "tampered_boot";
     const auto opts = make_opts(dir);
-    const std::filesystem::path marker = dir / "evil_executed";
     make_fake_bin(opts.image_bin_path, "0.1.2");
     make_signed_bin(dir / "bin" / "nxdrop", "0.2.0");
-    make_fake_bin(dir / "bin" / "nxdrop", "0.2.0", "touch_evil");
+    make_fake_bin(dir / "bin" / "nxdrop", "0.2.0", "fail_version");
+    struct rusage ru_before{};
+    struct rusage ru_after{};
+    REQUIRE(::getrusage(RUSAGE_CHILDREN, &ru_before) == 0);
     const auto sel = supervisor_detail::recover_and_select_binary(opts, "0.1.2");
+    REQUIRE(::getrusage(RUSAGE_CHILDREN, &ru_after) == 0);
     REQUIRE(sel.has_value());
     CHECK(sel->exec_path == opts.image_bin_path);
     CHECK_FALSE(sel->using_managed_binary);
-    CHECK_FALSE(std::filesystem::exists(marker));
+    CHECK(ru_after.ru_minflt == ru_before.ru_minflt);
+    CHECK(ru_after.ru_majflt == ru_before.ru_majflt);
     CHECK_FALSE(std::filesystem::exists(dir / "bin" / "nxdrop"));
     CHECK_FALSE(std::filesystem::exists(dir / "bin" / "nxdrop.manifest"));
     CHECK_FALSE(std::filesystem::exists(dir / "bin" / "nxdrop.sig"));
@@ -964,14 +1027,18 @@ TEST_CASE("Supervisor binary selection and crash recovery", "[update][supervisor
   {
     const auto dir = tmp.path / "missing_meta_boot";
     const auto opts = make_opts(dir);
-    const std::filesystem::path marker = dir / "evil_executed";
     make_fake_bin(opts.image_bin_path, "0.1.2");
-    make_fake_bin(dir / "bin" / "nxdrop", "0.2.0", "touch_evil");
+    make_fake_bin(dir / "bin" / "nxdrop", "0.2.0", "fail_version");
+    struct rusage ru_before{};
+    struct rusage ru_after{};
+    REQUIRE(::getrusage(RUSAGE_CHILDREN, &ru_before) == 0);
     const auto sel = supervisor_detail::recover_and_select_binary(opts, "0.1.2");
+    REQUIRE(::getrusage(RUSAGE_CHILDREN, &ru_after) == 0);
     REQUIRE(sel.has_value());
     CHECK(sel->exec_path == opts.image_bin_path);
     CHECK_FALSE(sel->using_managed_binary);
-    CHECK_FALSE(std::filesystem::exists(marker));
+    CHECK(ru_after.ru_minflt == ru_before.ru_minflt);
+    CHECK(ru_after.ru_majflt == ru_before.ru_majflt);
     CHECK_FALSE(std::filesystem::exists(dir / "bin" / "nxdrop"));
   }
 
@@ -990,17 +1057,22 @@ TEST_CASE("Supervisor binary selection and crash recovery", "[update][supervisor
     CHECK_FALSE(std::filesystem::exists(dir / "bin" / "nxdrop"));
   }
 
-  // 10. Unverified nxdrop.prev is never executed when populating boot_info.
+  // 10. Unverified nxdrop.prev is never probed or executed when populating boot_info.
   {
     const auto dir = tmp.path / "unverified_prev_boot";
     const auto opts = make_opts(dir);
-    const std::filesystem::path marker = dir / "prev_executed";
     make_fake_bin(opts.image_bin_path, "0.1.2");
-    make_fake_bin(dir / "bin" / "nxdrop.prev", "0.1.0", "touch_prev");
+    make_fake_bin(dir / "bin" / "nxdrop.prev", "0.1.0");
+    struct rusage ru_before{};
+    struct rusage ru_after{};
+    REQUIRE(::getrusage(RUSAGE_CHILDREN, &ru_before) == 0);
     const auto sel = supervisor_detail::recover_and_select_binary(opts, "0.1.2");
+    REQUIRE(::getrusage(RUSAGE_CHILDREN, &ru_after) == 0);
     REQUIRE(sel.has_value());
     CHECK_FALSE(sel->boot_info.rollback_available);
-    CHECK_FALSE(std::filesystem::exists(marker));
+    CHECK(sel->boot_info.rollback_version.empty());
+    CHECK(ru_after.ru_minflt == ru_before.ru_minflt);
+    CHECK(ru_after.ru_majflt == ru_before.ru_majflt);
   }
 }
 
@@ -1697,17 +1769,19 @@ TEST_CASE("Supervisor rejects tampered, untrusted, wrong-target, downgrade, and 
   REQUIRE(write_file_atomic(image_bin.string(), NXDROP_TU::make_preflight_helper_elf("0.2.0", "sec_v020"), 0755U)
               .has_value());
 
-  const std::string evil_021 = NXDROP_TU::make_preflight_helper_elf("0.2.1", "touch_preflight");
+  // Use fail_version_touch_preflight so running preflight before integrity verification would return
+  // "candidate binary --version failed" (caught by sec_v020), while worker execution would create preflight_marker.
+  const std::string evil_021 = NXDROP_TU::make_preflight_helper_elf("0.2.1", "fail_version_touch_preflight");
   NXDROP_TU::write_signed_binary(tmp.path / "case_tampered_bin", evil_021, "0.2.1", key1, "key-1", "linux-x86_64");
   NXDROP_TU::write_signed_binary(tmp.path / "case_valid_021", evil_021, "0.2.1", key1, "key-1", "linux-x86_64");
   NXDROP_TU::write_signed_binary(tmp.path / "case_wrong_key", evil_021, "0.2.1", key2, "key-2", "linux-x86_64");
   NXDROP_TU::write_signed_binary(tmp.path / "case_wrong_target", evil_021, "0.2.1", key1, "key-1", "linux-arm64");
   NXDROP_TU::write_signed_binary(tmp.path / "case_downgrade",
-                                 NXDROP_TU::make_preflight_helper_elf("0.1.5", "touch_preflight"), "0.1.5", key1,
-                                 "key-1", "linux-x86_64");
+                                 NXDROP_TU::make_preflight_helper_elf("0.1.5", "fail_version_touch_preflight"), "0.1.5",
+                                 key1, "key-1", "linux-x86_64");
   NXDROP_TU::write_signed_binary(tmp.path / "case_replay",
-                                 NXDROP_TU::make_preflight_helper_elf("0.2.0", "touch_preflight"), "0.2.0", key1,
-                                 "key-1", "linux-x86_64");
+                                 NXDROP_TU::make_preflight_helper_elf("0.2.0", "fail_version_touch_preflight"), "0.2.0",
+                                 key1, "key-1", "linux-x86_64");
 
   const SupervisorOptions opts{
       .image_bin_path = image_bin.string(),
@@ -1834,7 +1908,9 @@ TEST_CASE("Supervisor rollback verification rejects tampered backup and swaps ma
     REQUIRE(write_file_atomic(img.string(), NXDROP_TU::make_preflight_helper_elf("0.2.0", "rb_tampered_v020"), 0755U)
                 .has_value());
 
-    const std::string evil_prev = NXDROP_TU::make_preflight_helper_elf("0.1.5", "touch_prev");
+    // fail_version_touch_prev makes preflight observable ("candidate binary --version failed") and
+    // worker execution observable (prev_exec_marker).
+    const std::string evil_prev = NXDROP_TU::make_preflight_helper_elf("0.1.5", "fail_version_touch_prev");
     NXDROP_TU::write_signed_binary(dir / "bin" / "nxdrop.prev", evil_prev, "0.1.5", key, "key-1", "linux-x86_64");
     REQUIRE(write_file_atomic((dir / "bin" / "nxdrop.prev").string(), evil_prev + "#tamper\n", 0755U).has_value());
 
@@ -1859,7 +1935,9 @@ TEST_CASE("Supervisor rollback verification rejects tampered backup and swaps ma
     CHECK_FALSE(std::filesystem::exists(prev_exec_marker));
     const auto res_text = read_file_to_string(result_path.string(), 1024U);
     REQUIRE(res_text.has_value());
-    CHECK(*res_text == "RB_REJECTED\n");
+    CHECK(res_text->starts_with("ERR\n"));
+    CHECK(res_text->contains("binary size does not match expected"));
+    CHECK_FALSE(res_text->contains("--version"));
   }
 
   // Part B: valid managed-to-managed rollback swaps both binary and .manifest/.sig.

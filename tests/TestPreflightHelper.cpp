@@ -303,14 +303,11 @@ int run_worker_action(std::string_view action, int sup_fd) {
   const std::filesystem::path base_dir = bin_dir.parent_path();
   const std::filesystem::path staging_dir(staging_str);
 
-  if (action == "touch_evil") {
-    return write_file(base_dir / "evil_executed", "1\n", 0644U, false) ? 0 : 12;
-  }
-  if (action == "touch_preflight") {
-    return write_file(base_dir / "preflight_ran", "1\n", 0644U, false) ? 0 : 12;
-  }
-  if (action == "touch_prev") {
+  if (action == "fail_version_touch_prev") {
     return write_file(base_dir / "prev_executed", "1\n", 0644U, false) ? 0 : 12;
+  }
+  if (action == "fail_version_touch_preflight") {
+    return write_file(base_dir / "preflight_ran", "1\n", 0644U, false) ? 0 : 12;
   }
 
   if (action == "e2e_v020") {
@@ -383,38 +380,41 @@ int run_worker_action(std::string_view action, int sup_fd) {
     const auto assert_cleaned = [](const std::filesystem::path &p) {
       return !path_lexists(p) && !path_lexists(p.string() + ".manifest") && !path_lexists(p.string() + ".sig");
     };
+    const auto expect_integrity_err = [](const std::string &reply, std::string_view expected_substr) {
+      return reply.starts_with("ERR\n") && !reply.contains("--version") && reply.contains(expected_substr);
+    };
     const auto t1 = staging_dir / "nxdrop.t1";
     if (!stage_triplet_from_base(base_dir / "case_tampered_bin", t1, true, false) ||
-        !ipc_rpc(sup_fd, "APPLY\nnxdrop.t1\n0.2.1").starts_with("ERR\n") || !assert_cleaned(t1)) {
+        !expect_integrity_err(ipc_rpc(sup_fd, "APPLY\nnxdrop.t1\n0.2.1"), "staged binary") || !assert_cleaned(t1)) {
       return 41;
     }
     const auto t2 = staging_dir / "nxdrop.t2";
     if (!stage_triplet_from_base(base_dir / "case_valid_021", t2, false, true) ||
-        !ipc_rpc(sup_fd, "APPLY\nnxdrop.t2\n0.2.1").starts_with("ERR\n") || !assert_cleaned(t2)) {
+        !expect_integrity_err(ipc_rpc(sup_fd, "APPLY\nnxdrop.t2\n0.2.1"), "signature") || !assert_cleaned(t2)) {
       return 42;
     }
     const auto t3 = staging_dir / "nxdrop.t3";
     if (!stage_triplet_from_base(base_dir / "case_wrong_key", t3) ||
-        !ipc_rpc(sup_fd, "APPLY\nnxdrop.t3\n0.2.1").starts_with("ERR\n")) {
+        !expect_integrity_err(ipc_rpc(sup_fd, "APPLY\nnxdrop.t3\n0.2.1"), "signature")) {
       return 43;
     }
     const auto t4 = staging_dir / "nxdrop.t4";
     if (!stage_triplet_from_base(base_dir / "case_wrong_target", t4) ||
-        !ipc_rpc(sup_fd, "APPLY\nnxdrop.t4\n0.2.1").starts_with("ERR\n")) {
+        !expect_integrity_err(ipc_rpc(sup_fd, "APPLY\nnxdrop.t4\n0.2.1"), "target")) {
       return 44;
     }
     const auto t5 = staging_dir / "nxdrop.t5";
     if (!stage_triplet_from_base(base_dir / "case_downgrade", t5) ||
-        !ipc_rpc(sup_fd, "APPLY\nnxdrop.t5\n0.1.5").starts_with("ERR\n")) {
+        !expect_integrity_err(ipc_rpc(sup_fd, "APPLY\nnxdrop.t5\n0.1.5"), "newer")) {
       return 45;
     }
     const auto t6 = staging_dir / "nxdrop.t6";
     if (!stage_triplet_from_base(base_dir / "case_replay", t6) ||
-        !ipc_rpc(sup_fd, "APPLY\nnxdrop.t6\n0.2.0").starts_with("ERR\n")) {
+        !expect_integrity_err(ipc_rpc(sup_fd, "APPLY\nnxdrop.t6\n0.2.0"), "newer")) {
       return 46;
     }
     const std::string long_req = "APPLY\n" + std::string(120U, 'a') + "\n0.2.1";
-    if (!ipc_rpc(sup_fd, long_req).starts_with("ERR\n")) {
+    if (!expect_integrity_err(ipc_rpc(sup_fd, long_req), "filename")) {
       return 47;
     }
     return write_file(base_dir / "sec_results.txt", "ALL_REJECTED\n", 0644U, false) ? 0 : 48;
@@ -451,10 +451,11 @@ int run_worker_action(std::string_view action, int sup_fd) {
     if (!bi.starts_with("OK\n0\t")) {
       return 70;
     }
-    if (!ipc_rpc(sup_fd, "ROLLBACK").starts_with("ERR\n")) {
+    const std::string rb_reply = ipc_rpc(sup_fd, "ROLLBACK");
+    if (!rb_reply.starts_with("ERR\n")) {
       return 71;
     }
-    return write_file(base_dir / "rb_res.txt", "RB_REJECTED\n", 0644U, false) ? 0 : 72;
+    return write_file(base_dir / "rb_res.txt", rb_reply + "\n", 0644U, false) ? 0 : 72;
   }
 
   if (action == "rb_swap_v030") {
@@ -491,7 +492,8 @@ int main(int argc, char **argv) { // NOLINT(misc-const-correctness)
     for (int i = 1; i < argc; ++i) {
       const std::string_view arg(argv[i]);
       if (arg == "--version") {
-        if (action == "fail_version") {
+        if (action == "fail_version" || action == "fail_version_touch_prev" ||
+            action == "fail_version_touch_preflight") {
           return 1;
         }
         std::println("nxdrop {}", ver);

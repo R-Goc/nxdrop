@@ -1014,7 +1014,7 @@ TEST_CASE("run_preflight succeeds on real nxdrop binary under preflight sandbox"
   const std::optional<SemVer> expected = parse_semver(kVersion);
   REQUIRE(expected.has_value());
   std::optional<SemVer> detected;
-  const Status pf = update_detail::run_preflight(NXDROP_BIN_PATH, config_path.string(), expected, &detected);
+  const Status pf = update_detail::run_preflight(NXDROP_BIN_PATH, config_path.string(), std::nullopt, &detected);
   INFO("Preflight error: " << (pf ? std::string{} : pf.error().message));
   REQUIRE(pf.has_value());
   REQUIRE(detected.has_value());
