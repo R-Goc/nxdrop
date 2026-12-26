@@ -1518,7 +1518,11 @@ TEST_CASE("Release signature file parsing and validation", "[update][signature]"
 }
 
 TEST_CASE("ML-DSA-87 manifest signature verification and rotation", "[update][signature]") {
-  CHECK(update_detail::default_trusted_release_keys().empty());
+  for (const TrustedReleaseKey &key : update_detail::default_trusted_release_keys()) {
+    CHECK_FALSE(key.key_id.empty());
+    CHECK(key.algorithm == ReleaseSignatureAlgorithm::MlDsa87);
+    CHECK(key.public_key.size() == kMlDsa87PublicKeyBytes);
+  }
 
   const NXDROP_TU::EphemeralMlDsa87Key key1;
   const NXDROP_TU::EphemeralMlDsa87Key key2;
