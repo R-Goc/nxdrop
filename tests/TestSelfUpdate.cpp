@@ -13,9 +13,11 @@
 #include <fcntl.h>
 #include <filesystem>
 #include <format>
+#include <fstream>
 #include <httplib.h>
 #include <mutex>
 #include <netinet/in.h>
+#include <openssl/evp.h>
 #include <string>
 #include <string_view>
 #include <sys/socket.h>
@@ -23,6 +25,7 @@
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
+#include <update/ReleaseSignature.hpp>
 #include <update/SelfUpdater.hpp>
 #include <update/Supervisor.hpp>
 #include <vector>
@@ -1128,4 +1131,389 @@ TEST_CASE("Supervisor rejects overlapping or symlink-aliased staging_dir and upd
   CHECK_FALSE(supervisor_detail::recover_and_select_binary(symlink_opts, "0.1.2").has_value());
   CHECK(run_supervisor(symlink_opts) != 0);
   CHECK(std::filesystem::exists(managed_bin));
+}
+
+namespace {
+namespace NXDROP_TU {
+
+std::string encode_base64_for_test(std::span<const std::uint8_t> data) {
+  static constexpr char kAlphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  std::string out;
+  out.reserve(((data.size() + 2U) / 3U) * 4U);
+  for (std::size_t i = 0; i < data.size(); i += 3U) {
+    const std::uint32_t b0 = data[i];
+    const bool has_b1 = (i + 1U) < data.size();
+    const bool has_b2 = (i + 2U) < data.size();
+    const std::uint32_t b1 = has_b1 ? data[i + 1U] : 0U;
+    const std::uint32_t b2 = has_b2 ? data[i + 2U] : 0U;
+    const std::uint32_t triple = (b0 << 16) | (b1 << 8) | b2;
+    out.push_back(kAlphabet[(triple >> 18) & 0x3FU]);
+    out.push_back(kAlphabet[(triple >> 12) & 0x3FU]);
+    out.push_back(has_b1 ? kAlphabet[(triple >> 6) & 0x3FU] : '=');
+    out.push_back(has_b2 ? kAlphabet[triple & 0x3FU] : '=');
+  }
+  return out;
+}
+
+struct EphemeralMlDsa87Key {
+  EVP_PKEY *pkey{nullptr};
+  std::array<std::uint8_t, kMlDsa87PublicKeyBytes> raw_pub{};
+
+  EphemeralMlDsa87Key() {
+    pkey = EVP_PKEY_Q_keygen(nullptr, nullptr, "ML-DSA-87");
+    REQUIRE(pkey != nullptr);
+    std::size_t pub_len = raw_pub.size();
+    REQUIRE(EVP_PKEY_get_raw_public_key(pkey, raw_pub.data(), &pub_len) == 1);
+    REQUIRE(pub_len == kMlDsa87PublicKeyBytes);
+  }
+  ~EphemeralMlDsa87Key() {
+    if (pkey != nullptr) {
+      EVP_PKEY_free(pkey);
+    }
+  }
+  EphemeralMlDsa87Key(const EphemeralMlDsa87Key &) = delete;
+  EphemeralMlDsa87Key &operator=(const EphemeralMlDsa87Key &) = delete;
+
+  std::vector<std::uint8_t> sign(std::string_view message) const {
+    EVP_MD_CTX *ctx = EVP_MD_CTX_new();
+    REQUIRE(ctx != nullptr);
+    REQUIRE(EVP_DigestSignInit_ex(ctx, nullptr, nullptr, nullptr, nullptr, pkey, nullptr) == 1);
+    std::size_t sig_len = kMlDsa87SignatureBytes;
+    std::vector<std::uint8_t> sig(sig_len);
+    const auto *msg_ptr = reinterpret_cast<const unsigned char *>(message.data());
+    REQUIRE(EVP_DigestSign(ctx, sig.data(), &sig_len, msg_ptr, message.size()) == 1);
+    REQUIRE(sig_len == kMlDsa87SignatureBytes);
+    sig.resize(sig_len);
+    EVP_MD_CTX_free(ctx);
+    return sig;
+  }
+};
+
+std::string make_valid_manifest() {
+  return "nxdrop-release-manifest-v1\n"
+         "tag=v0.2.0\n"
+         "version=0.2.0\n"
+         "channel=stable\n"
+         "published_at=2026-12-25T20:00:00Z\n"
+         "artifact linux-x86_64 archive=nxdrop-v0.2.0-linux-x86_64.tar.zst "
+         "archive_sha256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef archive_size=123456 "
+         "binary_sha256=fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210 binary_size=234567\n"
+         "artifact linux-arm64 archive=nxdrop-v0.2.0-linux-arm64.tar.zst "
+         "archive_sha256=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa archive_size=111111 "
+         "binary_sha256=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb binary_size=222222\n";
+}
+
+} // namespace NXDROP_TU
+} // namespace
+
+TEST_CASE("Release manifest parsing and validation", "[update][signature]") {
+  const std::string valid = NXDROP_TU::make_valid_manifest();
+  const auto parsed = update_detail::parse_release_manifest(valid);
+  REQUIRE(parsed.has_value());
+  CHECK(parsed->tag == "v0.2.0");
+  CHECK(format_semver(parsed->version) == "0.2.0");
+  CHECK(parsed->channel == UpdateChannel::Stable);
+  CHECK(parsed->published_at == "2026-12-25T20:00:00Z");
+  REQUIRE(parsed->artifacts.size() == 2U);
+
+  const auto *x86 = update_detail::find_manifest_artifact(*parsed, "linux-x86_64");
+  REQUIRE(x86 != nullptr);
+  CHECK(x86->archive_name == "nxdrop-v0.2.0-linux-x86_64.tar.zst");
+  CHECK(x86->archive_size == 123456U);
+  CHECK(x86->binary_size == 234567U);
+  CHECK(x86->archive_sha256[0] == 0x01U);
+  CHECK(x86->binary_sha256[0] == 0xFEU);
+  CHECK(update_detail::find_manifest_artifact(*parsed, "linux-riscv64") == nullptr);
+
+  // Prerelease on prerelease channel is valid.
+  const std::string valid_pre =
+      "nxdrop-release-manifest-v1\n"
+      "tag=v0.2.0-rc.1\n"
+      "version=0.2.0-rc.1\n"
+      "channel=prerelease\n"
+      "published_at=2026-12-25T20:00:00Z\n"
+      "artifact linux-x86_64 archive=nxdrop-v0.2.0-rc.1-linux-x86_64.tar.zst "
+      "archive_sha256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef archive_size=1024 "
+      "binary_sha256=fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210 binary_size=2048\n";
+  CHECK(update_detail::parse_release_manifest(valid_pre).has_value());
+
+  // Rejection cases
+  CHECK_FALSE(update_detail::parse_release_manifest("").has_value());
+  CHECK_FALSE(update_detail::parse_release_manifest("bad-header\n").has_value());
+  CHECK_FALSE(update_detail::parse_release_manifest(valid + "\n").has_value());
+  CHECK_FALSE(update_detail::parse_release_manifest(valid + "extra=1\n").has_value());
+
+  // CR and NUL rejected
+  {
+    std::string with_cr = valid;
+    with_cr.insert(with_cr.find('\n'), 1U, '\r');
+    CHECK_FALSE(update_detail::parse_release_manifest(with_cr).has_value());
+    std::string with_nul = valid;
+    with_nul.push_back('\0');
+    CHECK_FALSE(update_detail::parse_release_manifest(with_nul).has_value());
+  }
+
+  // Tag/version mismatch and prerelease on stable channel
+  CHECK_FALSE(
+      update_detail::parse_release_manifest(std::string(valid).replace(valid.find("tag=v0.2.0"), 10, "tag=v0.2.1"))
+          .has_value());
+  CHECK_FALSE(update_detail::parse_release_manifest(
+                  std::string(valid_pre).replace(valid_pre.find("channel=prerelease"), 18, "channel=stable"))
+                  .has_value());
+
+  // Duplicate target
+  const std::string dup_target =
+      "nxdrop-release-manifest-v1\n"
+      "tag=v0.2.0\n"
+      "version=0.2.0\n"
+      "channel=stable\n"
+      "published_at=2026-12-25T20:00:00Z\n"
+      "artifact linux-x86_64 archive=a.tar.zst "
+      "archive_sha256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef archive_size=10 "
+      "binary_sha256=fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210 binary_size=20\n"
+      "artifact linux-x86_64 archive=b.tar.zst "
+      "archive_sha256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef archive_size=10 "
+      "binary_sha256=fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210 binary_size=20\n";
+  CHECK_FALSE(update_detail::parse_release_manifest(dup_target).has_value());
+
+  // Oversized archive / binary
+  const std::string big_archive = std::format(
+      "nxdrop-release-manifest-v1\ntag=v0.2.0\nversion=0.2.0\nchannel=stable\npublished_at=2026-12-25T20:00:00Z\n"
+      "artifact linux-x86_64 archive=a.tar.zst "
+      "archive_sha256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef archive_size={} "
+      "binary_sha256=fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210 binary_size=20\n",
+      kMaxArchiveCompressedBytes + 1U);
+  CHECK_FALSE(update_detail::parse_release_manifest(big_archive).has_value());
+
+  const std::string big_binary = std::format(
+      "nxdrop-release-manifest-v1\ntag=v0.2.0\nversion=0.2.0\nchannel=stable\npublished_at=2026-12-25T20:00:00Z\n"
+      "artifact linux-x86_64 archive=a.tar.zst "
+      "archive_sha256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef archive_size=10 "
+      "binary_sha256=fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210 binary_size={}\n",
+      kMaxArchiveDecompressedBytes + 1U);
+  CHECK_FALSE(update_detail::parse_release_manifest(big_binary).has_value());
+
+  // Uppercase hex rejected
+  const std::string upper_hex =
+      "nxdrop-release-manifest-v1\ntag=v0.2.0\nversion=0.2.0\nchannel=stable\npublished_at=2026-12-25T20:00:00Z\n"
+      "artifact linux-x86_64 archive=a.tar.zst "
+      "archive_sha256=0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef archive_size=10 "
+      "binary_sha256=fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210 binary_size=20\n";
+  CHECK_FALSE(update_detail::parse_release_manifest(upper_hex).has_value());
+
+  // Unsafe archive name rejected
+  const std::string bad_archive =
+      "nxdrop-release-manifest-v1\ntag=v0.2.0\nversion=0.2.0\nchannel=stable\npublished_at=2026-12-25T20:00:00Z\n"
+      "artifact linux-x86_64 archive=../evil.tar.zst "
+      "archive_sha256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef archive_size=10 "
+      "binary_sha256=fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210 binary_size=20\n";
+  CHECK_FALSE(update_detail::parse_release_manifest(bad_archive).has_value());
+
+  // Oversized manifest rejected
+  std::string oversized(kMaxReleaseManifestBytes + 1U, 'a');
+  CHECK_FALSE(update_detail::parse_release_manifest(oversized).has_value());
+}
+
+TEST_CASE("Release signature file parsing and validation", "[update][signature]") {
+  std::vector<std::uint8_t> fake_sig(kMlDsa87SignatureBytes, 0x42U);
+  const std::string b64 = NXDROP_TU::encode_base64_for_test(fake_sig);
+
+  const std::string valid_sig = std::format("nxdrop-sig-v1\nml-dsa-87 key-2026a {}\n", b64);
+  const auto parsed = update_detail::parse_release_signature_file(valid_sig);
+  REQUIRE(parsed.has_value());
+  REQUIRE(parsed->size() == 1U);
+  CHECK((*parsed)[0].algorithm == ReleaseSignatureAlgorithm::MlDsa87);
+  CHECK((*parsed)[0].key_id == "key-2026a");
+  CHECK((*parsed)[0].signature == fake_sig);
+
+  // Bad header, wrong algorithm, no sigs
+  CHECK_FALSE(update_detail::parse_release_signature_file("wrong-header\n").has_value());
+  CHECK_FALSE(update_detail::parse_release_signature_file("nxdrop-sig-v1\n").has_value());
+  CHECK_FALSE(update_detail::parse_release_signature_file(std::format("nxdrop-sig-v1\ned25519 key-2026a {}\n", b64))
+                  .has_value());
+
+  // Invalid base64 and wrong decoded length
+  CHECK_FALSE(
+      update_detail::parse_release_signature_file("nxdrop-sig-v1\nml-dsa-87 key-2026a not!base64\n").has_value());
+  std::vector<std::uint8_t> short_sig(kMlDsa87SignatureBytes - 1U, 0x42U);
+  CHECK_FALSE(update_detail::parse_release_signature_file(
+                  std::format("nxdrop-sig-v1\nml-dsa-87 key-2026a {}\n", NXDROP_TU::encode_base64_for_test(short_sig)))
+                  .has_value());
+
+  // Non-canonical base64 padding bits rejected
+  std::string bad_pad = b64;
+  REQUIRE(bad_pad.ends_with("=="));
+  bad_pad[bad_pad.size() - 3U] = 'B'; // sets low bit in padding region
+  CHECK_FALSE(
+      update_detail::parse_release_signature_file(std::format("nxdrop-sig-v1\nml-dsa-87 key-2026a {}\n", bad_pad))
+          .has_value());
+
+  // Duplicate key_id rejected
+  const std::string dup_key = std::format("nxdrop-sig-v1\nml-dsa-87 key-1 {}\nml-dsa-87 key-1 {}\n", b64, b64);
+  CHECK_FALSE(update_detail::parse_release_signature_file(dup_key).has_value());
+
+  // >4 signatures rejected
+  const std::string five_sigs = std::format(
+      "nxdrop-sig-v1\nml-dsa-87 k1 {}\nml-dsa-87 k2 {}\nml-dsa-87 k3 {}\nml-dsa-87 k4 {}\nml-dsa-87 k5 {}\n", b64, b64,
+      b64, b64, b64);
+  CHECK_FALSE(update_detail::parse_release_signature_file(five_sigs).has_value());
+
+  // 4 signatures accepted
+  const std::string four_sigs = std::format(
+      "nxdrop-sig-v1\nml-dsa-87 k1 {}\nml-dsa-87 k2 {}\nml-dsa-87 k3 {}\nml-dsa-87 k4 {}\n", b64, b64, b64, b64);
+  CHECK(update_detail::parse_release_signature_file(four_sigs).has_value());
+}
+
+TEST_CASE("ML-DSA-87 manifest signature verification and rotation", "[update][signature]") {
+  CHECK(update_detail::default_trusted_release_keys().empty());
+
+  const NXDROP_TU::EphemeralMlDsa87Key key1;
+  const NXDROP_TU::EphemeralMlDsa87Key key2;
+
+  const std::string manifest = NXDROP_TU::make_valid_manifest();
+  auto sig1 = key1.sign(manifest);
+  auto sig2 = key2.sign(manifest);
+
+  const std::string sig_text_1 =
+      std::format("nxdrop-sig-v1\nml-dsa-87 key-2026a {}\n", NXDROP_TU::encode_base64_for_test(sig1));
+  const std::string sig_text_dual =
+      std::format("nxdrop-sig-v1\nml-dsa-87 key-2026a {}\nml-dsa-87 key-2026b {}\n",
+                  NXDROP_TU::encode_base64_for_test(sig1), NXDROP_TU::encode_base64_for_test(sig2));
+
+  const std::array<TrustedReleaseKey, 1> trust_key1 = {{
+      TrustedReleaseKey{
+          .key_id = "key-2026a",
+          .algorithm = ReleaseSignatureAlgorithm::MlDsa87,
+          .public_key = key1.raw_pub,
+      },
+  }};
+  const std::array<TrustedReleaseKey, 1> trust_key2 = {{
+      TrustedReleaseKey{
+          .key_id = "key-2026b",
+          .algorithm = ReleaseSignatureAlgorithm::MlDsa87,
+          .public_key = key2.raw_pub,
+      },
+  }};
+
+  // Valid verify
+  const auto ok = update_detail::verify_release_manifest(manifest, sig_text_1, trust_key1);
+  REQUIRE(ok.has_value());
+  CHECK(ok->tag == "v0.2.0");
+
+  // Empty trusted keys fails closed
+  CHECK_FALSE(update_detail::verify_release_manifest(manifest, sig_text_1, {}).has_value());
+
+  // Wrong key fails
+  CHECK_FALSE(update_detail::verify_release_manifest(manifest, sig_text_1, trust_key2).has_value());
+
+  // Tampered manifest fails
+  std::string tampered = manifest;
+  tampered.replace(tampered.find("123456"), 6, "123457");
+  CHECK_FALSE(update_detail::verify_release_manifest(tampered, sig_text_1, trust_key1).has_value());
+
+  // Tampered signature bitflip fails
+  auto flipped_sig = sig1;
+  flipped_sig[17] ^= 0x01U;
+  const std::string sig_text_flipped =
+      std::format("nxdrop-sig-v1\nml-dsa-87 key-2026a {}\n", NXDROP_TU::encode_base64_for_test(flipped_sig));
+  CHECK_FALSE(update_detail::verify_release_manifest(manifest, sig_text_flipped, trust_key1).has_value());
+
+  // Dual-key rotation: verifier trusts only key 2
+  const auto rotated = update_detail::verify_release_manifest(manifest, sig_text_dual, trust_key2);
+  REQUIRE(rotated.has_value());
+  CHECK(rotated->tag == "v0.2.0");
+
+  // SHA-256 bytes and constant-time equality helper
+  const std::string_view payload = "nxdrop-sha256-test";
+  const auto digest = update_detail::compute_sha256_bytes(
+      std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t *>(payload.data()), payload.size()));
+  REQUIRE(digest.has_value());
+  auto digest_copy = *digest;
+  CHECK(update_detail::sha256_bytes_equal(*digest, digest_copy));
+  digest_copy[0] ^= 0x01U;
+  CHECK_FALSE(update_detail::sha256_bytes_equal(*digest, digest_copy));
+}
+
+TEST_CASE("Cross-tool verification of release_sign.py output in C++", "[update][signature]") {
+  const std::filesystem::path script =
+      std::filesystem::path(__FILE__).parent_path().parent_path() / "scripts" / "release_sign.py";
+  REQUIRE(std::filesystem::exists(script));
+
+  const NXDROP_TU::TempDirGuard tmp("nxdrop_sig_xtool");
+  const auto priv_pem = tmp.path / "release.pem";
+  const auto keys_hpp = tmp.path / "ReleaseKeys.hpp";
+  const auto dist_dir = tmp.path / "dist";
+  std::filesystem::create_directories(dist_dir);
+
+  const std::string pkg_name = "nxdrop-v0.2.0-linux-x86_64";
+  const auto archive_path = dist_dir / (pkg_name + ".tar.zst");
+  const auto bin_meta_path = dist_dir / (pkg_name + ".bin.sha256");
+  {
+    std::ofstream archive_out(archive_path, std::ios::binary);
+    archive_out << "fake-zstd-archive-payload";
+  }
+  {
+    std::ofstream meta_out(bin_meta_path, std::ios::binary);
+    meta_out << "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef 4096\n";
+  }
+
+  const auto manifest_path = tmp.path / "RELEASE_MANIFEST.txt";
+  const auto sig_path = tmp.path / "RELEASE_MANIFEST.txt.sig";
+
+  const auto r_keygen = update_detail::exec_capture(
+      script.string(),
+      {"keygen", "--key-id", "ci-test-1", "--private-out", priv_pem.string(), "--header-out", keys_hpp.string()},
+      10000);
+  REQUIRE(r_keygen.has_value());
+  REQUIRE(r_keygen->exited_ok);
+
+  const auto r_manifest = update_detail::exec_capture(script.string(),
+                                                      {"manifest", "--tag", "v0.2.0", "--channel", "stable",
+                                                       "--published-at", "2026-12-25T20:00:00Z", "--dist-dir",
+                                                       dist_dir.string(), "--out", manifest_path.string()},
+                                                      10000);
+  REQUIRE(r_manifest.has_value());
+  REQUIRE(r_manifest->exited_ok);
+
+  const auto r_sign =
+      update_detail::exec_capture(script.string(),
+                                  {"sign", "--manifest", manifest_path.string(), "--key-id", "ci-test-1",
+                                   "--private-key", priv_pem.string(), "--out", sig_path.string()},
+                                  10000);
+  REQUIRE(r_sign.has_value());
+  REQUIRE(r_sign->exited_ok);
+
+  // Extract raw 2592-byte public key from the generated ReleaseKeys.hpp and verify in C++.
+  const auto header_text = update_detail::read_small_text_file(keys_hpp.string(), 65536U);
+  REQUIRE(header_text.has_value());
+  std::vector<std::uint8_t> pub_bytes;
+  pub_bytes.reserve(kMlDsa87PublicKeyBytes);
+  for (std::size_t pos = header_text->find("0x"); pos != std::string::npos; pos = header_text->find("0x", pos + 4U)) {
+    if (pos + 4U > header_text->size()) {
+      break;
+    }
+    const auto byte_val = static_cast<std::uint8_t>(std::stoul(header_text->substr(pos + 2U, 2U), nullptr, 16));
+    pub_bytes.push_back(byte_val);
+  }
+  REQUIRE(pub_bytes.size() == kMlDsa87PublicKeyBytes);
+
+  const auto manifest_text = read_file_to_string(manifest_path.string(), kMaxReleaseManifestBytes);
+  const auto sig_text = read_file_to_string(sig_path.string(), kMaxReleaseSigFileBytes);
+  REQUIRE(manifest_text.has_value());
+  REQUIRE(sig_text.has_value());
+
+  const std::array<TrustedReleaseKey, 1> trusted = {{
+      TrustedReleaseKey{
+          .key_id = "ci-test-1",
+          .algorithm = ReleaseSignatureAlgorithm::MlDsa87,
+          .public_key = pub_bytes,
+      },
+  }};
+  const auto verified = update_detail::verify_release_manifest(*manifest_text, *sig_text, trusted);
+  REQUIRE(verified.has_value());
+  CHECK(verified->tag == "v0.2.0");
+  CHECK(verified->channel == UpdateChannel::Stable);
+  REQUIRE(verified->artifacts.size() == 1U);
+  CHECK(verified->artifacts[0].target == "linux-x86_64");
+  CHECK(verified->artifacts[0].binary_size == 4096U);
 }
