@@ -71,16 +71,10 @@ struct EvpMdCtxDeleter {
 }
 
 [[nodiscard]] bool is_strict_ascii_lf_only(std::string_view text) noexcept {
-  for (const char ch : text) {
+  return std::ranges::all_of(text, [](char ch) noexcept {
     const auto c = static_cast<unsigned char>(ch);
-    if (c == '\n') {
-      continue;
-    }
-    if (c < 0x20U || c > 0x7EU) {
-      return false;
-    }
-  }
-  return true;
+    return c == '\n' || (c >= 0x20U && c <= 0x7EU);
+  });
 }
 
 [[nodiscard]] bool split_strict_lines(std::string_view text, std::vector<std::string_view> &out) {
@@ -149,7 +143,9 @@ struct EvpMdCtxDeleter {
     if (hi < 0 || lo < 0) {
       return false;
     }
-    out[i] = static_cast<std::uint8_t>((hi << 4) | lo);
+    const auto uhi = static_cast<unsigned int>(hi);
+    const auto ulo = static_cast<unsigned int>(lo);
+    out[i] = static_cast<std::uint8_t>((uhi << 4U) | ulo);
   }
   return true;
 }
@@ -242,12 +238,14 @@ struct EvpMdCtxDeleter {
     if (s0 < 0 || s1 < 0) {
       return std::unexpected(make_err(ErrorCode::InvalidArgument, "invalid base64 character"));
     }
+    const auto u0 = static_cast<unsigned int>(s0);
+    const auto u1 = static_cast<unsigned int>(s1);
 
     if (is_last && pad == 2U) {
-      if ((s1 & 0x0F) != 0) {
+      if ((u1 & 0x0FU) != 0U) {
         return std::unexpected(make_err(ErrorCode::InvalidArgument, "non-canonical base64 padding bits"));
       }
-      out.push_back(static_cast<std::uint8_t>((s0 << 2) | (s1 >> 4)));
+      out.push_back(static_cast<std::uint8_t>((u0 << 2U) | (u1 >> 4U)));
       continue;
     }
 
@@ -255,13 +253,14 @@ struct EvpMdCtxDeleter {
     if (s2 < 0) {
       return std::unexpected(make_err(ErrorCode::InvalidArgument, "invalid base64 character"));
     }
+    const auto u2 = static_cast<unsigned int>(s2);
 
     if (is_last && pad == 1U) {
-      if ((s2 & 0x03) != 0) {
+      if ((u2 & 0x03U) != 0U) {
         return std::unexpected(make_err(ErrorCode::InvalidArgument, "non-canonical base64 padding bits"));
       }
-      out.push_back(static_cast<std::uint8_t>((s0 << 2) | (s1 >> 4)));
-      out.push_back(static_cast<std::uint8_t>(((s1 & 0x0F) << 4) | (s2 >> 2)));
+      out.push_back(static_cast<std::uint8_t>((u0 << 2U) | (u1 >> 4U)));
+      out.push_back(static_cast<std::uint8_t>(((u1 & 0x0FU) << 4U) | (u2 >> 2U)));
       continue;
     }
 
@@ -269,9 +268,10 @@ struct EvpMdCtxDeleter {
     if (s3 < 0) {
       return std::unexpected(make_err(ErrorCode::InvalidArgument, "invalid base64 character"));
     }
-    out.push_back(static_cast<std::uint8_t>((s0 << 2) | (s1 >> 4)));
-    out.push_back(static_cast<std::uint8_t>(((s1 & 0x0F) << 4) | (s2 >> 2)));
-    out.push_back(static_cast<std::uint8_t>(((s2 & 0x03) << 6) | s3));
+    const auto u3 = static_cast<unsigned int>(s3);
+    out.push_back(static_cast<std::uint8_t>((u0 << 2U) | (u1 >> 4U)));
+    out.push_back(static_cast<std::uint8_t>(((u1 & 0x0FU) << 4U) | (u2 >> 2U)));
+    out.push_back(static_cast<std::uint8_t>(((u2 & 0x03U) << 6U) | u3));
   }
 
   return out;
@@ -319,6 +319,63 @@ struct EvpMdCtxDeleter {
   return entry;
 }
 
+struct ManifestHeaderState {
+  bool seen_tag{false};
+  bool seen_version{false};
+  bool seen_channel{false};
+  bool seen_published_at{false};
+  std::string version_raw;
+};
+
+[[nodiscard]] Status parse_manifest_header_line(std::string_view line, ManifestHeaderState &hdr,
+                                                ReleaseManifest &manifest) {
+  if (line.starts_with("tag=")) {
+    if (hdr.seen_tag) {
+      return std::unexpected(make_err(ErrorCode::InvalidArgument, "duplicate tag in manifest"));
+    }
+    hdr.seen_tag = true;
+    manifest.tag = std::string(line.substr(4U));
+    return {};
+  }
+  if (line.starts_with("version=")) {
+    if (hdr.seen_version) {
+      return std::unexpected(make_err(ErrorCode::InvalidArgument, "duplicate version in manifest"));
+    }
+    hdr.seen_version = true;
+    hdr.version_raw = std::string(line.substr(8U));
+    return {};
+  }
+  if (line.starts_with("channel=")) {
+    if (hdr.seen_channel) {
+      return std::unexpected(make_err(ErrorCode::InvalidArgument, "duplicate channel in manifest"));
+    }
+    hdr.seen_channel = true;
+    const std::string_view ch = line.substr(8U);
+    if (ch == "stable") {
+      manifest.channel = UpdateChannel::Stable;
+      return {};
+    }
+    if (ch == "prerelease") {
+      manifest.channel = UpdateChannel::Prerelease;
+      return {};
+    }
+    return std::unexpected(make_err(ErrorCode::InvalidArgument, "invalid channel in manifest"));
+  }
+  if (line.starts_with("published_at=")) {
+    if (hdr.seen_published_at) {
+      return std::unexpected(make_err(ErrorCode::InvalidArgument, "duplicate published_at in manifest"));
+    }
+    hdr.seen_published_at = true;
+    const std::string_view ts = line.substr(13U);
+    if (!is_valid_iso8601_utc(ts)) {
+      return std::unexpected(make_err(ErrorCode::InvalidArgument, "invalid published_at in manifest"));
+    }
+    manifest.published_at = std::string(ts);
+    return {};
+  }
+  return std::unexpected(make_err(ErrorCode::InvalidArgument, "unknown line in release manifest"));
+}
+
 } // namespace NXDROP_TU
 } // namespace
 
@@ -345,12 +402,8 @@ Result<ReleaseManifest> parse_release_manifest(std::string_view text) {
   }
 
   ReleaseManifest manifest{};
-  bool seen_tag = false;
-  bool seen_version = false;
-  bool seen_channel = false;
-  bool seen_published_at = false;
+  NXDROP_TU::ManifestHeaderState hdr{};
   bool seen_artifact = false;
-  std::string version_raw;
 
   for (std::size_t i = 1U; i < lines.size(); ++i) {
     const std::string_view line = lines[i];
@@ -372,60 +425,24 @@ Result<ReleaseManifest> parse_release_manifest(std::string_view text) {
       return std::unexpected(
           NXDROP_TU::make_err(ErrorCode::InvalidArgument, "manifest header line appeared after artifact entry"));
     }
-
-    if (line.starts_with("tag=")) {
-      if (seen_tag) {
-        return std::unexpected(NXDROP_TU::make_err(ErrorCode::InvalidArgument, "duplicate tag in manifest"));
-      }
-      seen_tag = true;
-      manifest.tag = std::string(line.substr(4U));
-    } else if (line.starts_with("version=")) {
-      if (seen_version) {
-        return std::unexpected(NXDROP_TU::make_err(ErrorCode::InvalidArgument, "duplicate version in manifest"));
-      }
-      seen_version = true;
-      version_raw = std::string(line.substr(8U));
-    } else if (line.starts_with("channel=")) {
-      if (seen_channel) {
-        return std::unexpected(NXDROP_TU::make_err(ErrorCode::InvalidArgument, "duplicate channel in manifest"));
-      }
-      seen_channel = true;
-      const std::string_view ch = line.substr(8U);
-      if (ch == "stable") {
-        manifest.channel = UpdateChannel::Stable;
-      } else if (ch == "prerelease") {
-        manifest.channel = UpdateChannel::Prerelease;
-      } else {
-        return std::unexpected(NXDROP_TU::make_err(ErrorCode::InvalidArgument, "invalid channel in manifest"));
-      }
-    } else if (line.starts_with("published_at=")) {
-      if (seen_published_at) {
-        return std::unexpected(NXDROP_TU::make_err(ErrorCode::InvalidArgument, "duplicate published_at in manifest"));
-      }
-      seen_published_at = true;
-      const std::string_view ts = line.substr(13U);
-      if (!NXDROP_TU::is_valid_iso8601_utc(ts)) {
-        return std::unexpected(NXDROP_TU::make_err(ErrorCode::InvalidArgument, "invalid published_at in manifest"));
-      }
-      manifest.published_at = std::string(ts);
-    } else {
-      return std::unexpected(NXDROP_TU::make_err(ErrorCode::InvalidArgument, "unknown line in release manifest"));
+    if (const auto st = NXDROP_TU::parse_manifest_header_line(line, hdr, manifest); !st) {
+      return std::unexpected(st.error());
     }
   }
 
-  if (!seen_tag || !seen_version || !seen_channel || !seen_published_at) {
+  if (!hdr.seen_tag || !hdr.seen_version || !hdr.seen_channel || !hdr.seen_published_at) {
     return std::unexpected(NXDROP_TU::make_err(ErrorCode::InvalidArgument, "missing required header in manifest"));
   }
   if (manifest.artifacts.empty()) {
     return std::unexpected(NXDROP_TU::make_err(ErrorCode::InvalidArgument, "manifest contains no artifacts"));
   }
 
-  const auto parsed_ver = parse_semver(version_raw);
+  const auto parsed_ver = parse_semver(hdr.version_raw);
   if (!parsed_ver.has_value()) {
     return std::unexpected(NXDROP_TU::make_err(ErrorCode::InvalidArgument, "invalid version in manifest"));
   }
   const std::string canonical_ver = format_semver(*parsed_ver);
-  if (version_raw != canonical_ver) {
+  if (hdr.version_raw != canonical_ver) {
     return std::unexpected(NXDROP_TU::make_err(ErrorCode::InvalidArgument, "version in manifest is not canonical"));
   }
   if (manifest.tag.size() < 2U || manifest.tag.front() != 'v' ||
@@ -516,14 +533,14 @@ Result<bool> verify_detached_release_signature(const TrustedReleaseKey &key, std
     return std::unexpected(NXDROP_TU::make_err(ErrorCode::InvalidArgument, "invalid ML-DSA-87 signature length"));
   }
 
-  std::unique_ptr<EVP_PKEY, NXDROP_TU::EvpPkeyDeleter> pkey(
+  const std::unique_ptr<EVP_PKEY, NXDROP_TU::EvpPkeyDeleter> pkey(
       EVP_PKEY_new_raw_public_key_ex(nullptr, "ML-DSA-87", nullptr, key.public_key.data(), key.public_key.size()));
   if (!pkey) {
     ERR_clear_error();
     return std::unexpected(NXDROP_TU::make_err(ErrorCode::Internal, "failed to load ML-DSA-87 raw public key"));
   }
 
-  std::unique_ptr<EVP_MD_CTX, NXDROP_TU::EvpMdCtxDeleter> ctx(EVP_MD_CTX_new());
+  const std::unique_ptr<EVP_MD_CTX, NXDROP_TU::EvpMdCtxDeleter> ctx(EVP_MD_CTX_new());
   if (!ctx) {
     ERR_clear_error();
     return std::unexpected(NXDROP_TU::make_err(ErrorCode::Internal, "failed to allocate EVP_MD_CTX"));
@@ -629,7 +646,7 @@ resolve_trusted_release_keys(const std::optional<std::vector<OwnedTrustedRelease
 }
 
 Result<std::array<std::uint8_t, 32>> compute_sha256_bytes(std::span<const std::uint8_t> data) {
-  std::unique_ptr<EVP_MD_CTX, NXDROP_TU::EvpMdCtxDeleter> ctx(EVP_MD_CTX_new());
+  const std::unique_ptr<EVP_MD_CTX, NXDROP_TU::EvpMdCtxDeleter> ctx(EVP_MD_CTX_new());
   if (!ctx) {
     ERR_clear_error();
     return std::unexpected(NXDROP_TU::make_err(ErrorCode::Internal, "failed to allocate EVP_MD_CTX for SHA-256"));

@@ -148,10 +148,10 @@ std::string encode_base64_for_test(std::span<const std::uint8_t> data) {
     const bool has_b2 = (i + 2U) < data.size();
     const std::uint32_t b1 = has_b1 ? data[i + 1U] : 0U;
     const std::uint32_t b2 = has_b2 ? data[i + 2U] : 0U;
-    const std::uint32_t triple = (b0 << 16) | (b1 << 8) | b2;
-    out.push_back(kAlphabet[(triple >> 18) & 0x3FU]);
-    out.push_back(kAlphabet[(triple >> 12) & 0x3FU]);
-    out.push_back(has_b1 ? kAlphabet[(triple >> 6) & 0x3FU] : '=');
+    const std::uint32_t triple = (b0 << 16U) | (b1 << 8U) | b2;
+    out.push_back(kAlphabet[(triple >> 18U) & 0x3FU]);
+    out.push_back(kAlphabet[(triple >> 12U) & 0x3FU]);
+    out.push_back(has_b1 ? kAlphabet[(triple >> 6U) & 0x3FU] : '=');
     out.push_back(has_b2 ? kAlphabet[triple & 0x3FU] : '=');
   }
   return out;
@@ -241,7 +241,7 @@ void write_signed_binary(const std::filesystem::path &bin_path, std::string_view
   REQUIRE(write_file_atomic(bin_path.string() + ".sig", sig, meta_mode).has_value());
 }
 
-std::string make_valid_manifest() {
+constexpr std::string_view make_valid_manifest() noexcept {
   return "nxdrop-release-manifest-v1\n"
          "tag=v0.2.0\n"
          "version=0.2.0\n"
@@ -1373,7 +1373,7 @@ TEST_CASE("Supervisor rejects overlapping or symlink-aliased staging_dir and upd
 }
 
 TEST_CASE("Release manifest parsing and validation", "[update][signature]") {
-  const std::string valid = NXDROP_TU::make_valid_manifest();
+  const std::string_view valid = NXDROP_TU::make_valid_manifest();
   const auto parsed = update_detail::parse_release_manifest(valid);
   REQUIRE(parsed.has_value());
   CHECK(parsed->tag == "v0.2.0");
@@ -1406,15 +1406,15 @@ TEST_CASE("Release manifest parsing and validation", "[update][signature]") {
   // Rejection cases
   CHECK_FALSE(update_detail::parse_release_manifest("").has_value());
   CHECK_FALSE(update_detail::parse_release_manifest("bad-header\n").has_value());
-  CHECK_FALSE(update_detail::parse_release_manifest(valid + "\n").has_value());
-  CHECK_FALSE(update_detail::parse_release_manifest(valid + "extra=1\n").has_value());
+  CHECK_FALSE(update_detail::parse_release_manifest(std::string(valid) + "\n").has_value());
+  CHECK_FALSE(update_detail::parse_release_manifest(std::string(valid) + "extra=1\n").has_value());
 
   // CR and NUL rejected
   {
-    std::string with_cr = valid;
+    std::string with_cr(valid);
     with_cr.insert(with_cr.find('\n'), 1U, '\r');
     CHECK_FALSE(update_detail::parse_release_manifest(with_cr).has_value());
-    std::string with_nul = valid;
+    std::string with_nul(valid);
     with_nul.push_back('\0');
     CHECK_FALSE(update_detail::parse_release_manifest(with_nul).has_value());
   }
@@ -1540,7 +1540,7 @@ TEST_CASE("ML-DSA-87 manifest signature verification and rotation", "[update][si
   const NXDROP_TU::EphemeralMlDsa87Key key1;
   const NXDROP_TU::EphemeralMlDsa87Key key2;
 
-  const std::string manifest = NXDROP_TU::make_valid_manifest();
+  const std::string_view manifest = NXDROP_TU::make_valid_manifest();
   auto sig1 = key1.sign(manifest);
   auto sig2 = key2.sign(manifest);
 
@@ -1577,7 +1577,7 @@ TEST_CASE("ML-DSA-87 manifest signature verification and rotation", "[update][si
   CHECK_FALSE(update_detail::verify_release_manifest(manifest, sig_text_1, trust_key2).has_value());
 
   // Tampered manifest fails
-  std::string tampered = manifest;
+  std::string tampered(manifest);
   tampered.replace(tampered.find("123456"), 6, "123457");
   CHECK_FALSE(update_detail::verify_release_manifest(tampered, sig_text_1, trust_key1).has_value());
 
@@ -2029,7 +2029,7 @@ TEST_CASE("Worker fails closed with empty keys and refuses decompression on bad 
   // 3. Valid signature but wrong archive SHA-256 (same length) fails before zstd decompression.
   {
     served_archive = not_zstd;
-    served_archive[0] ^= 0x01;
+    served_archive[0] = static_cast<char>(static_cast<unsigned char>(served_archive[0]) ^ 0x01U);
     SelfUpdateTestHooks hooks{};
     hooks.releases_url_override = base_url + "/releases";
     hooks.allow_insecure_http_for_test = true;

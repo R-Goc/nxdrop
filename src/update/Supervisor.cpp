@@ -90,15 +90,23 @@ struct EvpMdCtxDeleter {
   }
 };
 
-template <typename Fn> struct ScopeExit {
-  Fn fn;
-  bool active{true};
+template <typename Fn> class ScopeExit {
+public:
+  explicit ScopeExit(Fn f) noexcept : fn_(std::move(f)) {}
   ~ScopeExit() {
-    if (active) {
-      fn();
+    if (active_) {
+      fn_();
     }
   }
-  void dismiss() noexcept { active = false; }
+  ScopeExit(const ScopeExit &) = delete;
+  ScopeExit &operator=(const ScopeExit &) = delete;
+  ScopeExit(ScopeExit &&) = delete;
+  ScopeExit &operator=(ScopeExit &&) = delete;
+  void dismiss() noexcept { active_ = false; }
+
+private:
+  Fn fn_;
+  bool active_{true};
 };
 
 volatile sig_atomic_t g_sig_pipe_write_fd = -1;
@@ -261,12 +269,29 @@ void unlink_prev_artifacts(const std::filesystem::path &bin_dir) noexcept {
   (void)::unlink((bin_dir / kPrevSigName).c_str());
 }
 
-[[nodiscard]] Result<std::string> read_bounded_regular_file(const std::string &path, std::size_t max_bytes,
-                                                            bool require_single_link, std::string_view label) {
+[[nodiscard]] Result<std::string> resolve_regular_file_path(const std::string &path, std::string_view label) {
   if (!update_detail::is_safe_abs_path(path) || path.contains("..")) {
     return std::unexpected(Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = label});
   }
-  const UniqueFd fd(::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
+  std::error_code ec;
+  const std::filesystem::file_status st = std::filesystem::symlink_status(path, ec);
+  if (ec || !std::filesystem::is_regular_file(st)) {
+    return std::unexpected(Error{.code = ErrorCode::IoError, .sys_errno = ec ? ec.value() : ELOOP, .message = label});
+  }
+  const std::filesystem::path canon = std::filesystem::canonical(path, ec);
+  if (ec || canon.empty() || !update_detail::is_safe_abs_path(canon.string())) {
+    return std::unexpected(Error{.code = ErrorCode::IoError, .sys_errno = ec.value(), .message = label});
+  }
+  return canon.string();
+}
+
+[[nodiscard]] Result<std::string> read_bounded_regular_file(const std::string &path, std::size_t max_bytes,
+                                                            bool require_single_link, std::string_view label) {
+  const auto resolved = resolve_regular_file_path(path, label);
+  if (!resolved) {
+    return std::unexpected(resolved.error());
+  }
+  const UniqueFd fd(::open(resolved->c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
   if (fd.fd < 0) {
     return std::unexpected(Error{.code = ErrorCode::IoError, .sys_errno = errno, .message = label});
   }
@@ -344,11 +369,11 @@ void unlink_prev_artifacts(const std::filesystem::path &bin_dir) noexcept {
 [[nodiscard]] Status compute_file_sha256_and_size(const std::string &path, std::uint64_t max_bytes,
                                                   std::optional<std::uint64_t> expected_size,
                                                   std::array<std::uint8_t, 32> &sha_out, std::uint64_t &size_out) {
-  if (!update_detail::is_safe_abs_path(path) || path.contains("..")) {
-    return std::unexpected(
-        Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "binary verification path is invalid"});
+  const auto resolved = resolve_regular_file_path(path, "binary verification path is invalid");
+  if (!resolved) {
+    return std::unexpected(resolved.error());
   }
-  const UniqueFd fd(::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
+  const UniqueFd fd(::open(resolved->c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
   if (fd.fd < 0) {
     return std::unexpected(
         Error{.code = ErrorCode::IoError, .sys_errno = errno, .message = "failed to open binary for verification"});
@@ -364,7 +389,7 @@ void unlink_prev_artifacts(const std::filesystem::path &bin_dir) noexcept {
         Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "binary size does not match expected"});
   }
 
-  std::unique_ptr<EVP_MD_CTX, EvpMdCtxDeleter> ctx(EVP_MD_CTX_new());
+  const std::unique_ptr<EVP_MD_CTX, EvpMdCtxDeleter> ctx(EVP_MD_CTX_new());
   if (!ctx || EVP_DigestInit_ex(ctx.get(), EVP_sha256(), nullptr) != 1) {
     ERR_clear_error();
     return std::unexpected(
@@ -799,7 +824,7 @@ void apply_supervisor_hardening() noexcept {
     return std::unexpected(
         Error{.code = ErrorCode::IoError, .sys_errno = errno, .message = "failed to create private staged binary"});
   }
-  std::unique_ptr<EVP_MD_CTX, EvpMdCtxDeleter> ctx(EVP_MD_CTX_new());
+  const std::unique_ptr<EVP_MD_CTX, EvpMdCtxDeleter> ctx(EVP_MD_CTX_new());
   if (!ctx || EVP_DigestInit_ex(ctx.get(), EVP_sha256(), nullptr) != 1) {
     ERR_clear_error();
     dst.reset();
@@ -872,6 +897,130 @@ void apply_supervisor_hardening() noexcept {
   return {};
 }
 
+[[nodiscard]] SupervisorResponse commit_verified_apply(const std::filesystem::path &bin_dir,
+                                                       const SelectedBinaryInfo &selected, const SemVer &current_ver,
+                                                       const SemVer &expected_ver, const std::string &private_copy,
+                                                       std::string_view manifest_bytes, std::string_view sig_bytes,
+                                                       bool &committed_private_copy) {
+  const std::string pending_marker = (bin_dir / kPendingMarkerName).string();
+  const std::string managed_bin = (bin_dir / kManagedBinName).string();
+  const std::string managed_manifest = (bin_dir / kManagedManifestName).string();
+  const std::string managed_sig = (bin_dir / kManagedSigName).string();
+  const std::string prev_bin = (bin_dir / kPrevBinName).string();
+  const std::string prev_manifest = (bin_dir / kPrevManifestName).string();
+  const std::string prev_sig = (bin_dir / kPrevSigName).string();
+
+  if (selected.exec_path.empty() || !is_regular_non_symlink(selected.exec_path)) {
+    return SupervisorResponse{.ok = false, .payload = {}, .error = "current binary unavailable for backup"};
+  }
+
+  // Stage backup and metadata temp files before committing any rename.
+  const std::string prev_tmp = update_detail::make_unique_tmp_path(prev_bin, "sup_prev");
+  ScopeExit prev_tmp_guard([&] { (void)::unlink(prev_tmp.c_str()); });
+  if (const auto bk = update_detail::copy_file_atomic(selected.exec_path, prev_tmp, 0755U); !bk) {
+    return SupervisorResponse{.ok = false, .payload = {}, .error = std::string(bk.error().message)};
+  }
+
+  std::string prev_manifest_tmp;
+  std::string prev_sig_tmp;
+  ScopeExit prev_meta_guard([&] {
+    if (!prev_manifest_tmp.empty()) {
+      (void)::unlink(prev_manifest_tmp.c_str());
+    }
+    if (!prev_sig_tmp.empty()) {
+      (void)::unlink(prev_sig_tmp.c_str());
+    }
+  });
+  if (selected.using_managed_binary) {
+    const auto cur_manifest = read_bounded_regular_file(managed_manifest, kMaxReleaseManifestBytes, false,
+                                                        "current managed manifest unavailable for backup");
+    if (!cur_manifest) {
+      return SupervisorResponse{.ok = false, .payload = {}, .error = std::string(cur_manifest.error().message)};
+    }
+    const auto cur_sig = read_bounded_regular_file(managed_sig, kMaxReleaseSigFileBytes, false,
+                                                   "current managed signature unavailable for backup");
+    if (!cur_sig) {
+      return SupervisorResponse{.ok = false, .payload = {}, .error = std::string(cur_sig.error().message)};
+    }
+    prev_manifest_tmp = update_detail::make_unique_tmp_path(prev_manifest, "sup_pmf");
+    if (const auto w = write_new_file_excl_sync(prev_manifest_tmp, *cur_manifest, 0644U); !w) {
+      prev_manifest_tmp.clear();
+      return SupervisorResponse{.ok = false, .payload = {}, .error = std::string(w.error().message)};
+    }
+    prev_sig_tmp = update_detail::make_unique_tmp_path(prev_sig, "sup_psg");
+    if (const auto w = write_new_file_excl_sync(prev_sig_tmp, *cur_sig, 0644U); !w) {
+      prev_sig_tmp.clear();
+      return SupervisorResponse{.ok = false, .payload = {}, .error = std::string(w.error().message)};
+    }
+  }
+
+  const std::string manifest_tmp = update_detail::make_unique_tmp_path(managed_manifest, "sup_mf");
+  ScopeExit manifest_tmp_guard([&] { (void)::unlink(manifest_tmp.c_str()); });
+  if (const auto w = write_new_file_excl_sync(manifest_tmp, manifest_bytes, 0644U); !w) {
+    manifest_tmp_guard.dismiss();
+    return SupervisorResponse{.ok = false, .payload = {}, .error = std::string(w.error().message)};
+  }
+
+  const std::string sig_tmp = update_detail::make_unique_tmp_path(managed_sig, "sup_sg");
+  ScopeExit sig_tmp_guard([&] { (void)::unlink(sig_tmp.c_str()); });
+  if (const auto w = write_new_file_excl_sync(sig_tmp, sig_bytes, 0644U); !w) {
+    sig_tmp_guard.dismiss();
+    return SupervisorResponse{.ok = false, .payload = {}, .error = std::string(w.error().message)};
+  }
+
+  if (::rename(prev_tmp.c_str(), prev_bin.c_str()) != 0) {
+    return SupervisorResponse{
+        .ok = false, .payload = {}, .error = std::format("failed to commit backup binary: errno {}", errno)};
+  }
+  prev_tmp_guard.dismiss();
+
+  if (selected.using_managed_binary) {
+    if (::rename(prev_manifest_tmp.c_str(), prev_manifest.c_str()) != 0 ||
+        ::rename(prev_sig_tmp.c_str(), prev_sig.c_str()) != 0) {
+      return SupervisorResponse{
+          .ok = false, .payload = {}, .error = std::format("failed to commit backup metadata: errno {}", errno)};
+    }
+    prev_meta_guard.dismiss();
+  } else {
+    (void)::unlink(prev_manifest.c_str());
+    (void)::unlink(prev_sig.c_str());
+  }
+
+  // Persist and sync pending_update BEFORE installing the candidate so power loss or SIGTERM
+  // cannot leave an unconfirmed candidate on disk without automatic rollback protection.
+  const std::string marker_body = std::format("{} -> {}\n", format_semver(current_ver), format_semver(expected_ver));
+  if (const auto mk = write_file_atomic(pending_marker, marker_body, 0644U); !mk) {
+    return SupervisorResponse{
+        .ok = false, .payload = {}, .error = std::format("failed to persist pending_update: {}", mk.error().message)};
+  }
+  update_detail::fsync_parent_dir(pending_marker);
+  ScopeExit pending_marker_guard([&] {
+    (void)::unlink(pending_marker.c_str());
+    update_detail::fsync_parent_dir(pending_marker);
+  });
+
+  if (::rename(manifest_tmp.c_str(), managed_manifest.c_str()) != 0) {
+    return SupervisorResponse{
+        .ok = false, .payload = {}, .error = std::format("failed to install release manifest: errno {}", errno)};
+  }
+  manifest_tmp_guard.dismiss();
+
+  if (::rename(sig_tmp.c_str(), managed_sig.c_str()) != 0) {
+    return SupervisorResponse{
+        .ok = false, .payload = {}, .error = std::format("failed to install release signature: errno {}", errno)};
+  }
+  sig_tmp_guard.dismiss();
+
+  if (::rename(private_copy.c_str(), managed_bin.c_str()) != 0) {
+    return SupervisorResponse{
+        .ok = false, .payload = {}, .error = std::format("failed to install updated binary: errno {}", errno)};
+  }
+  committed_private_copy = true;
+  pending_marker_guard.dismiss();
+  update_detail::fsync_parent_dir(managed_bin);
+  return SupervisorResponse{.ok = true, .payload = {}, .error = {}};
+}
+
 [[nodiscard]] SupervisorResponse handle_apply_request(const SupervisorOptions &opts, const SelectedBinaryInfo &selected,
                                                       const SupervisorRequest &req, SupervisorChildState &child_state) {
   if (is_self_update_disabled_env()) {
@@ -894,21 +1043,14 @@ void apply_supervisor_hardening() noexcept {
   const std::string staged_bin = (std::filesystem::path(opts.staging_dir) / req.arg1).string();
   const std::string staged_manifest = staged_bin + ".manifest";
   const std::string staged_sig = staged_bin + ".sig";
-  const std::string pending_marker = (bin_dir / kPendingMarkerName).string();
-
   const std::string managed_bin = (bin_dir / kManagedBinName).string();
-  const std::string managed_manifest = (bin_dir / kManagedManifestName).string();
-  const std::string managed_sig = (bin_dir / kManagedSigName).string();
-  const std::string prev_bin = (bin_dir / kPrevBinName).string();
-  const std::string prev_manifest = (bin_dir / kPrevManifestName).string();
-  const std::string prev_sig = (bin_dir / kPrevSigName).string();
 
   const auto cleanup_staged = [&] {
     (void)::unlink(staged_bin.c_str());
     (void)::unlink(staged_manifest.c_str());
     (void)::unlink(staged_sig.c_str());
   };
-  ScopeExit staged_guard{cleanup_staged};
+  ScopeExit staged_guard(cleanup_staged);
 
   const std::string_view eff_target = effective_target(opts);
   if (eff_target.empty()) {
@@ -956,7 +1098,12 @@ void apply_supervisor_hardening() noexcept {
   std::array<std::uint8_t, 32> computed_sha{};
   std::uint64_t bytes_copied = 0;
   {
-    const UniqueFd fd(::open(staged_bin.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
+    const auto resolved_staged =
+        resolve_regular_file_path(staged_bin, "staged binary is missing or not a regular file");
+    if (!resolved_staged) {
+      return SupervisorResponse{.ok = false, .payload = {}, .error = std::string(resolved_staged.error().message)};
+    }
+    const UniqueFd fd(::open(resolved_staged->c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
     if (fd.fd < 0) {
       return SupervisorResponse{.ok = false, .payload = {}, .error = "staged binary is missing or not a regular file"};
     }
@@ -975,10 +1122,10 @@ void apply_supervisor_hardening() noexcept {
   (void)::unlink(staged_bin.c_str());
   staged_guard.dismiss();
 
-  ScopeExit private_copy_guard{[&] {
+  ScopeExit private_copy_guard([&] {
     private_fd.reset();
     (void)::unlink(private_copy.c_str());
-  }};
+  });
 
   if (bytes_copied != artifact->binary_size ||
       !update_detail::sha256_bytes_equal(computed_sha, artifact->binary_sha256)) {
@@ -996,118 +1143,146 @@ void apply_supervisor_hardening() noexcept {
     return SupervisorResponse{.ok = false, .payload = {}, .error = std::string(pf.error().message)};
   }
 
-  if (selected.exec_path.empty() || !is_regular_non_symlink(selected.exec_path)) {
-    return SupervisorResponse{.ok = false, .payload = {}, .error = "current binary unavailable for backup"};
+  bool committed_private_copy = false;
+  const SupervisorResponse commit_resp =
+      commit_verified_apply(bin_dir, selected, *selected.version, *expected_ver, private_copy, *manifest_bytes,
+                            *sig_bytes, committed_private_copy);
+  if (committed_private_copy) {
+    private_copy_guard.dismiss();
   }
-
-  // Stage backup and metadata temp files before committing any rename.
-  const std::string prev_tmp = update_detail::make_unique_tmp_path(prev_bin, "sup_prev");
-  ScopeExit prev_tmp_guard{[&] { (void)::unlink(prev_tmp.c_str()); }};
-  if (const auto bk = update_detail::copy_file_atomic(selected.exec_path, prev_tmp, 0755U); !bk) {
-    return SupervisorResponse{.ok = false, .payload = {}, .error = std::string(bk.error().message)};
+  if (!commit_resp.ok) {
+    return commit_resp;
   }
-
-  std::string prev_manifest_tmp;
-  std::string prev_sig_tmp;
-  ScopeExit prev_meta_guard{[&] {
-    if (!prev_manifest_tmp.empty()) {
-      (void)::unlink(prev_manifest_tmp.c_str());
-    }
-    if (!prev_sig_tmp.empty()) {
-      (void)::unlink(prev_sig_tmp.c_str());
-    }
-  }};
-  if (selected.using_managed_binary) {
-    const auto cur_manifest = read_bounded_regular_file(managed_manifest, kMaxReleaseManifestBytes, false,
-                                                        "current managed manifest unavailable for backup");
-    if (!cur_manifest) {
-      return SupervisorResponse{.ok = false, .payload = {}, .error = std::string(cur_manifest.error().message)};
-    }
-    const auto cur_sig = read_bounded_regular_file(managed_sig, kMaxReleaseSigFileBytes, false,
-                                                   "current managed signature unavailable for backup");
-    if (!cur_sig) {
-      return SupervisorResponse{.ok = false, .payload = {}, .error = std::string(cur_sig.error().message)};
-    }
-    prev_manifest_tmp = update_detail::make_unique_tmp_path(prev_manifest, "sup_pmf");
-    if (const auto w = write_new_file_excl_sync(prev_manifest_tmp, *cur_manifest, 0644U); !w) {
-      prev_manifest_tmp.clear();
-      return SupervisorResponse{.ok = false, .payload = {}, .error = std::string(w.error().message)};
-    }
-    prev_sig_tmp = update_detail::make_unique_tmp_path(prev_sig, "sup_psg");
-    if (const auto w = write_new_file_excl_sync(prev_sig_tmp, *cur_sig, 0644U); !w) {
-      prev_sig_tmp.clear();
-      return SupervisorResponse{.ok = false, .payload = {}, .error = std::string(w.error().message)};
-    }
-  }
-
-  const std::string manifest_tmp = update_detail::make_unique_tmp_path(managed_manifest, "sup_mf");
-  ScopeExit manifest_tmp_guard{[&] { (void)::unlink(manifest_tmp.c_str()); }};
-  if (const auto w = write_new_file_excl_sync(manifest_tmp, *manifest_bytes, 0644U); !w) {
-    manifest_tmp_guard.dismiss();
-    return SupervisorResponse{.ok = false, .payload = {}, .error = std::string(w.error().message)};
-  }
-
-  const std::string sig_tmp = update_detail::make_unique_tmp_path(managed_sig, "sup_sg");
-  ScopeExit sig_tmp_guard{[&] { (void)::unlink(sig_tmp.c_str()); }};
-  if (const auto w = write_new_file_excl_sync(sig_tmp, *sig_bytes, 0644U); !w) {
-    sig_tmp_guard.dismiss();
-    return SupervisorResponse{.ok = false, .payload = {}, .error = std::string(w.error().message)};
-  }
-
-  const std::string marker_body =
-      std::format("{} -> {}\n", format_semver(*selected.version), format_semver(*expected_ver));
-
-  if (::rename(prev_tmp.c_str(), prev_bin.c_str()) != 0) {
-    return SupervisorResponse{
-        .ok = false, .payload = {}, .error = std::format("failed to commit backup binary: errno {}", errno)};
-  }
-  prev_tmp_guard.dismiss();
-
-  if (selected.using_managed_binary) {
-    if (::rename(prev_manifest_tmp.c_str(), prev_manifest.c_str()) != 0 ||
-        ::rename(prev_sig_tmp.c_str(), prev_sig.c_str()) != 0) {
-      return SupervisorResponse{
-          .ok = false, .payload = {}, .error = std::format("failed to commit backup metadata: errno {}", errno)};
-    }
-    prev_meta_guard.dismiss();
-  } else {
-    (void)::unlink(prev_manifest.c_str());
-    (void)::unlink(prev_sig.c_str());
-  }
-
-  // Persist and sync pending_update BEFORE installing the candidate so power loss or SIGTERM
-  // cannot leave an unconfirmed candidate on disk without automatic rollback protection.
-  if (const auto mk = write_file_atomic(pending_marker, marker_body, 0644U); !mk) {
-    return SupervisorResponse{
-        .ok = false, .payload = {}, .error = std::format("failed to persist pending_update: {}", mk.error().message)};
-  }
-  update_detail::fsync_parent_dir(pending_marker);
-  ScopeExit pending_marker_guard{[&] {
-    (void)::unlink(pending_marker.c_str());
-    update_detail::fsync_parent_dir(pending_marker);
-  }};
-
-  if (::rename(manifest_tmp.c_str(), managed_manifest.c_str()) != 0) {
-    return SupervisorResponse{
-        .ok = false, .payload = {}, .error = std::format("failed to install release manifest: errno {}", errno)};
-  }
-  manifest_tmp_guard.dismiss();
-
-  if (::rename(sig_tmp.c_str(), managed_sig.c_str()) != 0) {
-    return SupervisorResponse{
-        .ok = false, .payload = {}, .error = std::format("failed to install release signature: errno {}", errno)};
-  }
-  sig_tmp_guard.dismiss();
-
-  if (::rename(private_copy.c_str(), managed_bin.c_str()) != 0) {
-    return SupervisorResponse{
-        .ok = false, .payload = {}, .error = std::format("failed to install updated binary: errno {}", errno)};
-  }
-  private_copy_guard.dismiss();
-  pending_marker_guard.dismiss();
-
-  update_detail::fsync_parent_dir(managed_bin);
   child_state = SupervisorChildState::RespawnRequested;
+  return commit_resp;
+}
+
+[[nodiscard]] SupervisorResponse commit_managed_rollback(const std::filesystem::path &bin_dir) {
+  const std::string managed_bin = (bin_dir / kManagedBinName).string();
+  const std::string managed_manifest = (bin_dir / kManagedManifestName).string();
+  const std::string managed_sig = (bin_dir / kManagedSigName).string();
+  const std::string prev_bin = (bin_dir / kPrevBinName).string();
+  const std::string prev_manifest = (bin_dir / kPrevManifestName).string();
+  const std::string prev_sig = (bin_dir / kPrevSigName).string();
+
+  if (!is_regular_non_symlink(managed_bin)) {
+    if (::rename(prev_manifest.c_str(), managed_manifest.c_str()) != 0 ||
+        ::rename(prev_sig.c_str(), managed_sig.c_str()) != 0 || ::rename(prev_bin.c_str(), managed_bin.c_str()) != 0) {
+      return SupervisorResponse{
+          .ok = false, .payload = {}, .error = std::format("failed to restore previous binary: errno {}", errno)};
+    }
+    return SupervisorResponse{.ok = true, .payload = {}, .error = {}};
+  }
+
+  const auto cur_mf = read_bounded_regular_file(managed_manifest, kMaxReleaseManifestBytes, false,
+                                                "current managed manifest unavailable");
+  const auto cur_sg =
+      read_bounded_regular_file(managed_sig, kMaxReleaseSigFileBytes, false, "current managed signature unavailable");
+  const auto p_mf =
+      read_bounded_regular_file(prev_manifest, kMaxReleaseManifestBytes, false, "previous manifest unavailable");
+  const auto p_sg =
+      read_bounded_regular_file(prev_sig, kMaxReleaseSigFileBytes, false, "previous signature unavailable");
+  if (!cur_mf || !cur_sg || !p_mf || !p_sg) {
+    return SupervisorResponse{.ok = false, .payload = {}, .error = "rollback metadata missing or unreadable"};
+  }
+
+  const std::string target_staged = update_detail::make_unique_tmp_path(managed_bin, "rb_target");
+  const std::string target_mf_staged = update_detail::make_unique_tmp_path(managed_manifest, "rb_tmf");
+  const std::string target_sg_staged = update_detail::make_unique_tmp_path(managed_sig, "rb_tsg");
+  const std::string prev_staged = update_detail::make_unique_tmp_path(prev_bin, "rb_prev");
+  const std::string prev_mf_staged = update_detail::make_unique_tmp_path(prev_manifest, "rb_pmf");
+  const std::string prev_sg_staged = update_detail::make_unique_tmp_path(prev_sig, "rb_psg");
+
+  ScopeExit rb_guard([&] {
+    (void)::unlink(target_staged.c_str());
+    (void)::unlink(target_mf_staged.c_str());
+    (void)::unlink(target_sg_staged.c_str());
+    (void)::unlink(prev_staged.c_str());
+    (void)::unlink(prev_mf_staged.c_str());
+    (void)::unlink(prev_sg_staged.c_str());
+  });
+
+  if (const auto s = update_detail::copy_file_atomic(managed_bin, prev_staged, 0755U); !s) {
+    return SupervisorResponse{.ok = false, .payload = {}, .error = std::string(s.error().message)};
+  }
+  if (const auto s = write_new_file_excl_sync(prev_mf_staged, *cur_mf, 0644U); !s) {
+    return SupervisorResponse{.ok = false, .payload = {}, .error = std::string(s.error().message)};
+  }
+  if (const auto s = write_new_file_excl_sync(prev_sg_staged, *cur_sg, 0644U); !s) {
+    return SupervisorResponse{.ok = false, .payload = {}, .error = std::string(s.error().message)};
+  }
+  if (const auto s = update_detail::copy_file_atomic(prev_bin, target_staged, 0755U); !s) {
+    return SupervisorResponse{.ok = false, .payload = {}, .error = std::string(s.error().message)};
+  }
+  if (const auto s = write_new_file_excl_sync(target_mf_staged, *p_mf, 0644U); !s) {
+    return SupervisorResponse{.ok = false, .payload = {}, .error = std::string(s.error().message)};
+  }
+  if (const auto s = write_new_file_excl_sync(target_sg_staged, *p_sg, 0644U); !s) {
+    return SupervisorResponse{.ok = false, .payload = {}, .error = std::string(s.error().message)};
+  }
+
+  if (::rename(target_mf_staged.c_str(), managed_manifest.c_str()) != 0 ||
+      ::rename(target_sg_staged.c_str(), managed_sig.c_str()) != 0 ||
+      ::rename(target_staged.c_str(), managed_bin.c_str()) != 0) {
+    return SupervisorResponse{
+        .ok = false, .payload = {}, .error = std::format("failed to restore previous binary: errno {}", errno)};
+  }
+  (void)::rename(prev_mf_staged.c_str(), prev_manifest.c_str());
+  (void)::rename(prev_sg_staged.c_str(), prev_sig.c_str());
+  (void)::rename(prev_staged.c_str(), prev_bin.c_str());
+  rb_guard.dismiss();
+  return SupervisorResponse{.ok = true, .payload = {}, .error = {}};
+}
+
+[[nodiscard]] SupervisorResponse commit_image_rollback(const std::filesystem::path &bin_dir,
+                                                       std::string_view eff_target,
+                                                       std::span<const TrustedReleaseKey> trusted_keys) {
+  const std::string managed_bin = (bin_dir / kManagedBinName).string();
+  const std::string managed_manifest = (bin_dir / kManagedManifestName).string();
+  const std::string managed_sig = (bin_dir / kManagedSigName).string();
+  const std::string prev_bin = (bin_dir / kPrevBinName).string();
+  const std::string prev_manifest = (bin_dir / kPrevManifestName).string();
+  const std::string prev_sig = (bin_dir / kPrevSigName).string();
+
+  // Rolling back to image binary: keep signed managed binary in nxdrop.prev* and remove nxdrop*
+  // so select_for_respawn executes opts.image_bin_path directly.
+  if (is_regular_non_symlink(managed_bin) &&
+      verify_binary_on_disk(managed_bin, managed_manifest, managed_sig, eff_target, trusted_keys).has_value()) {
+    const auto cur_mf = read_bounded_regular_file(managed_manifest, kMaxReleaseManifestBytes, false,
+                                                  "current managed manifest unavailable");
+    const auto cur_sg =
+        read_bounded_regular_file(managed_sig, kMaxReleaseSigFileBytes, false, "current managed signature unavailable");
+    if (cur_mf && cur_sg) {
+      const std::string prev_staged = update_detail::make_unique_tmp_path(prev_bin, "rb_img_prev");
+      const std::string prev_mf_staged = update_detail::make_unique_tmp_path(prev_manifest, "rb_img_pmf");
+      const std::string prev_sg_staged = update_detail::make_unique_tmp_path(prev_sig, "rb_img_psg");
+      ScopeExit img_rb_guard([&] {
+        (void)::unlink(prev_staged.c_str());
+        (void)::unlink(prev_mf_staged.c_str());
+        (void)::unlink(prev_sg_staged.c_str());
+      });
+      if (const auto s = update_detail::copy_file_atomic(managed_bin, prev_staged, 0755U); !s) {
+        return SupervisorResponse{.ok = false, .payload = {}, .error = std::string(s.error().message)};
+      }
+      if (const auto s = write_new_file_excl_sync(prev_mf_staged, *cur_mf, 0644U); !s) {
+        return SupervisorResponse{.ok = false, .payload = {}, .error = std::string(s.error().message)};
+      }
+      if (const auto s = write_new_file_excl_sync(prev_sg_staged, *cur_sg, 0644U); !s) {
+        return SupervisorResponse{.ok = false, .payload = {}, .error = std::string(s.error().message)};
+      }
+      if (::rename(prev_mf_staged.c_str(), prev_manifest.c_str()) != 0 ||
+          ::rename(prev_sg_staged.c_str(), prev_sig.c_str()) != 0 ||
+          ::rename(prev_staged.c_str(), prev_bin.c_str()) != 0) {
+        return SupervisorResponse{.ok = false,
+                                  .payload = {},
+                                  .error = std::format("failed saving managed binary for rollback: errno {}", errno)};
+      }
+      img_rb_guard.dismiss();
+    }
+  } else {
+    unlink_prev_artifacts(bin_dir);
+  }
+  unlink_managed_artifacts(bin_dir);
   return SupervisorResponse{.ok = true, .payload = {}, .error = {}};
 }
 
@@ -1118,8 +1293,6 @@ void apply_supervisor_hardening() noexcept {
   }
   const std::filesystem::path bin_dir(opts.update_bin_dir);
   const std::string managed_bin = (bin_dir / kManagedBinName).string();
-  const std::string managed_manifest = (bin_dir / kManagedManifestName).string();
-  const std::string managed_sig = (bin_dir / kManagedSigName).string();
   const std::string prev_bin = (bin_dir / kPrevBinName).string();
   const std::string prev_manifest = (bin_dir / kPrevManifestName).string();
   const std::string prev_sig = (bin_dir / kPrevSigName).string();
@@ -1154,119 +1327,16 @@ void apply_supervisor_hardening() noexcept {
     return SupervisorResponse{.ok = false, .payload = {}, .error = std::string(pf.error().message)};
   }
 
-  if (managed_prev) {
-    if (is_regular_non_symlink(managed_bin)) {
-      const auto cur_mf = read_bounded_regular_file(managed_manifest, kMaxReleaseManifestBytes, false,
-                                                    "current managed manifest unavailable");
-      const auto cur_sg = read_bounded_regular_file(managed_sig, kMaxReleaseSigFileBytes, false,
-                                                    "current managed signature unavailable");
-      const auto p_mf =
-          read_bounded_regular_file(prev_manifest, kMaxReleaseManifestBytes, false, "previous manifest unavailable");
-      const auto p_sg =
-          read_bounded_regular_file(prev_sig, kMaxReleaseSigFileBytes, false, "previous signature unavailable");
-      if (!cur_mf || !cur_sg || !p_mf || !p_sg) {
-        return SupervisorResponse{.ok = false, .payload = {}, .error = "rollback metadata missing or unreadable"};
-      }
-
-      const std::string target_staged = update_detail::make_unique_tmp_path(managed_bin, "rb_target");
-      const std::string target_mf_staged = update_detail::make_unique_tmp_path(managed_manifest, "rb_tmf");
-      const std::string target_sg_staged = update_detail::make_unique_tmp_path(managed_sig, "rb_tsg");
-      const std::string prev_staged = update_detail::make_unique_tmp_path(prev_bin, "rb_prev");
-      const std::string prev_mf_staged = update_detail::make_unique_tmp_path(prev_manifest, "rb_pmf");
-      const std::string prev_sg_staged = update_detail::make_unique_tmp_path(prev_sig, "rb_psg");
-
-      ScopeExit rb_guard{[&] {
-        (void)::unlink(target_staged.c_str());
-        (void)::unlink(target_mf_staged.c_str());
-        (void)::unlink(target_sg_staged.c_str());
-        (void)::unlink(prev_staged.c_str());
-        (void)::unlink(prev_mf_staged.c_str());
-        (void)::unlink(prev_sg_staged.c_str());
-      }};
-
-      if (const auto s = update_detail::copy_file_atomic(managed_bin, prev_staged, 0755U); !s) {
-        return SupervisorResponse{.ok = false, .payload = {}, .error = std::string(s.error().message)};
-      }
-      if (const auto s = write_new_file_excl_sync(prev_mf_staged, *cur_mf, 0644U); !s) {
-        return SupervisorResponse{.ok = false, .payload = {}, .error = std::string(s.error().message)};
-      }
-      if (const auto s = write_new_file_excl_sync(prev_sg_staged, *cur_sg, 0644U); !s) {
-        return SupervisorResponse{.ok = false, .payload = {}, .error = std::string(s.error().message)};
-      }
-      if (const auto s = update_detail::copy_file_atomic(prev_bin, target_staged, 0755U); !s) {
-        return SupervisorResponse{.ok = false, .payload = {}, .error = std::string(s.error().message)};
-      }
-      if (const auto s = write_new_file_excl_sync(target_mf_staged, *p_mf, 0644U); !s) {
-        return SupervisorResponse{.ok = false, .payload = {}, .error = std::string(s.error().message)};
-      }
-      if (const auto s = write_new_file_excl_sync(target_sg_staged, *p_sg, 0644U); !s) {
-        return SupervisorResponse{.ok = false, .payload = {}, .error = std::string(s.error().message)};
-      }
-
-      if (::rename(target_mf_staged.c_str(), managed_manifest.c_str()) != 0 ||
-          ::rename(target_sg_staged.c_str(), managed_sig.c_str()) != 0 ||
-          ::rename(target_staged.c_str(), managed_bin.c_str()) != 0) {
-        return SupervisorResponse{
-            .ok = false, .payload = {}, .error = std::format("failed to restore previous binary: errno {}", errno)};
-      }
-      (void)::rename(prev_mf_staged.c_str(), prev_manifest.c_str());
-      (void)::rename(prev_sg_staged.c_str(), prev_sig.c_str());
-      (void)::rename(prev_staged.c_str(), prev_bin.c_str());
-      rb_guard.dismiss();
-    } else {
-      if (::rename(prev_manifest.c_str(), managed_manifest.c_str()) != 0 ||
-          ::rename(prev_sig.c_str(), managed_sig.c_str()) != 0 ||
-          ::rename(prev_bin.c_str(), managed_bin.c_str()) != 0) {
-        return SupervisorResponse{
-            .ok = false, .payload = {}, .error = std::format("failed to restore previous binary: errno {}", errno)};
-      }
-    }
-  } else {
-    // Rolling back to image binary: keep signed managed binary in nxdrop.prev* and remove nxdrop*
-    // so select_for_respawn executes opts.image_bin_path directly.
-    if (is_regular_non_symlink(managed_bin) &&
-        verify_binary_on_disk(managed_bin, managed_manifest, managed_sig, eff_target, trusted_keys).has_value()) {
-      const auto cur_mf = read_bounded_regular_file(managed_manifest, kMaxReleaseManifestBytes, false,
-                                                    "current managed manifest unavailable");
-      const auto cur_sg = read_bounded_regular_file(managed_sig, kMaxReleaseSigFileBytes, false,
-                                                    "current managed signature unavailable");
-      if (cur_mf && cur_sg) {
-        const std::string prev_staged = update_detail::make_unique_tmp_path(prev_bin, "rb_img_prev");
-        const std::string prev_mf_staged = update_detail::make_unique_tmp_path(prev_manifest, "rb_img_pmf");
-        const std::string prev_sg_staged = update_detail::make_unique_tmp_path(prev_sig, "rb_img_psg");
-        ScopeExit img_rb_guard{[&] {
-          (void)::unlink(prev_staged.c_str());
-          (void)::unlink(prev_mf_staged.c_str());
-          (void)::unlink(prev_sg_staged.c_str());
-        }};
-        if (const auto s = update_detail::copy_file_atomic(managed_bin, prev_staged, 0755U); !s) {
-          return SupervisorResponse{.ok = false, .payload = {}, .error = std::string(s.error().message)};
-        }
-        if (const auto s = write_new_file_excl_sync(prev_mf_staged, *cur_mf, 0644U); !s) {
-          return SupervisorResponse{.ok = false, .payload = {}, .error = std::string(s.error().message)};
-        }
-        if (const auto s = write_new_file_excl_sync(prev_sg_staged, *cur_sg, 0644U); !s) {
-          return SupervisorResponse{.ok = false, .payload = {}, .error = std::string(s.error().message)};
-        }
-        if (::rename(prev_mf_staged.c_str(), prev_manifest.c_str()) != 0 ||
-            ::rename(prev_sg_staged.c_str(), prev_sig.c_str()) != 0 ||
-            ::rename(prev_staged.c_str(), prev_bin.c_str()) != 0) {
-          return SupervisorResponse{.ok = false,
-                                    .payload = {},
-                                    .error = std::format("failed saving managed binary for rollback: errno {}", errno)};
-        }
-        img_rb_guard.dismiss();
-      }
-    } else {
-      unlink_prev_artifacts(bin_dir);
-    }
-    unlink_managed_artifacts(bin_dir);
+  const SupervisorResponse commit_resp =
+      managed_prev ? commit_managed_rollback(bin_dir) : commit_image_rollback(bin_dir, eff_target, trusted_keys);
+  if (!commit_resp.ok) {
+    return commit_resp;
   }
 
   (void)::unlink(pending_marker.c_str());
   update_detail::fsync_parent_dir(managed_bin);
   child_state = SupervisorChildState::RespawnRequested;
-  return SupervisorResponse{.ok = true, .payload = {}, .error = {}};
+  return commit_resp;
 }
 
 [[nodiscard]] SupervisorResponse handle_ipc_request(const SupervisorOptions &opts, const SelectedBinaryInfo &selected,
