@@ -2,6 +2,7 @@
 
 #include <update/ReleaseKeys.hpp>
 #include <update/ReleaseSignature.hpp>
+#include <update/SelfUpdater.hpp>
 
 #include <algorithm>
 #include <array>
@@ -608,6 +609,24 @@ const ReleaseArtifactEntry *find_manifest_artifact(const ReleaseManifest &manife
 }
 
 std::span<const TrustedReleaseKey> default_trusted_release_keys() noexcept { return kDefaultTrustedReleaseKeys; }
+
+std::span<const TrustedReleaseKey>
+resolve_trusted_release_keys(const std::optional<std::vector<OwnedTrustedReleaseKey>> &override_keys,
+                             std::vector<TrustedReleaseKey> &backing) {
+  backing.clear();
+  if (!override_keys.has_value()) {
+    return default_trusted_release_keys();
+  }
+  backing.reserve(override_keys->size());
+  for (const auto &key : *override_keys) {
+    backing.push_back(TrustedReleaseKey{
+        .key_id = key.key_id,
+        .algorithm = key.algorithm,
+        .public_key = key.public_key,
+    });
+  }
+  return backing;
+}
 
 Result<std::array<std::uint8_t, 32>> compute_sha256_bytes(std::span<const std::uint8_t> data) {
   std::unique_ptr<EVP_MD_CTX, NXDROP_TU::EvpMdCtxDeleter> ctx(EVP_MD_CTX_new());

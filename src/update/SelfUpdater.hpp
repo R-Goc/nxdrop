@@ -16,6 +16,8 @@
 #include <string_view>
 #include <sys/socket.h>
 #include <thread>
+#include <update/ReleaseSignature.hpp>
+#include <update/SemVer.hpp>
 #include <vector>
 
 namespace nxdrop {
@@ -31,20 +33,6 @@ inline constexpr std::size_t kMaxArchiveCompressedBytes = std::size_t{32} * 1024
 inline constexpr std::size_t kMaxArchiveDecompressedBytes = std::size_t{64} * 1024U * 1024U;
 inline constexpr int kMaxUpdateRedirects = 5;
 inline constexpr int kMaxUpdateJsonDepth = 16;
-
-struct SemVer {
-  std::uint64_t major{0};
-  std::uint64_t minor{0};
-  std::uint64_t patch{0};
-  std::vector<std::string> prerelease;
-
-  bool operator==(const SemVer &) const = default;
-  std::strong_ordering operator<=>(const SemVer &other) const noexcept;
-};
-
-[[nodiscard]] std::strong_ordering compare_semver(const SemVer &a, const SemVer &b) noexcept;
-[[nodiscard]] std::optional<SemVer> parse_semver(std::string_view text);
-[[nodiscard]] std::string format_semver(const SemVer &v);
 
 struct ReleaseAsset {
   std::string name;
@@ -171,6 +159,7 @@ struct SelfUpdateTestHooks {
   std::optional<std::string> bin_dir_override;
   std::optional<std::string> config_path_override;
   std::optional<bool> disable_env_override;
+  std::optional<std::vector<OwnedTrustedReleaseKey>> trusted_keys_override;
 };
 
 // Pure parsers and validators exposed for unit tests and fuzzers.
@@ -250,9 +239,10 @@ private:
   void refresh_install_state_locked();
   void join_worker_if_finished_locked();
   void set_error_locked(std::string message);
-  void run_apply_worker(const std::string &archive_url, const std::string &sums_url,
+  void run_apply_worker(const std::string &manifest_url, const std::string &sig_url, const std::string &archive_url,
                         const std::string &archive_filename, const std::string &pkg_name,
-                        const SemVer &expected_version, const std::string &staging_dir, const std::string &target_path);
+                        const SemVer &expected_version, const SemVer &current_version, UpdateChannel channel,
+                        const std::string &target, const std::string &staging_dir, const std::string &target_path);
   void run_rollback_worker(const std::string &target_path);
   [[nodiscard]] Result<std::string> fetch_url(std::string_view url, std::size_t max_bytes,
                                               std::string_view accept_header) const;

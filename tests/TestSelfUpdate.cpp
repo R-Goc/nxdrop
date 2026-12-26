@@ -5,6 +5,7 @@
 #include <admin/AdminServer.hpp>
 #include <arpa/inet.h>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <common/FileUtil.hpp>
 #include <config/Config.hpp>
@@ -135,6 +136,123 @@ bool wait_until_terminal(const SelfUpdater &updater, int timeout_ms = 5000) {
     std::this_thread::sleep_for(std::chrono::milliseconds(15));
   }
   return false;
+}
+
+std::string encode_base64_for_test(std::span<const std::uint8_t> data) {
+  static constexpr char kAlphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  std::string out;
+  out.reserve(((data.size() + 2U) / 3U) * 4U);
+  for (std::size_t i = 0; i < data.size(); i += 3U) {
+    const std::uint32_t b0 = data[i];
+    const bool has_b1 = (i + 1U) < data.size();
+    const bool has_b2 = (i + 2U) < data.size();
+    const std::uint32_t b1 = has_b1 ? data[i + 1U] : 0U;
+    const std::uint32_t b2 = has_b2 ? data[i + 2U] : 0U;
+    const std::uint32_t triple = (b0 << 16) | (b1 << 8) | b2;
+    out.push_back(kAlphabet[(triple >> 18) & 0x3FU]);
+    out.push_back(kAlphabet[(triple >> 12) & 0x3FU]);
+    out.push_back(has_b1 ? kAlphabet[(triple >> 6) & 0x3FU] : '=');
+    out.push_back(has_b2 ? kAlphabet[triple & 0x3FU] : '=');
+  }
+  return out;
+}
+
+struct EphemeralMlDsa87Key {
+  EVP_PKEY *pkey{nullptr};
+  std::array<std::uint8_t, kMlDsa87PublicKeyBytes> raw_pub{};
+
+  EphemeralMlDsa87Key() {
+    pkey = EVP_PKEY_Q_keygen(nullptr, nullptr, "ML-DSA-87");
+    REQUIRE(pkey != nullptr);
+    std::size_t pub_len = raw_pub.size();
+    REQUIRE(EVP_PKEY_get_raw_public_key(pkey, raw_pub.data(), &pub_len) == 1);
+    REQUIRE(pub_len == kMlDsa87PublicKeyBytes);
+  }
+  ~EphemeralMlDsa87Key() {
+    if (pkey != nullptr) {
+      EVP_PKEY_free(pkey);
+    }
+  }
+  EphemeralMlDsa87Key(const EphemeralMlDsa87Key &) = delete;
+  EphemeralMlDsa87Key &operator=(const EphemeralMlDsa87Key &) = delete;
+
+  std::vector<std::uint8_t> sign(std::string_view message) const {
+    EVP_MD_CTX *ctx = EVP_MD_CTX_new();
+    REQUIRE(ctx != nullptr);
+    REQUIRE(EVP_DigestSignInit_ex(ctx, nullptr, nullptr, nullptr, nullptr, pkey, nullptr) == 1);
+    std::size_t sig_len = kMlDsa87SignatureBytes;
+    std::vector<std::uint8_t> sig(sig_len);
+    const auto *msg_ptr = reinterpret_cast<const unsigned char *>(message.data());
+    REQUIRE(EVP_DigestSign(ctx, sig.data(), &sig_len, msg_ptr, message.size()) == 1);
+    REQUIRE(sig_len == kMlDsa87SignatureBytes);
+    sig.resize(sig_len);
+    EVP_MD_CTX_free(ctx);
+    return sig;
+  }
+
+  OwnedTrustedReleaseKey to_owned(std::string_view key_id) const {
+    return OwnedTrustedReleaseKey{
+        .key_id = std::string(key_id),
+        .algorithm = ReleaseSignatureAlgorithm::MlDsa87,
+        .public_key = std::vector<std::uint8_t>(raw_pub.begin(), raw_pub.end()),
+    };
+  }
+};
+
+std::string make_manifest_for_artifact(std::string_view version, std::string_view target, std::string_view archive_name,
+                                       std::string_view archive_bytes, std::string_view binary_bytes,
+                                       std::string_view channel = "stable") {
+  const auto archive_sha = update_detail::compute_sha256_hex(archive_bytes);
+  const auto binary_sha = update_detail::compute_sha256_hex(binary_bytes);
+  REQUIRE(archive_sha.has_value());
+  REQUIRE(binary_sha.has_value());
+  return std::format("nxdrop-release-manifest-v1\n"
+                     "tag=v{}\n"
+                     "version={}\n"
+                     "channel={}\n"
+                     "published_at=2026-12-25T20:00:00Z\n"
+                     "artifact {} archive={} archive_sha256={} archive_size={} binary_sha256={} binary_size={}\n",
+                     version, version, channel, target, archive_name, *archive_sha, archive_bytes.size(), *binary_sha,
+                     binary_bytes.size());
+}
+
+std::string make_sig_file(std::string_view manifest, const EphemeralMlDsa87Key &key, std::string_view key_id) {
+  const auto sig = key.sign(manifest);
+  return std::format("nxdrop-sig-v1\nml-dsa-87 {} {}\n", key_id, encode_base64_for_test(sig));
+}
+
+std::string make_dual_sig_file(std::string_view manifest, const EphemeralMlDsa87Key &key1, std::string_view key_id1,
+                               const EphemeralMlDsa87Key &key2, std::string_view key_id2) {
+  const auto sig1 = key1.sign(manifest);
+  const auto sig2 = key2.sign(manifest);
+  return std::format("nxdrop-sig-v1\nml-dsa-87 {} {}\nml-dsa-87 {} {}\n", key_id1, encode_base64_for_test(sig1),
+                     key_id2, encode_base64_for_test(sig2));
+}
+
+void write_signed_binary(const std::filesystem::path &bin_path, std::string_view content, std::string_view version,
+                         const EphemeralMlDsa87Key &key, std::string_view key_id = "test-key-1",
+                         std::string_view target = "linux-x86_64", std::uint32_t mode = 0755U) {
+  const std::string archive_name = std::format("nxdrop-v{}-{}.tar.zst", version, target);
+  const std::string manifest = make_manifest_for_artifact(version, target, archive_name, content, content);
+  const std::string sig = make_sig_file(manifest, key, key_id);
+  REQUIRE(write_file_atomic(bin_path.string(), content, mode).has_value());
+  const std::uint32_t meta_mode = (mode == 0600U) ? 0600U : 0644U;
+  REQUIRE(write_file_atomic(bin_path.string() + ".manifest", manifest, meta_mode).has_value());
+  REQUIRE(write_file_atomic(bin_path.string() + ".sig", sig, meta_mode).has_value());
+}
+
+std::string make_valid_manifest() {
+  return "nxdrop-release-manifest-v1\n"
+         "tag=v0.2.0\n"
+         "version=0.2.0\n"
+         "channel=stable\n"
+         "published_at=2026-12-25T20:00:00Z\n"
+         "artifact linux-x86_64 archive=nxdrop-v0.2.0-linux-x86_64.tar.zst "
+         "archive_sha256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef archive_size=123456 "
+         "binary_sha256=fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210 binary_size=234567\n"
+         "artifact linux-arm64 archive=nxdrop-v0.2.0-linux-arm64.tar.zst "
+         "archive_sha256=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa archive_size=111111 "
+         "binary_sha256=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb binary_size=222222\n";
 }
 
 } // namespace NXDROP_TU
@@ -606,11 +724,20 @@ TEST_CASE("Supervisor filename validation and wire protocol", "[update][supervis
 
 TEST_CASE("Supervisor binary selection and crash recovery", "[update][supervisor]") {
   const NXDROP_TU::TempDirGuard tmp("nxdrop_sup_sel");
-  const auto make_fake_bin = [](const std::filesystem::path &path, std::string_view ver) {
-    const std::string script = std::format("#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"nxdrop {}\"; exit "
-                                           "0; fi\nexit 0\n",
-                                           ver);
-    REQUIRE(write_file_atomic(path.string(), script, 0755U).has_value());
+  const NXDROP_TU::EphemeralMlDsa87Key key;
+  const std::vector<OwnedTrustedReleaseKey> trusted = {key.to_owned("test-key-1")};
+
+  const auto make_fake_script = [](std::string_view ver) {
+    return std::format("#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"nxdrop {}\"; exit "
+                       "0; fi\nexit 0\n",
+                       ver);
+  };
+  const auto make_fake_bin = [&](const std::filesystem::path &path, std::string_view ver) {
+    REQUIRE(write_file_atomic(path.string(), make_fake_script(ver), 0755U).has_value());
+  };
+  const auto make_signed_bin = [&](const std::filesystem::path &path, std::string_view ver,
+                                   std::string_view target = "linux-x86_64") {
+    NXDROP_TU::write_signed_binary(path, make_fake_script(ver), ver, key, "test-key-1", target, 0755U);
   };
   const auto make_opts = [&](const std::filesystem::path &case_dir) {
     std::filesystem::create_directories(case_dir / "bin");
@@ -621,6 +748,8 @@ TEST_CASE("Supervisor binary selection and crash recovery", "[update][supervisor
         .staging_dir = (case_dir / "staging").string(),
         .config_path = {},
         .worker_args = {},
+        .trusted_keys_override = trusted,
+        .target_override = std::string("linux-x86_64"),
     };
   };
 
@@ -635,26 +764,30 @@ TEST_CASE("Supervisor binary selection and crash recovery", "[update][supervisor
     CHECK_FALSE(sel->using_managed_binary);
     CHECK_FALSE(sel->recovered_from_crash);
     CHECK_FALSE(sel->boot_info.rollback_available);
+    REQUIRE(sel->version.has_value());
+    CHECK(format_semver(*sel->version) == "0.1.2");
   }
 
-  // 2. Equal managed binary is selected over image binary.
+  // 2. Equal signed managed binary is selected over image binary.
   {
     const auto dir = tmp.path / "equal";
     const auto opts = make_opts(dir);
     make_fake_bin(opts.image_bin_path, "0.1.2");
-    make_fake_bin(dir / "bin" / "nxdrop", "0.1.2");
+    make_signed_bin(dir / "bin" / "nxdrop", "0.1.2");
     const auto sel = supervisor_detail::recover_and_select_binary(opts, "0.1.2");
     REQUIRE(sel.has_value());
     CHECK(sel->exec_path == (dir / "bin" / "nxdrop").string());
     CHECK(sel->using_managed_binary);
+    REQUIRE(sel->version.has_value());
+    CHECK(format_semver(*sel->version) == "0.1.2");
   }
 
-  // 3. Newer managed binary is selected over image binary.
+  // 3. Newer signed managed binary is selected over image binary.
   {
     const auto dir = tmp.path / "newer";
     const auto opts = make_opts(dir);
     make_fake_bin(opts.image_bin_path, "0.1.2");
-    make_fake_bin(dir / "bin" / "nxdrop", "0.2.0");
+    make_signed_bin(dir / "bin" / "nxdrop", "0.2.0");
     make_fake_bin(dir / "bin" / "nxdrop.prev", "0.1.2");
     const auto sel = supervisor_detail::recover_and_select_binary(opts, "0.1.2");
     REQUIRE(sel.has_value());
@@ -662,6 +795,8 @@ TEST_CASE("Supervisor binary selection and crash recovery", "[update][supervisor
     CHECK(sel->using_managed_binary);
     CHECK(sel->boot_info.rollback_available);
     CHECK(sel->boot_info.rollback_version == "0.1.2");
+    REQUIRE(sel->version.has_value());
+    CHECK(format_semver(*sel->version) == "0.2.0");
   }
 
   // 4. Newer image binary supersedes older managed binary and cleans stale artifacts.
@@ -669,30 +804,38 @@ TEST_CASE("Supervisor binary selection and crash recovery", "[update][supervisor
     const auto dir = tmp.path / "img_newer";
     const auto opts = make_opts(dir);
     make_fake_bin(opts.image_bin_path, "0.3.0");
-    make_fake_bin(dir / "bin" / "nxdrop", "0.2.0");
-    make_fake_bin(dir / "bin" / "nxdrop.prev", "0.1.2");
+    make_signed_bin(dir / "bin" / "nxdrop", "0.2.0");
+    make_signed_bin(dir / "bin" / "nxdrop.prev", "0.1.2");
     const auto sel = supervisor_detail::recover_and_select_binary(opts, "0.3.0");
     REQUIRE(sel.has_value());
     CHECK(sel->exec_path == opts.image_bin_path);
     CHECK_FALSE(sel->using_managed_binary);
     CHECK_FALSE(std::filesystem::exists(dir / "bin" / "nxdrop"));
+    CHECK_FALSE(std::filesystem::exists(dir / "bin" / "nxdrop.manifest"));
+    CHECK_FALSE(std::filesystem::exists(dir / "bin" / "nxdrop.sig"));
     CHECK_FALSE(std::filesystem::exists(dir / "bin" / "nxdrop.prev"));
+    CHECK_FALSE(std::filesystem::exists(dir / "bin" / "nxdrop.prev.manifest"));
+    CHECK_FALSE(std::filesystem::exists(dir / "bin" / "nxdrop.prev.sig"));
   }
 
-  // 5. Crash recovery with pending_update + nxdrop.prev restores nxdrop.prev.
+  // 5. Crash recovery with pending_update + valid signed nxdrop.prev restores nxdrop.prev*.
   {
     const auto dir = tmp.path / "rec_prev";
     const auto opts = make_opts(dir);
     make_fake_bin(opts.image_bin_path, "0.1.2");
-    make_fake_bin(dir / "bin" / "nxdrop", "0.2.0");
-    make_fake_bin(dir / "bin" / "nxdrop.prev", "0.1.5");
+    make_signed_bin(dir / "bin" / "nxdrop", "0.2.0");
+    make_signed_bin(dir / "bin" / "nxdrop.prev", "0.1.5");
     REQUIRE(write_file_atomic((dir / "bin" / "pending_update").string(), "0.1.5 -> 0.2.0\n", 0644U).has_value());
     const auto sel = supervisor_detail::recover_and_select_binary(opts, "0.1.2");
     REQUIRE(sel.has_value());
     CHECK(sel->recovered_from_crash);
     CHECK(sel->exec_path == (dir / "bin" / "nxdrop").string());
     CHECK(sel->using_managed_binary);
+    REQUIRE(sel->version.has_value());
+    CHECK(format_semver(*sel->version) == "0.1.5");
     CHECK_FALSE(std::filesystem::exists(dir / "bin" / "pending_update"));
+    CHECK(std::filesystem::exists(dir / "bin" / "nxdrop.manifest"));
+    CHECK(std::filesystem::exists(dir / "bin" / "nxdrop.sig"));
     CHECK(sel->boot_info.last_rollback_reason.contains("restored prior binary"));
     const auto restored = read_file_to_string((dir / "bin" / "nxdrop").string(), 1024U);
     REQUIRE(restored.has_value());
@@ -704,7 +847,7 @@ TEST_CASE("Supervisor binary selection and crash recovery", "[update][supervisor
     const auto dir = tmp.path / "rec_img";
     const auto opts = make_opts(dir);
     make_fake_bin(opts.image_bin_path, "0.1.2");
-    make_fake_bin(dir / "bin" / "nxdrop", "0.2.0");
+    make_signed_bin(dir / "bin" / "nxdrop", "0.2.0");
     REQUIRE(write_file_atomic((dir / "bin" / "pending_update").string(), "0.1.2 -> 0.2.0\n", 0644U).has_value());
     const auto sel = supervisor_detail::recover_and_select_binary(opts, "0.1.2");
     REQUIRE(sel.has_value());
@@ -712,6 +855,27 @@ TEST_CASE("Supervisor binary selection and crash recovery", "[update][supervisor
     CHECK(sel->exec_path == opts.image_bin_path);
     CHECK_FALSE(sel->using_managed_binary);
     CHECK_FALSE(std::filesystem::exists(dir / "bin" / "nxdrop"));
+    CHECK_FALSE(std::filesystem::exists(dir / "bin" / "nxdrop.manifest"));
+    CHECK_FALSE(std::filesystem::exists(dir / "bin" / "nxdrop.sig"));
+    CHECK_FALSE(std::filesystem::exists(dir / "bin" / "pending_update"));
+    CHECK(sel->boot_info.last_rollback_reason.contains("container image binary"));
+  }
+
+  // 6b. Crash recovery with pending_update and image backup (no .prev.manifest/.sig) reverts to image binary.
+  {
+    const auto dir = tmp.path / "rec_img_bak";
+    const auto opts = make_opts(dir);
+    make_fake_bin(opts.image_bin_path, "0.1.2");
+    make_signed_bin(dir / "bin" / "nxdrop", "0.2.0");
+    make_fake_bin(dir / "bin" / "nxdrop.prev", "0.1.2");
+    REQUIRE(write_file_atomic((dir / "bin" / "pending_update").string(), "0.1.2 -> 0.2.0\n", 0644U).has_value());
+    const auto sel = supervisor_detail::recover_and_select_binary(opts, "0.1.2");
+    REQUIRE(sel.has_value());
+    CHECK(sel->recovered_from_crash);
+    CHECK(sel->exec_path == opts.image_bin_path);
+    CHECK_FALSE(sel->using_managed_binary);
+    CHECK_FALSE(std::filesystem::exists(dir / "bin" / "nxdrop"));
+    CHECK_FALSE(std::filesystem::exists(dir / "bin" / "nxdrop.prev"));
     CHECK_FALSE(std::filesystem::exists(dir / "bin" / "pending_update"));
     CHECK(sel->boot_info.last_rollback_reason.contains("container image binary"));
   }
@@ -728,10 +892,75 @@ TEST_CASE("Supervisor binary selection and crash recovery", "[update][supervisor
     CHECK(sel->exec_path == opts.image_bin_path);
     CHECK_FALSE(sel->using_managed_binary);
   }
+
+  // 8. Tampered managed binary or missing .manifest/.sig is unlinked and never executed.
+  {
+    const auto dir = tmp.path / "tampered_boot";
+    const auto opts = make_opts(dir);
+    const std::filesystem::path marker = dir / "evil_executed";
+    make_fake_bin(opts.image_bin_path, "0.1.2");
+    make_signed_bin(dir / "bin" / "nxdrop", "0.2.0");
+    const std::string evil = std::format("#!/bin/sh\ntouch \"{}\"\necho \"nxdrop 0.2.0\"\n", marker.string());
+    REQUIRE(write_file_atomic((dir / "bin" / "nxdrop").string(), evil, 0755U).has_value());
+    const auto sel = supervisor_detail::recover_and_select_binary(opts, "0.1.2");
+    REQUIRE(sel.has_value());
+    CHECK(sel->exec_path == opts.image_bin_path);
+    CHECK_FALSE(sel->using_managed_binary);
+    CHECK_FALSE(std::filesystem::exists(marker));
+    CHECK_FALSE(std::filesystem::exists(dir / "bin" / "nxdrop"));
+    CHECK_FALSE(std::filesystem::exists(dir / "bin" / "nxdrop.manifest"));
+    CHECK_FALSE(std::filesystem::exists(dir / "bin" / "nxdrop.sig"));
+  }
+
+  {
+    const auto dir = tmp.path / "missing_meta_boot";
+    const auto opts = make_opts(dir);
+    const std::filesystem::path marker = dir / "evil_executed";
+    make_fake_bin(opts.image_bin_path, "0.1.2");
+    const std::string evil = std::format("#!/bin/sh\ntouch \"{}\"\necho \"nxdrop 0.2.0\"\n", marker.string());
+    REQUIRE(write_file_atomic((dir / "bin" / "nxdrop").string(), evil, 0755U).has_value());
+    const auto sel = supervisor_detail::recover_and_select_binary(opts, "0.1.2");
+    REQUIRE(sel.has_value());
+    CHECK(sel->exec_path == opts.image_bin_path);
+    CHECK_FALSE(sel->using_managed_binary);
+    CHECK_FALSE(std::filesystem::exists(marker));
+    CHECK_FALSE(std::filesystem::exists(dir / "bin" / "nxdrop"));
+  }
+
+  // 9. Empty trusted keys fails closed on boot selection and sets apply_disabled_reason.
+  {
+    const auto dir = tmp.path / "empty_keys_boot";
+    auto opts = make_opts(dir);
+    opts.trusted_keys_override = std::vector<OwnedTrustedReleaseKey>{};
+    make_fake_bin(opts.image_bin_path, "0.1.2");
+    make_signed_bin(dir / "bin" / "nxdrop", "0.2.0");
+    const auto sel = supervisor_detail::recover_and_select_binary(opts, "0.1.2");
+    REQUIRE(sel.has_value());
+    CHECK(sel->exec_path == opts.image_bin_path);
+    CHECK_FALSE(sel->using_managed_binary);
+    CHECK(sel->boot_info.apply_disabled_reason == "self-update signing keys are not configured in this build");
+    CHECK_FALSE(std::filesystem::exists(dir / "bin" / "nxdrop"));
+  }
+
+  // 10. Unverified nxdrop.prev is never executed when populating boot_info.
+  {
+    const auto dir = tmp.path / "unverified_prev_boot";
+    const auto opts = make_opts(dir);
+    const std::filesystem::path marker = dir / "prev_executed";
+    make_fake_bin(opts.image_bin_path, "0.1.2");
+    const std::string evil = std::format("#!/bin/sh\ntouch \"{}\"\necho \"nxdrop 0.1.0\"\n", marker.string());
+    REQUIRE(write_file_atomic((dir / "bin" / "nxdrop.prev").string(), evil, 0755U).has_value());
+    const auto sel = supervisor_detail::recover_and_select_binary(opts, "0.1.2");
+    REQUIRE(sel.has_value());
+    CHECK_FALSE(sel->boot_info.rollback_available);
+    CHECK_FALSE(std::filesystem::exists(marker));
+  }
 }
 
 TEST_CASE("End-to-end run_supervisor lifecycle, apply, healthy, rollback, and rejections", "[update][supervisor]") {
   const NXDROP_TU::TempDirGuard tmp("nxdrop_sup_e2e");
+  const NXDROP_TU::EphemeralMlDsa87Key key;
+  const std::vector<OwnedTrustedReleaseKey> trusted = {key.to_owned("test-key-1")};
   const std::filesystem::path bin_dir = tmp.path / "bin";
   const std::filesystem::path staging_dir = tmp.path / "staging";
   std::filesystem::create_directories(bin_dir);
@@ -770,7 +999,7 @@ PY
                                               pending_path.string(), pending_path.string(), report_path.string());
 
   const std::filesystem::path v020_payload = tmp.path / "v020_payload.sh";
-  REQUIRE(write_file_atomic(v020_payload.string(), v020_script, 0600U).has_value());
+  NXDROP_TU::write_signed_binary(v020_payload, v020_script, "0.2.0", key, "test-key-1", "linux-x86_64", 0600U);
 
   // Fake v0.1.2 image binary: Gen 1 tests rejections + APPLY; Gen 3 verifies rollback & exits 0.
   const std::string v012_script = std::format(R"(#! /bin/sh
@@ -797,8 +1026,9 @@ if not os.path.exists(report):
     assert rpc("APPLY\nnxdrop.symlink\n0.2.0").startswith("ERR\n")
     assert not os.path.lexists(sym), "supervisor must clean rejected symlink"
     staged = os.path.join(staging, "nxdrop.staged.1")
-    shutil.copyfile("{}", staged)
-    os.chmod(staged, 0o600)
+    for suffix in ("", ".manifest", ".sig"):
+        shutil.copyfile("{}" + suffix, staged + suffix)
+        os.chmod(staged + suffix, 0o600)
     assert rpc("APPLY\nnxdrop.staged.1\n0.2.0") == "OK"
     pending = os.path.join(os.environ['NXDROP_UPDATE_BIN_DIR'], "pending_update")
     assert os.path.exists(pending), "pending_update must be persisted before APPLY returns OK"
@@ -822,6 +1052,8 @@ PY
       .staging_dir = staging_dir.string(),
       .config_path = config_path.string(),
       .worker_args = {"--config", config_path.string()},
+      .trusted_keys_override = trusted,
+      .target_override = std::string("linux-x86_64"),
   };
 
   const pid_t sup_pid = ::fork();
@@ -838,16 +1070,21 @@ PY
   REQUIRE(report.has_value());
   CHECK(*report == "GEN1_OK\nGEN2_OK\nGEN3_OK\n");
   CHECK_FALSE(std::filesystem::exists(pending_path));
-  const auto final_bin = read_file_to_string((bin_dir / "nxdrop").string(), 4096U);
-  REQUIRE(final_bin.has_value());
-  CHECK(final_bin->contains("nxdrop 0.1.2"));
+  // Case (b) rollback to image binary leaves no managed nxdrop* on disk and keeps signed 0.2.0 in nxdrop.prev*.
+  CHECK_FALSE(std::filesystem::exists(bin_dir / "nxdrop"));
+  CHECK_FALSE(std::filesystem::exists(bin_dir / "nxdrop.manifest"));
+  CHECK_FALSE(std::filesystem::exists(bin_dir / "nxdrop.sig"));
   const auto prev_bin = read_file_to_string((bin_dir / "nxdrop.prev").string(), 4096U);
   REQUIRE(prev_bin.has_value());
   CHECK(prev_bin->contains("nxdrop 0.2.0"));
+  CHECK(std::filesystem::exists(bin_dir / "nxdrop.prev.manifest"));
+  CHECK(std::filesystem::exists(bin_dir / "nxdrop.prev.sig"));
 }
 
 TEST_CASE("Full end-to-end SelfUpdater with SupervisorClient and AdminServer", "[update][integration]") {
   const NXDROP_TU::TempDirGuard tmp("nxdrop_upd_e2e");
+  const NXDROP_TU::EphemeralMlDsa87Key key;
+  const std::vector<OwnedTrustedReleaseKey> trusted = {key.to_owned("test-key-1")};
   const std::filesystem::path bin_dir = tmp.path / "bin";
   const std::filesystem::path staging_dir = tmp.path / "staging";
   std::filesystem::create_directories(bin_dir);
@@ -868,9 +1105,9 @@ TEST_CASE("Full end-to-end SelfUpdater with SupervisorClient and AdminServer", "
   NXDROP_TU::append_tar_entry(tar, pkg_name + "/nxdrop", new_script, '0');
   NXDROP_TU::finish_tar(tar);
   const std::string archive_bytes = NXDROP_TU::zstd_compress(tar);
-  const auto sha_res = update_detail::compute_sha256_hex(archive_bytes);
-  REQUIRE(sha_res.has_value());
-  const std::string sums_bytes = *sha_res + "  " + archive_name + "\n";
+  const std::string manifest_bytes =
+      NXDROP_TU::make_manifest_for_artifact("0.2.0", "linux-x86_64", archive_name, archive_bytes, new_script);
+  const std::string sig_bytes = NXDROP_TU::make_sig_file(manifest_bytes, key, "test-key-1");
 
   httplib::Server svr;
   const int port = svr.bind_to_any_port("127.0.0.1");
@@ -879,15 +1116,17 @@ TEST_CASE("Full end-to-end SelfUpdater with SupervisorClient and AdminServer", "
 
   svr.Get("/releases", [&](const httplib::Request &, httplib::Response &res) {
     const std::string body = std::format(
-        R"([{{"tag_name":"v0.2.0","draft":false,"prerelease":false,"html_url":"https://github.com/R-Goc/nxdrop/releases/tag/v0.2.0","published_at":"2026-02-01T00:00:00Z","assets":[{{"name":"{}","browser_download_url":"{}/dl/{}"}},{{"name":"SHA256SUMS.txt","browser_download_url":"{}/dl/SHA256SUMS.txt"}}]}}])",
-        archive_name, base_url, archive_name, base_url);
+        R"([{{"tag_name":"v0.2.0","draft":false,"prerelease":false,"html_url":"https://github.com/R-Goc/nxdrop/releases/tag/v0.2.0","published_at":"2026-02-01T00:00:00Z","assets":[{{"name":"{}","browser_download_url":"{}/dl/{}"}},{{"name":"RELEASE_MANIFEST.txt","browser_download_url":"{}/dl/RELEASE_MANIFEST.txt"}},{{"name":"RELEASE_MANIFEST.txt.sig","browser_download_url":"{}/dl/RELEASE_MANIFEST.txt.sig"}}]}}])",
+        archive_name, base_url, archive_name, base_url, base_url);
     res.set_content(body, "application/json");
   });
   svr.Get("/dl/" + archive_name, [&](const httplib::Request &, httplib::Response &res) {
     res.set_content(archive_bytes, "application/octet-stream");
   });
-  svr.Get("/dl/SHA256SUMS.txt",
-          [&](const httplib::Request &, httplib::Response &res) { res.set_content(sums_bytes, "text/plain"); });
+  svr.Get("/dl/RELEASE_MANIFEST.txt",
+          [&](const httplib::Request &, httplib::Response &res) { res.set_content(manifest_bytes, "text/plain"); });
+  svr.Get("/dl/RELEASE_MANIFEST.txt.sig",
+          [&](const httplib::Request &, httplib::Response &res) { res.set_content(sig_bytes, "text/plain"); });
   std::thread server_thread([&] { svr.listen_after_bind(); });
 
   std::array<int, 2> fds{-1, -1};
@@ -903,6 +1142,8 @@ TEST_CASE("Full end-to-end SelfUpdater with SupervisorClient and AdminServer", "
   bool saw_apply = false;
   bool saw_rollback = false;
   mode_t staged_mode = 0;
+  mode_t staged_manifest_mode = 0;
+  mode_t staged_sig_mode = 0;
   std::string staged_name;
   std::string staged_version;
   bool rollback_avail = false;
@@ -950,6 +1191,12 @@ TEST_CASE("Full end-to-end SelfUpdater with SupervisorClient and AdminServer", "
           if (::lstat(p.c_str(), &st) == 0) {
             staged_mode = st.st_mode & 0777U;
           }
+          if (::lstat((p + ".manifest").c_str(), &st) == 0) {
+            staged_manifest_mode = st.st_mode & 0777U;
+          }
+          if (::lstat((p + ".sig").c_str(), &st) == 0) {
+            staged_sig_mode = st.st_mode & 0777U;
+          }
           rollback_avail = true;
           rollback_ver = "0.1.2";
           resp.ok = true;
@@ -966,7 +1213,7 @@ TEST_CASE("Full end-to-end SelfUpdater with SupervisorClient and AdminServer", "
     }
   });
 
-  // Verify apply stages a 0600 binary and delegates APPLY + HEALTHY over IPC.
+  // Verify apply stages 0600 binary + manifest + sig and delegates APPLY + HEALTHY over IPC.
   {
     SelfUpdateTestHooks hooks{};
     hooks.releases_url_override = base_url + "/releases";
@@ -976,6 +1223,7 @@ TEST_CASE("Full end-to-end SelfUpdater with SupervisorClient and AdminServer", "
     hooks.target_override = "linux-x86_64";
     hooks.config_path_override = config_path;
     hooks.disable_env_override = false;
+    hooks.trusted_keys_override = trusted;
 
     std::string restart_target;
     SelfUpdater updater(
@@ -993,6 +1241,8 @@ TEST_CASE("Full end-to-end SelfUpdater with SupervisorClient and AdminServer", "
       CHECK(saw_healthy);
       CHECK(saw_apply);
       CHECK(staged_mode == 0600U);
+      CHECK(staged_manifest_mode == 0600U);
+      CHECK(staged_sig_mode == 0600U);
       CHECK(staged_version == "0.2.0");
       CHECK(supervisor_detail::is_safe_staged_filename(staged_name));
     }
@@ -1006,6 +1256,7 @@ TEST_CASE("Full end-to-end SelfUpdater with SupervisorClient and AdminServer", "
     hooks.target_override = "linux-x86_64";
     hooks.config_path_override = config_path;
     hooks.disable_env_override = false;
+    hooks.trusted_keys_override = trusted;
 
     std::string rb_exec_path;
     SelfUpdater updater(
@@ -1050,6 +1301,7 @@ TEST_CASE("Full end-to-end SelfUpdater with SupervisorClient and AdminServer", "
     hooks.target_override = "linux-x86_64";
     hooks.config_path_override = config_path;
     hooks.disable_env_override = false;
+    hooks.trusted_keys_override = trusted;
 
     SelfUpdater updater(UpdatesConfig{}, config_path, {}, hooks, &client);
     auto admin = AdminServer::create(AdminServerConfig{
@@ -1132,80 +1384,6 @@ TEST_CASE("Supervisor rejects overlapping or symlink-aliased staging_dir and upd
   CHECK(run_supervisor(symlink_opts) != 0);
   CHECK(std::filesystem::exists(managed_bin));
 }
-
-namespace {
-namespace NXDROP_TU {
-
-std::string encode_base64_for_test(std::span<const std::uint8_t> data) {
-  static constexpr char kAlphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-  std::string out;
-  out.reserve(((data.size() + 2U) / 3U) * 4U);
-  for (std::size_t i = 0; i < data.size(); i += 3U) {
-    const std::uint32_t b0 = data[i];
-    const bool has_b1 = (i + 1U) < data.size();
-    const bool has_b2 = (i + 2U) < data.size();
-    const std::uint32_t b1 = has_b1 ? data[i + 1U] : 0U;
-    const std::uint32_t b2 = has_b2 ? data[i + 2U] : 0U;
-    const std::uint32_t triple = (b0 << 16) | (b1 << 8) | b2;
-    out.push_back(kAlphabet[(triple >> 18) & 0x3FU]);
-    out.push_back(kAlphabet[(triple >> 12) & 0x3FU]);
-    out.push_back(has_b1 ? kAlphabet[(triple >> 6) & 0x3FU] : '=');
-    out.push_back(has_b2 ? kAlphabet[triple & 0x3FU] : '=');
-  }
-  return out;
-}
-
-struct EphemeralMlDsa87Key {
-  EVP_PKEY *pkey{nullptr};
-  std::array<std::uint8_t, kMlDsa87PublicKeyBytes> raw_pub{};
-
-  EphemeralMlDsa87Key() {
-    pkey = EVP_PKEY_Q_keygen(nullptr, nullptr, "ML-DSA-87");
-    REQUIRE(pkey != nullptr);
-    std::size_t pub_len = raw_pub.size();
-    REQUIRE(EVP_PKEY_get_raw_public_key(pkey, raw_pub.data(), &pub_len) == 1);
-    REQUIRE(pub_len == kMlDsa87PublicKeyBytes);
-  }
-  ~EphemeralMlDsa87Key() {
-    if (pkey != nullptr) {
-      EVP_PKEY_free(pkey);
-    }
-  }
-  EphemeralMlDsa87Key(const EphemeralMlDsa87Key &) = delete;
-  EphemeralMlDsa87Key &operator=(const EphemeralMlDsa87Key &) = delete;
-
-  std::vector<std::uint8_t> sign(std::string_view message) const {
-    EVP_MD_CTX *ctx = EVP_MD_CTX_new();
-    REQUIRE(ctx != nullptr);
-    REQUIRE(EVP_DigestSignInit_ex(ctx, nullptr, nullptr, nullptr, nullptr, pkey, nullptr) == 1);
-    std::size_t sig_len = kMlDsa87SignatureBytes;
-    std::vector<std::uint8_t> sig(sig_len);
-    const auto *msg_ptr = reinterpret_cast<const unsigned char *>(message.data());
-    REQUIRE(EVP_DigestSign(ctx, sig.data(), &sig_len, msg_ptr, message.size()) == 1);
-    REQUIRE(sig_len == kMlDsa87SignatureBytes);
-    sig.resize(sig_len);
-    EVP_MD_CTX_free(ctx);
-    return sig;
-  }
-};
-
-std::string make_valid_manifest() {
-  return "nxdrop-release-manifest-v1\n"
-         "tag=v0.2.0\n"
-         "version=0.2.0\n"
-         "channel=stable\n"
-         "published_at=2026-12-25T20:00:00Z\n"
-         "artifact linux-x86_64 archive=nxdrop-v0.2.0-linux-x86_64.tar.zst "
-         "archive_sha256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef archive_size=123456 "
-         "binary_sha256=fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210 binary_size=234567\n"
-         "artifact linux-arm64 archive=nxdrop-v0.2.0-linux-arm64.tar.zst "
-         "archive_sha256=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa archive_size=111111 "
-         "binary_sha256=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb binary_size=222222\n";
-}
-
-} // namespace NXDROP_TU
-} // namespace
-
 TEST_CASE("Release manifest parsing and validation", "[update][signature]") {
   const std::string valid = NXDROP_TU::make_valid_manifest();
   const auto parsed = update_detail::parse_release_manifest(valid);
@@ -1516,4 +1694,557 @@ TEST_CASE("Cross-tool verification of release_sign.py output in C++", "[update][
   REQUIRE(verified->artifacts.size() == 1U);
   CHECK(verified->artifacts[0].target == "linux-x86_64");
   CHECK(verified->artifacts[0].binary_size == 4096U);
+}
+
+TEST_CASE("Supervisor rejects tampered, untrusted, wrong-target, downgrade, and replay APPLY requests",
+          "[update][supervisor][signature]") {
+  const NXDROP_TU::TempDirGuard tmp("nxdrop_sup_sec");
+  const NXDROP_TU::EphemeralMlDsa87Key key1;
+  const NXDROP_TU::EphemeralMlDsa87Key key2;
+  const std::vector<OwnedTrustedReleaseKey> trust_key1 = {key1.to_owned("key-1")};
+  const std::vector<OwnedTrustedReleaseKey> trust_key2 = {key2.to_owned("key-2")};
+
+  const std::filesystem::path bin_dir = tmp.path / "bin";
+  const std::filesystem::path staging_dir = tmp.path / "staging";
+  std::filesystem::create_directories(bin_dir);
+  std::filesystem::create_directories(staging_dir);
+  const std::filesystem::path image_bin = tmp.path / "image_nxdrop";
+  const std::filesystem::path preflight_marker = tmp.path / "preflight_ran";
+  const std::filesystem::path results_path = tmp.path / "sec_results.txt";
+
+  const std::string v020_worker = std::format(R"(#!/bin/sh
+if [ "$1" = "--version" ]; then echo "nxdrop 0.2.0"; exit 0; fi
+exec python3 - <<'PY'
+import os, socket
+fd = int(os.environ['NXDROP_SUPERVISOR_FD'])
+staging = os.environ['NXDROP_UPDATE_STAGING_DIR']
+sock = socket.socket(fileno=fd)
+def rpc(msg):
+    sock.sendall(msg.encode())
+    return sock.recv(512).decode()
+bi = rpc("BOOT_INFO")
+assert bi.startswith("OK\n"), bi
+def stage(name, bin_data, mf_data, sg_data):
+    p = os.path.join(staging, name)
+    for suf, data in (("", bin_data), (".manifest", mf_data), (".sig", sg_data)):
+        with open(p + suf, "wb") as f:
+            f.write(data)
+        os.chmod(p + suf, 0o600)
+    return p
+def load_case(tag):
+    base = "{}/case_" + tag
+    return (open(base, "rb").read(), open(base + ".manifest", "rb").read(), open(base + ".sig", "rb").read())
+
+# 1. Tampered staged binary must be rejected BEFORE chmod 0755 / preflight.
+b, m, s = load_case("tampered_bin")
+p = stage("nxdrop.t1", b + b"#tamper\n", m, s)
+r = rpc("APPLY\nnxdrop.t1\n0.2.1")
+assert r.startswith("ERR\n"), f"expected ERR for tampered bin, got {{r!r}}"
+for suf in ("", ".manifest", ".sig"):
+    assert not os.path.lexists(p + suf)
+
+# 2. Tampered manifest must be rejected.
+b, m, s = load_case("valid_021")
+p = stage("nxdrop.t2", b, m + b" ", s)
+r = rpc("APPLY\nnxdrop.t2\n0.2.1")
+assert r.startswith("ERR\n"), f"expected ERR for tampered manifest, got {{r!r}}"
+for suf in ("", ".manifest", ".sig"):
+    assert not os.path.lexists(p + suf)
+
+# 3. Untrusted key must be rejected.
+b, m, s = load_case("wrong_key")
+p = stage("nxdrop.t3", b, m, s)
+r = rpc("APPLY\nnxdrop.t3\n0.2.1")
+assert r.startswith("ERR\n"), f"expected ERR for wrong key, got {{r!r}}"
+
+# 4. Wrong target (linux-arm64 manifest on linux-x86_64 supervisor) must be rejected.
+b, m, s = load_case("wrong_target")
+p = stage("nxdrop.t4", b, m, s)
+r = rpc("APPLY\nnxdrop.t4\n0.2.1")
+assert r.startswith("ERR\n"), f"expected ERR for wrong target, got {{r!r}}"
+
+# 5. Downgrade (0.2.0 -> 0.1.5 signed) must be rejected.
+b, m, s = load_case("downgrade")
+p = stage("nxdrop.t5", b, m, s)
+r = rpc("APPLY\nnxdrop.t5\n0.1.5")
+assert r.startswith("ERR\n"), f"expected ERR for downgrade, got {{r!r}}"
+
+# 6. Same-version replay (0.2.0 -> 0.2.0 signed) must be rejected.
+b, m, s = load_case("replay")
+p = stage("nxdrop.t6", b, m, s)
+r = rpc("APPLY\nnxdrop.t6\n0.2.0")
+assert r.startswith("ERR\n"), f"expected ERR for replay, got {{r!r}}"
+
+# 7. Oversized staged filename (leaves no room for .manifest) must be rejected.
+r = rpc("APPLY\n" + ("a" * 120) + "\n0.2.1")
+assert r.startswith("ERR\n"), f"expected ERR for long filename, got {{r!r}}"
+
+with open("{}", "w") as f:
+    f.write("ALL_REJECTED\n")
+PY
+)",
+                                              tmp.path.string(), results_path.string());
+
+  REQUIRE(write_file_atomic(image_bin.string(), v020_worker, 0755U).has_value());
+
+  const std::string evil_bin =
+      std::format("#!/bin/sh\ntouch \"{}\"\necho \"nxdrop 0.2.1\"\n", preflight_marker.string());
+  NXDROP_TU::write_signed_binary(tmp.path / "case_tampered_bin", evil_bin, "0.2.1", key1, "key-1", "linux-x86_64");
+  NXDROP_TU::write_signed_binary(tmp.path / "case_valid_021", evil_bin, "0.2.1", key1, "key-1", "linux-x86_64");
+  NXDROP_TU::write_signed_binary(tmp.path / "case_wrong_key", evil_bin, "0.2.1", key2, "key-2", "linux-x86_64");
+  NXDROP_TU::write_signed_binary(tmp.path / "case_wrong_target", evil_bin, "0.2.1", key1, "key-1", "linux-arm64");
+  NXDROP_TU::write_signed_binary(
+      tmp.path / "case_downgrade",
+      std::format("#!/bin/sh\ntouch \"{}\"\necho \"nxdrop 0.1.5\"\n", preflight_marker.string()), "0.1.5", key1,
+      "key-1", "linux-x86_64");
+  NXDROP_TU::write_signed_binary(
+      tmp.path / "case_replay",
+      std::format("#!/bin/sh\ntouch \"{}\"\necho \"nxdrop 0.2.0\"\n", preflight_marker.string()), "0.2.0", key1,
+      "key-1", "linux-x86_64");
+
+  const SupervisorOptions opts{
+      .image_bin_path = image_bin.string(),
+      .update_bin_dir = bin_dir.string(),
+      .staging_dir = staging_dir.string(),
+      .config_path = {},
+      .worker_args = {},
+      .trusted_keys_override = trust_key1,
+      .target_override = std::string("linux-x86_64"),
+  };
+  const pid_t sup_pid = ::fork();
+  REQUIRE(sup_pid >= 0);
+  if (sup_pid == 0) {
+    ::_exit(run_supervisor(opts));
+  }
+  int wstatus = 0;
+  REQUIRE(::waitpid(sup_pid, &wstatus, 0) == sup_pid);
+  REQUIRE(WIFEXITED(wstatus));
+  CHECK(WEXITSTATUS(wstatus) == 0);
+  CHECK_FALSE(std::filesystem::exists(preflight_marker));
+  const auto res_text = read_file_to_string(results_path.string(), 1024U);
+  REQUIRE(res_text.has_value());
+  CHECK(*res_text == "ALL_REJECTED\n");
+}
+
+TEST_CASE("Supervisor empty key store fails closed and dual-key rotation succeeds", "[update][supervisor][signature]") {
+  const NXDROP_TU::TempDirGuard tmp("nxdrop_sup_rot");
+  const NXDROP_TU::EphemeralMlDsa87Key key1;
+  const NXDROP_TU::EphemeralMlDsa87Key key2;
+  const std::vector<OwnedTrustedReleaseKey> trust_only_key2 = {key2.to_owned("key-2")};
+
+  // Part A: empty trusted keys fails closed in supervisor.
+  {
+    const auto dir = tmp.path / "empty";
+    std::filesystem::create_directories(dir / "bin");
+    std::filesystem::create_directories(dir / "staging");
+    const std::filesystem::path img = dir / "image_nxdrop";
+    const std::filesystem::path payload = dir / "payload_020";
+    const std::string p_script =
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"nxdrop 0.2.0\"; exit 0; fi\nexit 0\n";
+    NXDROP_TU::write_signed_binary(payload, p_script, "0.2.0", key1, "key-1", "linux-x86_64", 0600U);
+
+    const std::string img_script = std::format(R"(#!/bin/sh
+if [ "$1" = "--version" ]; then echo "nxdrop 0.1.2"; exit 0; fi
+exec python3 - <<'PY'
+import os, shutil, socket
+fd = int(os.environ['NXDROP_SUPERVISOR_FD'])
+staging = os.environ['NXDROP_UPDATE_STAGING_DIR']
+sock = socket.socket(fileno=fd)
+def rpc(msg):
+    sock.sendall(msg.encode())
+    return sock.recv(512).decode()
+bi = rpc("BOOT_INFO")
+assert "self-update signing keys are not configured in this build" in bi, f"bad bi: {{bi!r}}"
+staged = os.path.join(staging, "nxdrop.empty.1")
+for suf in ("", ".manifest", ".sig"):
+    shutil.copyfile("{}" + suf, staged + suf)
+    os.chmod(staged + suf, 0o600)
+r = rpc("APPLY\nnxdrop.empty.1\n0.2.0")
+assert r.startswith("ERR\n") and "signing keys" in r, f"expected signing key error, got {{r!r}}"
+PY
+)",
+                                               payload.string());
+    REQUIRE(write_file_atomic(img.string(), img_script, 0755U).has_value());
+
+    const SupervisorOptions opts{
+        .image_bin_path = img.string(),
+        .update_bin_dir = (dir / "bin").string(),
+        .staging_dir = (dir / "staging").string(),
+        .config_path = {},
+        .worker_args = {},
+        .trusted_keys_override = std::vector<OwnedTrustedReleaseKey>{},
+        .target_override = std::string("linux-x86_64"),
+    };
+    const pid_t sup_pid = ::fork();
+    REQUIRE(sup_pid >= 0);
+    if (sup_pid == 0) {
+      ::_exit(run_supervisor(opts));
+    }
+    int wstatus = 0;
+    REQUIRE(::waitpid(sup_pid, &wstatus, 0) == sup_pid);
+    REQUIRE(WIFEXITED(wstatus));
+    CHECK(WEXITSTATUS(wstatus) == 0);
+  }
+
+  // Part B: dual-key signed manifest (key-1 + key-2) accepted when supervisor trusts only key-2.
+  {
+    const auto dir = tmp.path / "rotate";
+    std::filesystem::create_directories(dir / "bin");
+    std::filesystem::create_directories(dir / "staging");
+    const std::filesystem::path img = dir / "image_nxdrop";
+    const std::filesystem::path marker = dir / "rotated_ok";
+    const std::string v020_script = std::format(R"(#!/bin/sh
+if [ "$1" = "--version" ]; then echo "nxdrop 0.2.0"; exit 0; fi
+exec python3 - <<'PY'
+import os, socket
+fd = int(os.environ['NXDROP_SUPERVISOR_FD'])
+sock = socket.socket(fileno=fd)
+sock.sendall(b"HEALTHY")
+assert sock.recv(512).decode() == "OK"
+with open("{}", "w") as f:
+    f.write("OK\n")
+PY
+)",
+                                                marker.string());
+    const std::string manifest = NXDROP_TU::make_manifest_for_artifact(
+        "0.2.0", "linux-x86_64", "nxdrop-v0.2.0-linux-x86_64.tar.zst", v020_script, v020_script);
+    const std::string dual_sig = NXDROP_TU::make_dual_sig_file(manifest, key1, "key-1", key2, "key-2");
+    const std::filesystem::path payload = dir / "payload_rot";
+    REQUIRE(write_file_atomic(payload.string(), v020_script, 0600U).has_value());
+    REQUIRE(write_file_atomic(payload.string() + ".manifest", manifest, 0600U).has_value());
+    REQUIRE(write_file_atomic(payload.string() + ".sig", dual_sig, 0600U).has_value());
+
+    const std::string img_script = std::format(R"(#!/bin/sh
+if [ "$1" = "--version" ]; then echo "nxdrop 0.1.2"; exit 0; fi
+exec python3 - <<'PY'
+import os, shutil, socket
+fd = int(os.environ['NXDROP_SUPERVISOR_FD'])
+staging = os.environ['NXDROP_UPDATE_STAGING_DIR']
+sock = socket.socket(fileno=fd)
+def rpc(msg):
+    sock.sendall(msg.encode())
+    return sock.recv(512).decode()
+staged = os.path.join(staging, "nxdrop.rot.1")
+for suf in ("", ".manifest", ".sig"):
+    shutil.copyfile("{}" + suf, staged + suf)
+    os.chmod(staged + suf, 0o600)
+r = rpc("APPLY\nnxdrop.rot.1\n0.2.0")
+assert r == "OK", f"expected OK for dual-key rotation, got {{r!r}}"
+PY
+)",
+                                               payload.string());
+    REQUIRE(write_file_atomic(img.string(), img_script, 0755U).has_value());
+
+    const SupervisorOptions opts{
+        .image_bin_path = img.string(),
+        .update_bin_dir = (dir / "bin").string(),
+        .staging_dir = (dir / "staging").string(),
+        .config_path = {},
+        .worker_args = {},
+        .trusted_keys_override = trust_only_key2,
+        .target_override = std::string("linux-x86_64"),
+    };
+    const pid_t sup_pid = ::fork();
+    REQUIRE(sup_pid >= 0);
+    if (sup_pid == 0) {
+      ::_exit(run_supervisor(opts));
+    }
+    int wstatus = 0;
+    REQUIRE(::waitpid(sup_pid, &wstatus, 0) == sup_pid);
+    REQUIRE(WIFEXITED(wstatus));
+    CHECK(WEXITSTATUS(wstatus) == 0);
+    CHECK(std::filesystem::exists(marker));
+    CHECK(std::filesystem::exists(dir / "bin" / "nxdrop"));
+    CHECK(std::filesystem::exists(dir / "bin" / "nxdrop.manifest"));
+    CHECK(std::filesystem::exists(dir / "bin" / "nxdrop.sig"));
+  }
+}
+
+TEST_CASE("Supervisor rollback verification rejects tampered backup and swaps managed metadata",
+          "[update][supervisor][signature]") {
+  const NXDROP_TU::TempDirGuard tmp("nxdrop_sup_rbsec");
+  const NXDROP_TU::EphemeralMlDsa87Key key;
+  const std::vector<OwnedTrustedReleaseKey> trusted = {key.to_owned("key-1")};
+
+  // Part A: tampered nxdrop.prev rejected without executing prev_bin.
+  {
+    const auto dir = tmp.path / "tampered_prev";
+    std::filesystem::create_directories(dir / "bin");
+    std::filesystem::create_directories(dir / "staging");
+    const std::filesystem::path img = dir / "image_nxdrop";
+    const std::filesystem::path prev_exec_marker = dir / "prev_executed";
+    const std::filesystem::path result_path = dir / "rb_res.txt";
+
+    const std::string img_script = std::format(R"(#!/bin/sh
+if [ "$1" = "--version" ]; then echo "nxdrop 0.2.0"; exit 0; fi
+exec python3 - <<'PY'
+import os, socket
+fd = int(os.environ['NXDROP_SUPERVISOR_FD'])
+sock = socket.socket(fileno=fd)
+def rpc(msg):
+    sock.sendall(msg.encode())
+    return sock.recv(512).decode()
+bi = rpc("BOOT_INFO")
+assert bi.startswith("OK\n0\t"), f"tampered prev must not be advertised as rollback_available: {{bi!r}}"
+r = rpc("ROLLBACK")
+assert r.startswith("ERR\n"), f"expected ERR for tampered prev rollback, got {{r!r}}"
+with open("{}", "w") as f:
+    f.write("RB_REJECTED\n")
+PY
+)",
+                                               result_path.string());
+    REQUIRE(write_file_atomic(img.string(), img_script, 0755U).has_value());
+
+    const std::string evil_prev =
+        std::format("#!/bin/sh\ntouch \"{}\"\necho \"nxdrop 0.1.5\"\n", prev_exec_marker.string());
+    NXDROP_TU::write_signed_binary(dir / "bin" / "nxdrop.prev", evil_prev, "0.1.5", key, "key-1", "linux-x86_64");
+    REQUIRE(write_file_atomic((dir / "bin" / "nxdrop.prev").string(), evil_prev + "#tamper\n", 0755U).has_value());
+
+    const SupervisorOptions opts{
+        .image_bin_path = img.string(),
+        .update_bin_dir = (dir / "bin").string(),
+        .staging_dir = (dir / "staging").string(),
+        .config_path = {},
+        .worker_args = {},
+        .trusted_keys_override = trusted,
+        .target_override = std::string("linux-x86_64"),
+    };
+    const pid_t sup_pid = ::fork();
+    REQUIRE(sup_pid >= 0);
+    if (sup_pid == 0) {
+      ::_exit(run_supervisor(opts));
+    }
+    int wstatus = 0;
+    REQUIRE(::waitpid(sup_pid, &wstatus, 0) == sup_pid);
+    REQUIRE(WIFEXITED(wstatus));
+    CHECK(WEXITSTATUS(wstatus) == 0);
+    CHECK_FALSE(std::filesystem::exists(prev_exec_marker));
+    const auto res_text = read_file_to_string(result_path.string(), 1024U);
+    REQUIRE(res_text.has_value());
+    CHECK(*res_text == "RB_REJECTED\n");
+  }
+
+  // Part B: valid managed-to-managed rollback swaps both binary and .manifest/.sig.
+  {
+    const auto dir = tmp.path / "managed_swap";
+    std::filesystem::create_directories(dir / "bin");
+    std::filesystem::create_directories(dir / "staging");
+    const std::filesystem::path img = dir / "image_nxdrop";
+    const std::filesystem::path report = dir / "swap_report.txt";
+
+    REQUIRE(write_file_atomic(img.string(), "#!/bin/sh\necho \"nxdrop 0.1.0\"\n", 0755U).has_value());
+
+    const std::string v030_script = std::format(R"(#!/bin/sh
+if [ "$1" = "--version" ]; then echo "nxdrop 0.3.0"; exit 0; fi
+exec python3 - <<'PY'
+import os, socket
+fd = int(os.environ['NXDROP_SUPERVISOR_FD'])
+sock = socket.socket(fileno=fd)
+def rpc(msg):
+    sock.sendall(msg.encode())
+    return sock.recv(512).decode()
+bi = rpc("BOOT_INFO")
+assert bi.startswith("OK\n1\t0.2.0\t"), f"expected rollback_version 0.2.0, got {{bi!r}}"
+assert rpc("ROLLBACK") == "OK"
+with open("{}", "a") as f:
+    f.write("V030_RB\n")
+PY
+)",
+                                                report.string());
+    const std::string v020_script = std::format(R"(#!/bin/sh
+if [ "$1" = "--version" ]; then echo "nxdrop 0.2.0"; exit 0; fi
+exec python3 - <<'PY'
+import os, socket
+fd = int(os.environ['NXDROP_SUPERVISOR_FD'])
+sock = socket.socket(fileno=fd)
+def rpc(msg):
+    sock.sendall(msg.encode())
+    return sock.recv(512).decode()
+bi = rpc("BOOT_INFO")
+assert bi.startswith("OK\n1\t0.3.0\t"), f"expected rollback_version 0.3.0 after swap, got {{bi!r}}"
+with open("{}", "a") as f:
+    f.write("V020_BOOT\n")
+PY
+)",
+                                                report.string());
+
+    NXDROP_TU::write_signed_binary(dir / "bin" / "nxdrop", v030_script, "0.3.0", key, "key-1", "linux-x86_64");
+    NXDROP_TU::write_signed_binary(dir / "bin" / "nxdrop.prev", v020_script, "0.2.0", key, "key-1", "linux-x86_64");
+
+    const SupervisorOptions opts{
+        .image_bin_path = img.string(),
+        .update_bin_dir = (dir / "bin").string(),
+        .staging_dir = (dir / "staging").string(),
+        .config_path = {},
+        .worker_args = {},
+        .trusted_keys_override = trusted,
+        .target_override = std::string("linux-x86_64"),
+    };
+    const pid_t sup_pid = ::fork();
+    REQUIRE(sup_pid >= 0);
+    if (sup_pid == 0) {
+      ::_exit(run_supervisor(opts));
+    }
+    int wstatus = 0;
+    REQUIRE(::waitpid(sup_pid, &wstatus, 0) == sup_pid);
+    REQUIRE(WIFEXITED(wstatus));
+    CHECK(WEXITSTATUS(wstatus) == 0);
+
+    const auto rep = read_file_to_string(report.string(), 1024U);
+    REQUIRE(rep.has_value());
+    CHECK(*rep == "V030_RB\nV020_BOOT\n");
+
+    const auto cur_mf = read_file_to_string((dir / "bin" / "nxdrop.manifest").string(), 4096U);
+    const auto prev_mf = read_file_to_string((dir / "bin" / "nxdrop.prev.manifest").string(), 4096U);
+    REQUIRE(cur_mf.has_value());
+    REQUIRE(prev_mf.has_value());
+    CHECK(cur_mf->contains("version=0.2.0\n"));
+    CHECK(prev_mf->contains("version=0.3.0\n"));
+  }
+}
+
+TEST_CASE("Worker fails closed with empty keys and refuses decompression on bad signature or archive hash",
+          "[update][signature]") {
+  const NXDROP_TU::TempDirGuard tmp("nxdrop_upd_sig_fail");
+  const NXDROP_TU::EphemeralMlDsa87Key key1;
+  const NXDROP_TU::EphemeralMlDsa87Key key2;
+  const std::filesystem::path bin_dir = tmp.path / "bin";
+  const std::filesystem::path staging_dir = tmp.path / "staging";
+  std::filesystem::create_directories(bin_dir);
+  std::filesystem::create_directories(staging_dir);
+
+  const std::string pkg_name = "nxdrop-v0.2.0-linux-x86_64";
+  const std::string archive_name = pkg_name + ".tar.zst";
+  const std::string fake_bin = "#!/bin/sh\necho \"nxdrop 0.2.0\"\n";
+  const std::string not_zstd = "not-a-valid-zstd-archive-payload";
+  std::atomic<bool> archive_downloaded{false};
+  std::string served_archive = not_zstd + "X";
+  const std::string served_manifest =
+      NXDROP_TU::make_manifest_for_artifact("0.2.0", "linux-x86_64", archive_name, not_zstd, fake_bin);
+  const std::string served_sig = NXDROP_TU::make_sig_file(served_manifest, key1, "key-1");
+
+  httplib::Server svr;
+  const int port = svr.bind_to_any_port("127.0.0.1");
+  REQUIRE(port > 0);
+  const std::string base_url = std::format("http://127.0.0.1:{}", port);
+
+  svr.Get("/releases", [&](const httplib::Request &, httplib::Response &res) {
+    const std::string body = std::format(
+        R"([{{"tag_name":"v0.2.0","draft":false,"prerelease":false,"html_url":"https://github.com/R-Goc/nxdrop/releases/tag/v0.2.0","published_at":"2026-02-01T00:00:00Z","assets":[{{"name":"{}","browser_download_url":"{}/dl/{}"}},{{"name":"RELEASE_MANIFEST.txt","browser_download_url":"{}/dl/RELEASE_MANIFEST.txt"}},{{"name":"RELEASE_MANIFEST.txt.sig","browser_download_url":"{}/dl/RELEASE_MANIFEST.txt.sig"}}]}}])",
+        archive_name, base_url, archive_name, base_url, base_url);
+    res.set_content(body, "application/json");
+  });
+  svr.Get("/dl/" + archive_name, [&](const httplib::Request &, httplib::Response &res) {
+    archive_downloaded.store(true);
+    res.set_content(served_archive, "application/octet-stream");
+  });
+  svr.Get("/dl/RELEASE_MANIFEST.txt",
+          [&](const httplib::Request &, httplib::Response &res) { res.set_content(served_manifest, "text/plain"); });
+  svr.Get("/dl/RELEASE_MANIFEST.txt.sig",
+          [&](const httplib::Request &, httplib::Response &res) { res.set_content(served_sig, "text/plain"); });
+  std::thread server_thread([&] { svr.listen_after_bind(); });
+
+  std::array<int, 2> fds{-1, -1};
+  REQUIRE(::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, fds.data()) == 0);
+  auto client_res = SupervisorClient::from_fd(fds[1]);
+  REQUIRE(client_res.has_value());
+  SupervisorClient client = std::move(*client_res);
+  const int peer_fd = fds[0];
+
+  std::thread mock_sup([&] {
+    std::array<char, kMaxSupervisorWireBytes + 1U> buf{};
+    for (;;) {
+      const ssize_t n = ::recv(peer_fd, buf.data(), buf.size(), 0);
+      if (n <= 0) {
+        break;
+      }
+      const auto req =
+          supervisor_detail::parse_supervisor_request(std::string_view(buf.data(), static_cast<std::size_t>(n)));
+      REQUIRE(req.has_value());
+      SupervisorResponse resp{};
+      resp.ok = true;
+      if (req->cmd == SupervisorCommand::BootInfo) {
+        resp.payload = supervisor_detail::format_boot_info_payload(SupervisorBootInfo{
+            .rollback_available = false,
+            .rollback_version = {},
+            .last_rollback_reason = {},
+            .staging_dir = staging_dir.string(),
+            .update_bin_dir = bin_dir.string(),
+            .apply_disabled_reason = {},
+        });
+      }
+      const std::string out = supervisor_detail::format_supervisor_response(resp);
+      (void)::send(peer_fd, out.data(), out.size(), MSG_NOSIGNAL);
+    }
+  });
+
+  // 1. Empty trusted key store rejects apply_async immediately.
+  {
+    SelfUpdateTestHooks hooks{};
+    hooks.releases_url_override = base_url + "/releases";
+    hooks.allow_insecure_http_for_test = true;
+    hooks.allow_any_host_and_private_ip_for_test = true;
+    hooks.current_version_override = "0.1.2";
+    hooks.target_override = "linux-x86_64";
+    hooks.disable_env_override = false;
+    hooks.trusted_keys_override = std::vector<OwnedTrustedReleaseKey>{};
+
+    SelfUpdater updater(UpdatesConfig{}, {}, {}, hooks, &client);
+    REQUIRE(updater.check_for_updates().has_value());
+    const auto res = updater.apply_async();
+    CHECK(res.outcome == UpdateActionResult::Outcome::Rejected);
+    CHECK(res.error == "self-update signing keys are not configured in this build");
+    CHECK_FALSE(archive_downloaded.load());
+  }
+
+  // 2. Signature failure stops before archive download or decompression.
+  {
+    SelfUpdateTestHooks hooks{};
+    hooks.releases_url_override = base_url + "/releases";
+    hooks.allow_insecure_http_for_test = true;
+    hooks.allow_any_host_and_private_ip_for_test = true;
+    hooks.current_version_override = "0.1.2";
+    hooks.target_override = "linux-x86_64";
+    hooks.disable_env_override = false;
+    hooks.trusted_keys_override = std::vector<OwnedTrustedReleaseKey>{key2.to_owned("key-2")};
+
+    SelfUpdater updater(UpdatesConfig{}, {}, {}, hooks, &client);
+    REQUIRE(updater.check_for_updates().has_value());
+    const auto res = updater.apply_async();
+    REQUIRE(res.outcome == UpdateActionResult::Outcome::Accepted);
+    REQUIRE(NXDROP_TU::wait_until_terminal(updater));
+    updater.stop();
+    CHECK(updater.status().state == UpdateState::Error);
+    CHECK_FALSE(archive_downloaded.load());
+  }
+
+  // 3. Valid signature but wrong archive SHA-256 (same length) fails before zstd decompression.
+  {
+    served_archive = not_zstd;
+    served_archive[0] ^= 0x01;
+    SelfUpdateTestHooks hooks{};
+    hooks.releases_url_override = base_url + "/releases";
+    hooks.allow_insecure_http_for_test = true;
+    hooks.allow_any_host_and_private_ip_for_test = true;
+    hooks.current_version_override = "0.1.2";
+    hooks.target_override = "linux-x86_64";
+    hooks.disable_env_override = false;
+    hooks.trusted_keys_override = std::vector<OwnedTrustedReleaseKey>{key1.to_owned("key-1")};
+
+    SelfUpdater updater(UpdatesConfig{}, {}, {}, hooks, &client);
+    REQUIRE(updater.check_for_updates().has_value());
+    const auto res = updater.apply_async();
+    REQUIRE(res.outcome == UpdateActionResult::Outcome::Accepted);
+    REQUIRE(NXDROP_TU::wait_until_terminal(updater));
+    updater.stop();
+    CHECK(archive_downloaded.load());
+    CHECK(updater.status().state == UpdateState::Error);
+    CHECK(updater.status().error.contains("SHA-256 checksum mismatch for downloaded release archive"));
+  }
+
+  ::shutdown(peer_fd, SHUT_RDWR);
+  mock_sup.join();
+  ::close(peer_fd);
+  svr.stop();
+  server_thread.join();
 }

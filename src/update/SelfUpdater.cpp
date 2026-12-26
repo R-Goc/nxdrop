@@ -31,6 +31,7 @@
 #include <poll.h>
 #include <print>
 #include <rules/ListFetcher.hpp>
+#include <span>
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -59,6 +60,11 @@ constexpr std::size_t kMaxTarMemberNameBytes = 256U;
 constexpr int kHttpTimeoutMs = 15000;
 constexpr int kPreflightTimeoutMs = 15000;
 constexpr std::size_t kMaxPreflightOutputBytes = 4096U;
+constexpr std::string_view kNoSigningKeysReason = "self-update signing keys are not configured in this build";
+
+[[nodiscard]] std::span<const std::uint8_t> as_u8_span(std::string_view sv) noexcept {
+  return {reinterpret_cast<const std::uint8_t *>(sv.data()), sv.size()};
+}
 
 struct UniqueFd {
   int fd{-1};
@@ -2696,11 +2702,15 @@ Result<UpdateStatusSnapshot> SelfUpdater::check_for_updates() {
 }
 
 UpdateActionResult SelfUpdater::apply_async() {
+  std::string manifest_url;
+  std::string sig_url;
   std::string archive_url;
-  std::string sums_url;
   std::string archive_filename;
   std::string pkg_name;
   SemVer expected_version{};
+  SemVer current_version{};
+  UpdateChannel channel = UpdateChannel::Stable;
+  std::string target;
   std::string staging_dir;
   std::string target_path;
 
@@ -2723,6 +2733,18 @@ UpdateActionResult SelfUpdater::apply_async() {
           .snapshot = {},
       };
     }
+
+    std::vector<TrustedReleaseKey> key_backing;
+    const std::span<const TrustedReleaseKey> trusted_keys =
+        update_detail::resolve_trusted_release_keys(test_hooks_.trusted_keys_override, key_backing);
+    if (trusted_keys.empty()) {
+      return UpdateActionResult{
+          .outcome = UpdateActionResult::Outcome::Rejected,
+          .error = std::string(NXDROP_TU::kNoSigningKeysReason),
+          .snapshot = {},
+      };
+    }
+
     if (!latest_release_.has_value() || !current_semver_.has_value() ||
         compare_semver(latest_release_->version, *current_semver_) != std::strong_ordering::greater) {
       return UpdateActionResult{
@@ -2735,7 +2757,8 @@ UpdateActionResult SelfUpdater::apply_async() {
     pkg_name = std::format("nxdrop-{}-{}", latest_release_->tag_name, target_);
     archive_filename = pkg_name + ".tar.zst";
     const ReleaseAsset *archive_asset = update_detail::find_release_asset(*latest_release_, archive_filename);
-    const ReleaseAsset *sums_asset = update_detail::find_release_asset(*latest_release_, "SHA256SUMS.txt");
+    const ReleaseAsset *manifest_asset = update_detail::find_release_asset(*latest_release_, "RELEASE_MANIFEST.txt");
+    const ReleaseAsset *sig_asset = update_detail::find_release_asset(*latest_release_, "RELEASE_MANIFEST.txt.sig");
     if (archive_asset == nullptr) {
       return UpdateActionResult{
           .outcome = UpdateActionResult::Outcome::Rejected,
@@ -2743,29 +2766,43 @@ UpdateActionResult SelfUpdater::apply_async() {
           .snapshot = {},
       };
     }
-    if (sums_asset == nullptr) {
+    if (manifest_asset == nullptr) {
       return UpdateActionResult{
           .outcome = UpdateActionResult::Outcome::Rejected,
-          .error = "release is missing SHA256SUMS.txt",
+          .error = "release is missing RELEASE_MANIFEST.txt",
+          .snapshot = {},
+      };
+    }
+    if (sig_asset == nullptr) {
+      return UpdateActionResult{
+          .outcome = UpdateActionResult::Outcome::Rejected,
+          .error = "release is missing RELEASE_MANIFEST.txt.sig",
           .snapshot = {},
       };
     }
 
+    manifest_url = manifest_asset->download_url;
+    sig_url = sig_asset->download_url;
     archive_url = archive_asset->download_url;
-    sums_url = sums_asset->download_url;
     expected_version = latest_release_->version;
+    current_version = *current_semver_;
+    channel = cfg_.channel;
+    target = target_;
     staging_dir = staging_dir_;
     target_path = install_target_.target_path;
     busy_ = true;
     worker_done_ = false;
     state_ = UpdateState::Downloading;
-    stage_message_ = "Downloading release archive and checksums...";
+    stage_message_ = "Downloading release manifest and signature...";
     error_.clear();
 
-    worker_thread_ = std::thread(
-        [this, a_url = std::move(archive_url), s_url = std::move(sums_url), a_file = std::move(archive_filename),
-         p_name = std::move(pkg_name), exp_ver = std::move(expected_version), stg = std::move(staging_dir),
-         tgt = std::move(target_path)] { run_apply_worker(a_url, s_url, a_file, p_name, exp_ver, stg, tgt); });
+    worker_thread_ =
+        std::thread([this, m_url = std::move(manifest_url), sg_url = std::move(sig_url), a_url = std::move(archive_url),
+                     a_file = std::move(archive_filename), p_name = std::move(pkg_name),
+                     exp_ver = std::move(expected_version), cur_ver = std::move(current_version), ch = channel,
+                     tgt_arch = std::move(target), stg = std::move(staging_dir), tgt = std::move(target_path)] {
+          run_apply_worker(m_url, sg_url, a_url, a_file, p_name, exp_ver, cur_ver, ch, tgt_arch, stg, tgt);
+        });
   }
 
   return UpdateActionResult{
@@ -2775,16 +2812,79 @@ UpdateActionResult SelfUpdater::apply_async() {
   };
 }
 
-void SelfUpdater::run_apply_worker(const std::string &archive_url, const std::string &sums_url,
-                                   const std::string &archive_filename, const std::string &pkg_name,
-                                   const SemVer &expected_version, const std::string &staging_dir,
-                                   const std::string &target_path) {
-  auto sums_res = fetch_url(sums_url, kMaxSha256SumsBytes, "*/*");
-  if (!sums_res) {
+void SelfUpdater::run_apply_worker(const std::string &manifest_url, const std::string &sig_url,
+                                   const std::string &archive_url, const std::string &archive_filename,
+                                   const std::string &pkg_name, const SemVer &expected_version,
+                                   const SemVer &current_version, UpdateChannel channel, const std::string &target,
+                                   const std::string &staging_dir, const std::string &target_path) {
+  auto manifest_res = fetch_url(manifest_url, kMaxReleaseManifestBytes, "*/*");
+  if (!manifest_res) {
     const std::scoped_lock lock(mu_);
-    set_error_locked(std::string(sums_res.error().message));
+    set_error_locked(std::string(manifest_res.error().message));
     return;
   }
+  auto sig_res = fetch_url(sig_url, kMaxReleaseSigFileBytes, "*/*");
+  if (!sig_res) {
+    const std::scoped_lock lock(mu_);
+    set_error_locked(std::string(sig_res.error().message));
+    return;
+  }
+
+  {
+    const std::scoped_lock lock(mu_);
+    state_ = UpdateState::Verifying;
+    stage_message_ = "Verifying release signature...";
+  }
+
+  std::vector<TrustedReleaseKey> key_backing;
+  const std::span<const TrustedReleaseKey> trusted_keys =
+      update_detail::resolve_trusted_release_keys(test_hooks_.trusted_keys_override, key_backing);
+  if (trusted_keys.empty()) {
+    const std::scoped_lock lock(mu_);
+    set_error_locked(std::string(NXDROP_TU::kNoSigningKeysReason));
+    return;
+  }
+
+  // Verify ML-DSA-87 manifest signature before downloading or decompressing the archive.
+  auto manifest = update_detail::verify_release_manifest(*manifest_res, *sig_res, trusted_keys);
+  if (!manifest) {
+    const std::scoped_lock lock(mu_);
+    set_error_locked(std::string(manifest.error().message));
+    return;
+  }
+  if (manifest->version != expected_version) {
+    const std::scoped_lock lock(mu_);
+    set_error_locked("release manifest version does not match selected release");
+    return;
+  }
+  if (compare_semver(manifest->version, current_version) != std::strong_ordering::greater) {
+    const std::scoped_lock lock(mu_);
+    set_error_locked("release manifest version is not newer than current version");
+    return;
+  }
+  if (channel == UpdateChannel::Stable && manifest->channel != UpdateChannel::Stable) {
+    const std::scoped_lock lock(mu_);
+    set_error_locked("release manifest channel does not match stable update channel");
+    return;
+  }
+  const ReleaseArtifactEntry *artifact = update_detail::find_manifest_artifact(*manifest, target);
+  if (artifact == nullptr) {
+    const std::scoped_lock lock(mu_);
+    set_error_locked("release manifest is missing artifact for target " + target);
+    return;
+  }
+  if (artifact->archive_name != archive_filename) {
+    const std::scoped_lock lock(mu_);
+    set_error_locked("release manifest archive filename does not match selected asset");
+    return;
+  }
+
+  {
+    const std::scoped_lock lock(mu_);
+    state_ = UpdateState::Downloading;
+    stage_message_ = "Downloading release archive...";
+  }
+
   auto archive_res = fetch_url(archive_url, kMaxArchiveCompressedBytes, "application/octet-stream");
   if (!archive_res) {
     const std::scoped_lock lock(mu_);
@@ -2798,19 +2898,18 @@ void SelfUpdater::run_apply_worker(const std::string &archive_url, const std::st
     stage_message_ = "Verifying SHA-256 checksum and extracting binary...";
   }
 
-  auto expected_sha = update_detail::parse_sha256sums(*sums_res, archive_filename);
-  if (!expected_sha) {
+  if (archive_res->size() != artifact->archive_size) {
     const std::scoped_lock lock(mu_);
-    set_error_locked(std::string(expected_sha.error().message));
+    set_error_locked("downloaded release archive size does not match signed manifest");
     return;
   }
-  auto actual_sha = update_detail::compute_sha256_hex(*archive_res);
-  if (!actual_sha) {
+  auto actual_archive_sha = update_detail::compute_sha256_bytes(NXDROP_TU::as_u8_span(*archive_res));
+  if (!actual_archive_sha) {
     const std::scoped_lock lock(mu_);
-    set_error_locked(std::string(actual_sha.error().message));
+    set_error_locked(std::string(actual_archive_sha.error().message));
     return;
   }
-  if (*actual_sha != *expected_sha) {
+  if (!update_detail::sha256_bytes_equal(*actual_archive_sha, artifact->archive_sha256)) {
     const std::scoped_lock lock(mu_);
     set_error_locked("SHA-256 checksum mismatch for downloaded release archive");
     return;
@@ -2824,17 +2923,55 @@ void SelfUpdater::run_apply_worker(const std::string &archive_url, const std::st
     return;
   }
 
+  if (bin_res->size() != artifact->binary_size) {
+    const std::scoped_lock lock(mu_);
+    set_error_locked("extracted binary size does not match signed manifest");
+    return;
+  }
+  auto actual_bin_sha = update_detail::compute_sha256_bytes(NXDROP_TU::as_u8_span(*bin_res));
+  if (!actual_bin_sha) {
+    const std::scoped_lock lock(mu_);
+    set_error_locked(std::string(actual_bin_sha.error().message));
+    return;
+  }
+  if (!update_detail::sha256_bytes_equal(*actual_bin_sha, artifact->binary_sha256)) {
+    const std::scoped_lock lock(mu_);
+    set_error_locked("SHA-256 checksum mismatch for extracted binary");
+    return;
+  }
+
   const std::uint64_t seq = NXDROP_TU::g_update_tmp_seq.fetch_add(1, std::memory_order_relaxed);
   const std::string staged_filename = std::format("nxdrop.{}.{}", ::getpid(), seq);
   const std::string staged_path = (std::filesystem::path(staging_dir) / staged_filename).string();
+  const std::string staged_manifest_path = staged_path + ".manifest";
+  const std::string staged_sig_path = staged_path + ".sig";
+  const auto cleanup_staged = [&] {
+    (void)::unlink(staged_path.c_str());
+    (void)::unlink(staged_manifest_path.c_str());
+    (void)::unlink(staged_sig_path.c_str());
+  };
+
   if (const auto wr = write_file_atomic(staged_path, *bin_res, 0600U); !wr) {
+    cleanup_staged();
+    const std::scoped_lock lock(mu_);
+    set_error_locked(std::string(wr.error().message));
+    return;
+  }
+  if (const auto wr = write_file_atomic(staged_manifest_path, *manifest_res, 0600U); !wr) {
+    cleanup_staged();
+    const std::scoped_lock lock(mu_);
+    set_error_locked(std::string(wr.error().message));
+    return;
+  }
+  if (const auto wr = write_file_atomic(staged_sig_path, *sig_res, 0600U); !wr) {
+    cleanup_staged();
     const std::scoped_lock lock(mu_);
     set_error_locked(std::string(wr.error().message));
     return;
   }
 
   if (is_stop_requested()) {
-    (void)::unlink(staged_path.c_str());
+    cleanup_staged();
     const std::scoped_lock lock(mu_);
     state_ = UpdateState::Idle;
     stage_message_.clear();
@@ -2853,7 +2990,7 @@ void SelfUpdater::run_apply_worker(const std::string &archive_url, const std::st
   std::string apply_err;
   if (const auto apply_st = supervisor_->request_apply(staged_filename, format_semver(expected_version), &apply_err);
       !apply_st) {
-    (void)::unlink(staged_path.c_str());
+    cleanup_staged();
     const std::scoped_lock lock(mu_);
     set_error_locked(apply_err.empty() ? std::string(apply_st.error().message) : std::move(apply_err));
     return;

@@ -7,10 +7,11 @@
 #include <config/Config.hpp>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
-#include <update/SelfUpdater.hpp>
+#include <update/SemVer.hpp>
 #include <vector>
 
 namespace nxdrop {
@@ -31,6 +32,13 @@ struct TrustedReleaseKey {
   std::string_view key_id;
   ReleaseSignatureAlgorithm algorithm{ReleaseSignatureAlgorithm::MlDsa87};
   std::span<const std::uint8_t> public_key;
+};
+
+// Owning key descriptor for internal C++-only test hooks; never exposed via CLI, env, config.toml, or HTTP API.
+struct OwnedTrustedReleaseKey {
+  std::string key_id;
+  ReleaseSignatureAlgorithm algorithm{ReleaseSignatureAlgorithm::MlDsa87};
+  std::vector<std::uint8_t> public_key;
 };
 
 struct ReleaseArtifactEntry {
@@ -68,6 +76,9 @@ namespace update_detail {
 [[nodiscard]] const ReleaseArtifactEntry *find_manifest_artifact(const ReleaseManifest &manifest,
                                                                  std::string_view target) noexcept;
 [[nodiscard]] std::span<const TrustedReleaseKey> default_trusted_release_keys() noexcept;
+[[nodiscard]] std::span<const TrustedReleaseKey>
+resolve_trusted_release_keys(const std::optional<std::vector<OwnedTrustedReleaseKey>> &override_keys,
+                             std::vector<TrustedReleaseKey> &backing);
 [[nodiscard]] Result<std::array<std::uint8_t, 32>> compute_sha256_bytes(std::span<const std::uint8_t> data);
 [[nodiscard]] bool sha256_bytes_equal(const std::array<std::uint8_t, 32> &a,
                                       const std::array<std::uint8_t, 32> &b) noexcept;
