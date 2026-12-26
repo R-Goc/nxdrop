@@ -1343,6 +1343,8 @@ TEST_CASE("Supervisor rejects overlapping or symlink-aliased staging_dir and upd
       .staging_dir = bin_dir.string(),
       .config_path = {},
       .worker_args = {},
+      .trusted_keys_override = std::nullopt,
+      .target_override = std::nullopt,
   };
   CHECK_FALSE(supervisor_detail::recover_and_select_binary(same_opts, "0.1.2").has_value());
   CHECK(run_supervisor(same_opts) != 0);
@@ -1354,11 +1356,14 @@ TEST_CASE("Supervisor rejects overlapping or symlink-aliased staging_dir and upd
       .staging_dir = alias_staging.string(),
       .config_path = {},
       .worker_args = {},
+      .trusted_keys_override = std::nullopt,
+      .target_override = std::nullopt,
   };
   CHECK_FALSE(supervisor_detail::recover_and_select_binary(symlink_opts, "0.1.2").has_value());
   CHECK(run_supervisor(symlink_opts) != 0);
   CHECK(std::filesystem::exists(managed_bin));
 }
+
 TEST_CASE("Release manifest parsing and validation", "[update][signature]") {
   const std::string valid = NXDROP_TU::make_valid_manifest();
   const auto parsed = update_detail::parse_release_manifest(valid);
