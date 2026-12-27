@@ -19,6 +19,16 @@ configure_file(
     @ONLY
 )
 
+set(_nxdrop_release_keys_src "${CMAKE_CURRENT_SOURCE_DIR}/update/DefaultReleaseKeys.hpp")
+if(NOT NXDROP_RELEASE_KEYS_HEADER STREQUAL "")
+    set(_nxdrop_release_keys_src "${NXDROP_RELEASE_KEYS_HEADER}")
+endif()
+configure_file(
+    "${_nxdrop_release_keys_src}"
+    "${CMAKE_CURRENT_BINARY_DIR}/generated/update/ReleaseKeys.hpp"
+    COPYONLY
+)
+
 set(WEB_UI_GENERATED_HEADER "${CMAKE_CURRENT_BINARY_DIR}/generated/admin/WebUiAssets.hpp")
 add_custom_command(
     OUTPUT "${WEB_UI_GENERATED_HEADER}"
@@ -76,6 +86,7 @@ add_library(nxdrop_core STATIC
     transport/EncryptedListener.cpp
     transport/QuicTransport.cpp
     transport/UpstreamEndpoint.cpp
+    update/ReleaseSignature.cpp
     update/SelfUpdater.cpp
     update/Supervisor.cpp
 )

@@ -13,6 +13,7 @@ if(NXDROP_VERSION_STRING STREQUAL "")
 endif()
 
 set(NXDROP_SELF_UPDATE_TARGET "auto" CACHE STRING "Self-update release artifact target (e.g. linux-x86_64); empty disables self-updates, auto detects")
+set(NXDROP_RELEASE_KEYS_HEADER "" CACHE FILEPATH "Optional path to ReleaseKeys.hpp defining kDefaultTrustedReleaseKeys")
 
 include(cmake/Ccache.cmake)
 
@@ -143,7 +144,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 find_package(Threads REQUIRED)
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
-find_package(OpenSSL REQUIRED)
+find_package(OpenSSL 3.5 REQUIRED)
 find_package(Pcre2 REQUIRED)
 find_package(Zstd REQUIRED)
 find_package(Nghttp2 REQUIRED)

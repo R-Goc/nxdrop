@@ -9,6 +9,8 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <update/ReleaseSignature.hpp>
+#include <update/SemVer.hpp>
 #include <vector>
 
 namespace nxdrop {
@@ -23,6 +25,9 @@ struct SupervisorOptions {
   std::string staging_dir;
   std::string config_path;
   std::vector<std::string> worker_args;
+  // Internal C++-only test hooks; never exposed via CLI, env, config.toml, or HTTP API.
+  std::optional<std::vector<OwnedTrustedReleaseKey>> trusted_keys_override;
+  std::optional<std::string> target_override;
 };
 
 struct SupervisorBootInfo {
@@ -38,6 +43,7 @@ struct SelectedBinaryInfo {
   std::string exec_path;
   bool using_managed_binary{false};
   bool recovered_from_crash{false};
+  std::optional<SemVer> version;
   SupervisorBootInfo boot_info{};
 };
 

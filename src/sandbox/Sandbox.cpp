@@ -11,12 +11,14 @@
 #include <fcntl.h>
 #include <filesystem>
 #include <format>
+#include <limits>
 #include <linux/audit.h>
 #include <linux/capability.h>
 #include <linux/filter.h>
 #include <linux/landlock.h>
 #include <linux/sched.h>
 #include <linux/seccomp.h>
+#include <span>
 #include <string>
 #include <string_view>
 #include <sys/prctl.h>
@@ -401,14 +403,9 @@ void strip_trailing_separators(std::filesystem::path &path) {
 #endif
 }
 
-[[nodiscard]] std::vector<sock_filter> build_seccomp_filter(std::uint32_t audit_arch) {
-  static constexpr std::array kDeniedSyscalls = {
-#ifdef __NR_execve
-      static_cast<std::uint32_t>(__NR_execve),
-#endif
-#ifdef __NR_execveat
-      static_cast<std::uint32_t>(__NR_execveat),
-#endif
+[[nodiscard]] std::vector<sock_filter> build_seccomp_bpf_filter(std::uint32_t audit_arch,
+                                                                std::span<const std::uint32_t> extra_denied_syscalls) {
+  static constexpr std::array kCommonDeniedSyscalls = {
 #ifdef __NR_fork
       static_cast<std::uint32_t>(__NR_fork),
 #endif
@@ -598,7 +595,7 @@ void strip_trailing_separators(std::filesystem::path &path) {
   constexpr std::uint32_t kRetEnosys = SECCOMP_RET_ERRNO | (static_cast<std::uint32_t>(ENOSYS) & SECCOMP_RET_DATA);
 
   std::vector<sock_filter> filter;
-  filter.reserve(16U + (kDeniedSyscalls.size() * 2U));
+  filter.reserve(16U + ((kCommonDeniedSyscalls.size() + extra_denied_syscalls.size()) * 2U));
 
   // Verify architecture matches compile-time target to block compat ABI syscalls.
   filter.push_back(BPF_STMT(BPF_LD | BPF_W | BPF_ABS, static_cast<std::uint32_t>(offsetof(seccomp_data, arch))));
@@ -614,7 +611,11 @@ void strip_trailing_separators(std::filesystem::path &path) {
 #endif
 
   // Deny listed syscalls with EPERM.
-  for (const std::uint32_t nr : kDeniedSyscalls) {
+  for (const std::uint32_t nr : extra_denied_syscalls) {
+    filter.push_back(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, nr, 0, 1));
+    filter.push_back(BPF_STMT(BPF_RET | BPF_K, kRetEperm));
+  }
+  for (const std::uint32_t nr : kCommonDeniedSyscalls) {
     filter.push_back(BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, nr, 0, 1));
     filter.push_back(BPF_STMT(BPF_RET | BPF_K, kRetEperm));
   }
@@ -649,6 +650,256 @@ void strip_trailing_separators(std::filesystem::path &path) {
   // Default action: allow (io_uring_enter and io_uring_register remain allowed).
   filter.push_back(BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
   return filter;
+}
+
+[[nodiscard]] std::vector<sock_filter> build_seccomp_filter(std::uint32_t audit_arch) {
+  static constexpr std::array kDaemonExtraDenied = {
+#ifdef __NR_execve
+      static_cast<std::uint32_t>(__NR_execve),
+#endif
+#ifdef __NR_execveat
+      static_cast<std::uint32_t>(__NR_execveat),
+#endif
+  };
+  return build_seccomp_bpf_filter(audit_arch, kDaemonExtraDenied);
+}
+
+[[nodiscard]] std::vector<sock_filter> build_preflight_seccomp_filter(std::uint32_t audit_arch) {
+  // Keeps __NR_execve and __NR_execveat allowed so the child can fexecve the pre-opened candidate fd;
+  // Landlock restricts EXECUTE solely to the candidate binary and system library dirs.
+  static constexpr std::array kNetworkDeniedSyscalls = {
+#ifdef __NR_socket
+      static_cast<std::uint32_t>(__NR_socket),
+#endif
+#ifdef __NR_socketpair
+      static_cast<std::uint32_t>(__NR_socketpair),
+#endif
+#ifdef __NR_connect
+      static_cast<std::uint32_t>(__NR_connect),
+#endif
+#ifdef __NR_bind
+      static_cast<std::uint32_t>(__NR_bind),
+#endif
+#ifdef __NR_listen
+      static_cast<std::uint32_t>(__NR_listen),
+#endif
+#ifdef __NR_accept
+      static_cast<std::uint32_t>(__NR_accept),
+#endif
+#ifdef __NR_accept4
+      static_cast<std::uint32_t>(__NR_accept4),
+#endif
+#ifdef __NR_sendto
+      static_cast<std::uint32_t>(__NR_sendto),
+#endif
+#ifdef __NR_recvfrom
+      static_cast<std::uint32_t>(__NR_recvfrom),
+#endif
+#ifdef __NR_sendmsg
+      static_cast<std::uint32_t>(__NR_sendmsg),
+#endif
+#ifdef __NR_recvmsg
+      static_cast<std::uint32_t>(__NR_recvmsg),
+#endif
+#ifdef __NR_sendmmsg
+      static_cast<std::uint32_t>(__NR_sendmmsg),
+#endif
+#ifdef __NR_recvmmsg
+      static_cast<std::uint32_t>(__NR_recvmmsg),
+#endif
+#ifdef __NR_setsockopt
+      static_cast<std::uint32_t>(__NR_setsockopt),
+#endif
+#ifdef __NR_getsockopt
+      static_cast<std::uint32_t>(__NR_getsockopt),
+#endif
+#ifdef __NR_shutdown
+      static_cast<std::uint32_t>(__NR_shutdown),
+#endif
+  };
+  return build_seccomp_bpf_filter(audit_arch, kNetworkDeniedSyscalls);
+}
+
+struct PreflightLandlockEntry {
+  std::string path;
+  std::uint64_t rights{0};
+};
+
+void merge_preflight_entry(std::vector<PreflightLandlockEntry> &entries, std::string path, std::uint64_t rights) {
+  for (PreflightLandlockEntry &entry : entries) {
+    if (entry.path == path) {
+      entry.rights |= rights;
+      return;
+    }
+  }
+  entries.push_back(PreflightLandlockEntry{.path = std::move(path), .rights = rights});
+}
+
+[[nodiscard]] Status queue_preflight_path(std::vector<PreflightLandlockEntry> &entries, const std::string &raw_path,
+                                          std::uint64_t file_rights, std::uint64_t dir_rights, bool allow_dir,
+                                          bool require_path, bool require_sandbox) {
+  if (raw_path.empty()) {
+    return {};
+  }
+  std::error_code ec;
+  const std::filesystem::path resolved = std::filesystem::canonical(raw_path, ec);
+  if (ec) {
+    if (require_path && require_sandbox) {
+      return std::unexpected(
+          Error{.code = ErrorCode::IoError, .sys_errno = ec.value(), .message = "preflight path unavailable"});
+    }
+    return {};
+  }
+  struct stat st{};
+  if (::stat(resolved.c_str(), &st) != 0) {
+    const int err = errno;
+    if (require_path && require_sandbox) {
+      return std::unexpected(Error{.code = ErrorCode::IoError, .sys_errno = err, .message = "preflight stat failed"});
+    }
+    return {};
+  }
+  const bool is_dir = S_ISDIR(st.st_mode);
+  if (is_dir && !allow_dir) {
+    if (require_path && require_sandbox) {
+      return std::unexpected(
+          Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "preflight file path is a directory"});
+    }
+    return {};
+  }
+  merge_preflight_entry(entries, resolved.string(), is_dir ? dir_rights : file_rights);
+  return {};
+}
+
+[[nodiscard]] Status prepare_preflight_landlock(const PreflightSandboxInputs &in, PreparedPreflightSandbox &prepared) {
+#if !defined(SYS_landlock_create_ruleset) || !defined(SYS_landlock_add_rule) || !defined(SYS_landlock_restrict_self)
+  if (in.require_sandbox) {
+    return std::unexpected(
+        Error{.code = ErrorCode::NotSupported, .sys_errno = ENOSYS, .message = "Landlock syscalls unavailable"});
+  }
+  return {};
+#else
+  const long abi_rc = ::syscall(SYS_landlock_create_ruleset, nullptr, 0, LANDLOCK_CREATE_RULESET_VERSION);
+  if (abi_rc <= 0) {
+    const int err = errno;
+    if (in.require_sandbox) {
+      return std::unexpected(
+          Error{.code = (err == ENOSYS || err == EOPNOTSUPP) ? ErrorCode::NotSupported : ErrorCode::IoError,
+                .sys_errno = err,
+                .message = (err == ENOSYS || err == EOPNOTSUPP) ? "Landlock LSM is not supported by this kernel"
+                                                                : "landlock ABI probe failed"});
+    }
+    return {};
+  }
+
+  const int abi = static_cast<int>(abi_rc);
+  struct landlock_ruleset_attr attr{};
+  attr.handled_access_fs = landlock_handled_fs_rights(abi);
+
+  UniqueFd ruleset_fd(static_cast<int>(::syscall(SYS_landlock_create_ruleset, &attr, sizeof(attr), std::uint32_t{0})));
+  if (ruleset_fd.fd < 0) {
+    const int err = errno;
+    if (in.require_sandbox) {
+      return std::unexpected(
+          Error{.code = ErrorCode::IoError, .sys_errno = err, .message = "landlock_create_ruleset failed"});
+    }
+    return {};
+  }
+
+  // Ensure the ruleset fd survives fork() and closes automatically on execve().
+  const int fd_flags = ::fcntl(ruleset_fd.fd, F_GETFD, 0);
+  if (fd_flags >= 0 && (static_cast<unsigned int>(fd_flags) & static_cast<unsigned int>(FD_CLOEXEC)) == 0U) {
+    (void)::fcntl(ruleset_fd.fd, F_SETFD,
+                  static_cast<int>(static_cast<unsigned int>(fd_flags) | static_cast<unsigned int>(FD_CLOEXEC)));
+  }
+
+  std::vector<PreflightLandlockEntry> entries;
+  constexpr std::uint64_t kBinRights = LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_EXECUTE;
+  constexpr std::uint64_t kLibFileRights = LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_EXECUTE;
+  constexpr std::uint64_t kLibDirRights =
+      LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR | LANDLOCK_ACCESS_FS_EXECUTE;
+  constexpr std::uint64_t kRoFileRights = LANDLOCK_ACCESS_FS_READ_FILE;
+  constexpr std::uint64_t kRoDirRights = LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR;
+  std::uint64_t dev_null_rights = LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE;
+#ifdef LANDLOCK_ACCESS_FS_TRUNCATE
+  if (abi >= 3) {
+    dev_null_rights |= LANDLOCK_ACCESS_FS_TRUNCATE;
+  }
+#endif
+
+  if (const auto st = queue_preflight_path(entries, in.binary_path, kBinRights, 0, false, !in.binary_path.empty(),
+                                           in.require_sandbox);
+      !st) {
+    return st;
+  }
+
+  static constexpr auto kLibDirs = std::to_array<std::string_view>({
+      "/lib",
+      "/lib64",
+      "/usr/lib",
+      "/usr/lib64",
+      "/usr/local/lib",
+  });
+  for (const std::string_view dir : kLibDirs) {
+    if (const auto st =
+            queue_preflight_path(entries, std::string(dir), kLibFileRights, kLibDirRights, true, false, false);
+        !st) {
+      return st;
+    }
+  }
+
+  static constexpr auto kRuntimeRoPaths = std::to_array<std::string_view>({
+      "/etc/ld.so.cache",
+      "/etc/ssl/openssl.cnf",
+      "/dev/urandom",
+      "/etc/localtime",
+      "/usr/share/zoneinfo",
+  });
+  for (const std::string_view p : kRuntimeRoPaths) {
+    if (const auto st = queue_preflight_path(entries, std::string(p), kRoFileRights, kRoDirRights, true, false, false);
+        !st) {
+      return st;
+    }
+  }
+
+  if (const auto st = queue_preflight_path(entries, "/dev/null", dev_null_rights, 0, false, false, false); !st) {
+    return st;
+  }
+
+  if (!in.config_path.empty()) {
+    // Single file only, never its parent directory.
+    if (const auto st = queue_preflight_path(entries, in.config_path, kRoFileRights, 0, false, false, false); !st) {
+      return st;
+    }
+  }
+
+  for (const PreflightLandlockEntry &entry : entries) {
+    const UniqueFd path_fd(::open(entry.path.c_str(), O_PATH | O_CLOEXEC));
+    if (path_fd.fd < 0) {
+      const int err = errno;
+      if (in.require_sandbox) {
+        return std::unexpected(
+            Error{.code = ErrorCode::IoError, .sys_errno = err, .message = "preflight landlock open failed"});
+      }
+      return {};
+    }
+    struct landlock_path_beneath_attr beneath{};
+    beneath.allowed_access = entry.rights;
+    beneath.parent_fd = path_fd.fd;
+    if (::syscall(SYS_landlock_add_rule, ruleset_fd.fd, LANDLOCK_RULE_PATH_BENEATH, &beneath, std::uint32_t{0}) != 0) {
+      const int err = errno;
+      if (in.require_sandbox) {
+        return std::unexpected(
+            Error{.code = ErrorCode::IoError, .sys_errno = err, .message = "preflight landlock_add_rule failed"});
+      }
+      return {};
+    }
+  }
+
+  prepared.landlock_ruleset_fd = ruleset_fd.fd;
+  ruleset_fd.fd = -1;
+  prepared.landlock_ready = true;
+  return {};
+#endif
 }
 
 [[nodiscard]] Status apply_seccomp(const SandboxPlan &plan, SandboxReport &report) {
@@ -844,6 +1095,149 @@ std::string format_sandbox_summary(const SandboxReport &report) {
     return "none";
   }
   return out;
+}
+
+PreparedPreflightSandbox::~PreparedPreflightSandbox() {
+  if (landlock_ruleset_fd >= 0) {
+    (void)::close(landlock_ruleset_fd);
+    landlock_ruleset_fd = -1;
+  }
+}
+
+PreparedPreflightSandbox::PreparedPreflightSandbox(PreparedPreflightSandbox &&other) noexcept
+    : disabled(other.disabled), set_no_dumpable(other.set_no_dumpable), drop_all_caps(other.drop_all_caps),
+      set_no_new_privs(other.set_no_new_privs), require_sandbox(other.require_sandbox),
+      landlock_ruleset_fd(other.landlock_ruleset_fd), seccomp_filter(std::move(other.seccomp_filter)),
+      landlock_ready(other.landlock_ready), seccomp_ready(other.seccomp_ready) {
+  other.landlock_ruleset_fd = -1;
+  other.landlock_ready = false;
+}
+
+PreparedPreflightSandbox &PreparedPreflightSandbox::operator=(PreparedPreflightSandbox &&other) noexcept {
+  if (this != &other) {
+    if (landlock_ruleset_fd >= 0) {
+      (void)::close(landlock_ruleset_fd);
+    }
+    disabled = other.disabled;
+    set_no_dumpable = other.set_no_dumpable;
+    drop_all_caps = other.drop_all_caps;
+    set_no_new_privs = other.set_no_new_privs;
+    require_sandbox = other.require_sandbox;
+    landlock_ruleset_fd = other.landlock_ruleset_fd;
+    seccomp_filter = std::move(other.seccomp_filter);
+    landlock_ready = other.landlock_ready;
+    seccomp_ready = other.seccomp_ready;
+    other.landlock_ruleset_fd = -1;
+    other.landlock_ready = false;
+  }
+  return *this;
+}
+
+Result<PreparedPreflightSandbox> prepare_preflight_sandbox(const PreflightSandboxInputs &in) {
+  if (in.disable_sandbox) {
+    PreparedPreflightSandbox disabled_out{};
+    disabled_out.disabled = true;
+    disabled_out.set_no_dumpable = false;
+    disabled_out.drop_all_caps = false;
+    disabled_out.set_no_new_privs = false;
+    disabled_out.require_sandbox = false;
+    return disabled_out;
+  }
+
+  PreparedPreflightSandbox prepared{};
+  prepared.disabled = false;
+  prepared.set_no_dumpable = !in.allow_core_dumps && !NXDROP_TU::is_sanitizer_build();
+  prepared.drop_all_caps = true;
+  prepared.set_no_new_privs = true;
+  prepared.require_sandbox = in.require_sandbox;
+
+  if (NXDROP_TU::is_sanitizer_build()) {
+    return prepared;
+  }
+
+  if (const auto st = NXDROP_TU::prepare_preflight_landlock(in, prepared); !st) {
+    return std::unexpected(st.error());
+  }
+
+  const std::uint32_t arch = NXDROP_TU::current_audit_arch();
+  if (arch == 0U) {
+    if (in.require_sandbox) {
+      return std::unexpected(Error{.code = ErrorCode::NotSupported,
+                                   .sys_errno = ENOTSUP,
+                                   .message = "unsupported CPU architecture for preflight seccomp filter"});
+    }
+    return prepared;
+  }
+
+  std::vector<sock_filter> filter = NXDROP_TU::build_preflight_seccomp_filter(arch);
+  if (filter.size() > static_cast<std::size_t>(std::numeric_limits<unsigned short>::max())) {
+    if (in.require_sandbox) {
+      return std::unexpected(Error{.code = ErrorCode::ResourceExhausted,
+                                   .sys_errno = E2BIG,
+                                   .message = "preflight seccomp filter exceeds BPF length limit"});
+    }
+    return prepared;
+  }
+  prepared.seccomp_filter = std::move(filter);
+  prepared.seccomp_ready = true;
+  return prepared;
+}
+
+bool apply_prepared_preflight_sandbox_in_child(const PreparedPreflightSandbox &prepared) noexcept {
+  if (prepared.disabled) {
+    return true;
+  }
+
+  bool ok = true;
+  if (prepared.set_no_dumpable && ::prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) != 0) {
+    ok = false;
+  }
+
+  if (prepared.drop_all_caps) {
+#ifdef PR_CAP_AMBIENT_CLEAR_ALL
+    (void)::prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0);
+#endif
+    for (unsigned long cap = 0; cap < 64UL; ++cap) {
+      if (::prctl(PR_CAPBSET_DROP, cap, 0, 0, 0) != 0) {
+        if (errno == EINVAL || errno == EPERM) {
+          break;
+        }
+      }
+    }
+    __user_cap_header_struct hdr{};
+    hdr.version = _LINUX_CAPABILITY_VERSION_3;
+    hdr.pid = 0;
+    std::array<__user_cap_data_struct, _LINUX_CAPABILITY_U32S_3> data{};
+    if (::syscall(SYS_capset, &hdr, data.data()) != 0) {
+      ok = false;
+    }
+  }
+
+  if (prepared.set_no_new_privs && ::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) {
+    ok = false;
+  }
+
+  if (prepared.landlock_ready) {
+#ifdef SYS_landlock_restrict_self
+    if (prepared.landlock_ruleset_fd < 0 ||
+        ::syscall(SYS_landlock_restrict_self, prepared.landlock_ruleset_fd, std::uint32_t{0}) != 0) {
+      ok = false;
+    }
+#else
+    ok = false;
+#endif
+  }
+
+  if (prepared.seccomp_ready) {
+    sock_fprog prog{};
+    prog.len = static_cast<unsigned short>(prepared.seccomp_filter.size());
+    prog.filter = const_cast<sock_filter *>(prepared.seccomp_filter.data());
+    if (::prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog, 0, 0) != 0) {
+      ok = false;
+    }
+  }
+
+  return prepared.require_sandbox ? ok : true;
 }
 
 } // namespace nxdrop
