@@ -331,12 +331,24 @@ void unlink_prev_artifacts(const std::filesystem::path &bin_dir) noexcept {
   return out;
 }
 
-[[nodiscard]] Status write_new_file_excl_sync(const std::string &path, std::string_view data, std::uint32_t mode) {
-  if (!update_detail::is_safe_abs_path(path) || path.contains("..")) {
+[[nodiscard]] Result<std::string> write_new_file_excl_sync(const std::filesystem::path &dir, std::string_view base_name,
+                                                           std::string_view tag, std::string_view data,
+                                                           std::uint32_t mode) {
+  const std::string dir_str = dir.string();
+  if (!update_detail::is_safe_abs_path(dir_str) || dir_str.contains("..") ||
+      !supervisor_detail::is_safe_staged_filename(base_name) || !supervisor_detail::is_safe_staged_filename(tag)) {
     return std::unexpected(
         Error{.code = ErrorCode::InvalidArgument, .sys_errno = 0, .message = "metadata temp file path is invalid"});
   }
-  UniqueFd dst(::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, static_cast<mode_t>(mode)));
+  std::error_code ec;
+  const std::filesystem::path canon_dir = std::filesystem::canonical(dir, ec);
+  if (ec || canon_dir.empty() || !update_detail::is_safe_abs_path(canon_dir.string())) {
+    return std::unexpected(
+        Error{.code = ErrorCode::IoError, .sys_errno = ec.value(), .message = "failed resolving metadata directory"});
+  }
+  const std::string tmp_name = update_detail::make_unique_tmp_path(std::string(base_name), tag);
+  std::string path = (canon_dir / tmp_name).string();
+  UniqueFd dst(::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, static_cast<mode_t>(mode)));
   if (dst.fd < 0) {
     return std::unexpected(
         Error{.code = ErrorCode::IoError, .sys_errno = errno, .message = "failed to create metadata temp file"});
@@ -363,7 +375,7 @@ void unlink_prev_artifacts(const std::filesystem::path &bin_dir) noexcept {
     return std::unexpected(
         Error{.code = ErrorCode::IoError, .sys_errno = err, .message = "failed syncing metadata temp file"});
   }
-  return {};
+  return path;
 }
 
 [[nodiscard]] Status compute_file_sha256_and_size(const std::string &path, std::uint64_t max_bytes,
@@ -927,23 +939,31 @@ void apply_supervisor_hardening() noexcept {
   }
 
   const std::string target_staged = update_detail::make_unique_tmp_path(managed_bin, "rec_bin");
-  const std::string target_mf_staged = update_detail::make_unique_tmp_path(managed_manifest, "rec_mf");
-  const std::string target_sg_staged = update_detail::make_unique_tmp_path(managed_sig, "rec_sg");
+  std::string target_mf_staged;
+  std::string target_sg_staged;
   ScopeExit tmp_guard([&] {
     (void)::unlink(target_staged.c_str());
-    (void)::unlink(target_mf_staged.c_str());
-    (void)::unlink(target_sg_staged.c_str());
+    if (!target_mf_staged.empty()) {
+      (void)::unlink(target_mf_staged.c_str());
+    }
+    if (!target_sg_staged.empty()) {
+      (void)::unlink(target_sg_staged.c_str());
+    }
   });
 
   if (const auto s = update_detail::copy_file_atomic(prev_bin, target_staged, 0755U); !s) {
     return std::unexpected(s.error());
   }
-  if (const auto s = write_new_file_excl_sync(target_mf_staged, *p_mf, 0644U); !s) {
-    return std::unexpected(s.error());
+  const auto mf_s = write_new_file_excl_sync(bin_dir, kManagedManifestName, "rec_mf", *p_mf, 0644U);
+  if (!mf_s) {
+    return std::unexpected(mf_s.error());
   }
-  if (const auto s = write_new_file_excl_sync(target_sg_staged, *p_sg, 0644U); !s) {
-    return std::unexpected(s.error());
+  target_mf_staged = *mf_s;
+  const auto sg_s = write_new_file_excl_sync(bin_dir, kManagedSigName, "rec_sg", *p_sg, 0644U);
+  if (!sg_s) {
+    return std::unexpected(sg_s.error());
   }
+  target_sg_staged = *sg_s;
 
   if (::rename(target_mf_staged.c_str(), managed_manifest.c_str()) != 0 ||
       ::rename(target_sg_staged.c_str(), managed_sig.c_str()) != 0 ||
@@ -1006,31 +1026,31 @@ void apply_supervisor_hardening() noexcept {
     }
     saved_cur_manifest = *cur_manifest;
     saved_cur_sig = *cur_sig;
-    prev_manifest_tmp = update_detail::make_unique_tmp_path(prev_manifest, "sup_pmf");
-    if (const auto w = write_new_file_excl_sync(prev_manifest_tmp, saved_cur_manifest, 0644U); !w) {
-      prev_manifest_tmp.clear();
-      return SupervisorResponse{.ok = false, .payload = {}, .error = std::string(w.error().message)};
+    const auto pmf = write_new_file_excl_sync(bin_dir, kPrevManifestName, "sup_pmf", saved_cur_manifest, 0644U);
+    if (!pmf) {
+      return SupervisorResponse{.ok = false, .payload = {}, .error = std::string(pmf.error().message)};
     }
-    prev_sig_tmp = update_detail::make_unique_tmp_path(prev_sig, "sup_psg");
-    if (const auto w = write_new_file_excl_sync(prev_sig_tmp, saved_cur_sig, 0644U); !w) {
-      prev_sig_tmp.clear();
-      return SupervisorResponse{.ok = false, .payload = {}, .error = std::string(w.error().message)};
+    prev_manifest_tmp = *pmf;
+    const auto psg = write_new_file_excl_sync(bin_dir, kPrevSigName, "sup_psg", saved_cur_sig, 0644U);
+    if (!psg) {
+      return SupervisorResponse{.ok = false, .payload = {}, .error = std::string(psg.error().message)};
     }
+    prev_sig_tmp = *psg;
   }
 
-  const std::string manifest_tmp = update_detail::make_unique_tmp_path(managed_manifest, "sup_mf");
+  const auto mf_res = write_new_file_excl_sync(bin_dir, kManagedManifestName, "sup_mf", manifest_bytes, 0644U);
+  if (!mf_res) {
+    return SupervisorResponse{.ok = false, .payload = {}, .error = std::string(mf_res.error().message)};
+  }
+  const std::string &manifest_tmp = *mf_res;
   ScopeExit manifest_tmp_guard([&] { (void)::unlink(manifest_tmp.c_str()); });
-  if (const auto w = write_new_file_excl_sync(manifest_tmp, manifest_bytes, 0644U); !w) {
-    manifest_tmp_guard.dismiss();
-    return SupervisorResponse{.ok = false, .payload = {}, .error = std::string(w.error().message)};
-  }
 
-  const std::string sig_tmp = update_detail::make_unique_tmp_path(managed_sig, "sup_sg");
-  ScopeExit sig_tmp_guard([&] { (void)::unlink(sig_tmp.c_str()); });
-  if (const auto w = write_new_file_excl_sync(sig_tmp, sig_bytes, 0644U); !w) {
-    sig_tmp_guard.dismiss();
-    return SupervisorResponse{.ok = false, .payload = {}, .error = std::string(w.error().message)};
+  const auto sg_res = write_new_file_excl_sync(bin_dir, kManagedSigName, "sup_sg", sig_bytes, 0644U);
+  if (!sg_res) {
+    return SupervisorResponse{.ok = false, .payload = {}, .error = std::string(sg_res.error().message)};
   }
+  const std::string &sig_tmp = *sg_res;
+  ScopeExit sig_tmp_guard([&] { (void)::unlink(sig_tmp.c_str()); });
 
   if (::rename(prev_tmp.c_str(), prev_bin.c_str()) != 0) {
     return SupervisorResponse{
@@ -1267,39 +1287,55 @@ void apply_supervisor_hardening() noexcept {
   }
 
   const std::string target_staged = update_detail::make_unique_tmp_path(managed_bin, "rb_target");
-  const std::string target_mf_staged = update_detail::make_unique_tmp_path(managed_manifest, "rb_tmf");
-  const std::string target_sg_staged = update_detail::make_unique_tmp_path(managed_sig, "rb_tsg");
   const std::string prev_staged = update_detail::make_unique_tmp_path(prev_bin, "rb_prev");
-  const std::string prev_mf_staged = update_detail::make_unique_tmp_path(prev_manifest, "rb_pmf");
-  const std::string prev_sg_staged = update_detail::make_unique_tmp_path(prev_sig, "rb_psg");
+  std::string target_mf_staged;
+  std::string target_sg_staged;
+  std::string prev_mf_staged;
+  std::string prev_sg_staged;
 
   ScopeExit rb_guard([&] {
     (void)::unlink(target_staged.c_str());
-    (void)::unlink(target_mf_staged.c_str());
-    (void)::unlink(target_sg_staged.c_str());
     (void)::unlink(prev_staged.c_str());
-    (void)::unlink(prev_mf_staged.c_str());
-    (void)::unlink(prev_sg_staged.c_str());
+    if (!target_mf_staged.empty()) {
+      (void)::unlink(target_mf_staged.c_str());
+    }
+    if (!target_sg_staged.empty()) {
+      (void)::unlink(target_sg_staged.c_str());
+    }
+    if (!prev_mf_staged.empty()) {
+      (void)::unlink(prev_mf_staged.c_str());
+    }
+    if (!prev_sg_staged.empty()) {
+      (void)::unlink(prev_sg_staged.c_str());
+    }
   });
 
   if (const auto s = update_detail::copy_file_atomic(managed_bin, prev_staged, 0755U); !s) {
     return SupervisorResponse{.ok = false, .payload = {}, .error = std::string(s.error().message)};
   }
-  if (const auto s = write_new_file_excl_sync(prev_mf_staged, *cur_mf, 0644U); !s) {
-    return SupervisorResponse{.ok = false, .payload = {}, .error = std::string(s.error().message)};
+  const auto pmf_s = write_new_file_excl_sync(bin_dir, kPrevManifestName, "rb_pmf", *cur_mf, 0644U);
+  if (!pmf_s) {
+    return SupervisorResponse{.ok = false, .payload = {}, .error = std::string(pmf_s.error().message)};
   }
-  if (const auto s = write_new_file_excl_sync(prev_sg_staged, *cur_sg, 0644U); !s) {
-    return SupervisorResponse{.ok = false, .payload = {}, .error = std::string(s.error().message)};
+  prev_mf_staged = *pmf_s;
+  const auto psg_s = write_new_file_excl_sync(bin_dir, kPrevSigName, "rb_psg", *cur_sg, 0644U);
+  if (!psg_s) {
+    return SupervisorResponse{.ok = false, .payload = {}, .error = std::string(psg_s.error().message)};
   }
+  prev_sg_staged = *psg_s;
   if (const auto s = update_detail::copy_file_atomic(prev_bin, target_staged, 0755U); !s) {
     return SupervisorResponse{.ok = false, .payload = {}, .error = std::string(s.error().message)};
   }
-  if (const auto s = write_new_file_excl_sync(target_mf_staged, *p_mf, 0644U); !s) {
-    return SupervisorResponse{.ok = false, .payload = {}, .error = std::string(s.error().message)};
+  const auto tmf_s = write_new_file_excl_sync(bin_dir, kManagedManifestName, "rb_tmf", *p_mf, 0644U);
+  if (!tmf_s) {
+    return SupervisorResponse{.ok = false, .payload = {}, .error = std::string(tmf_s.error().message)};
   }
-  if (const auto s = write_new_file_excl_sync(target_sg_staged, *p_sg, 0644U); !s) {
-    return SupervisorResponse{.ok = false, .payload = {}, .error = std::string(s.error().message)};
+  target_mf_staged = *tmf_s;
+  const auto tsg_s = write_new_file_excl_sync(bin_dir, kManagedSigName, "rb_tsg", *p_sg, 0644U);
+  if (!tsg_s) {
+    return SupervisorResponse{.ok = false, .payload = {}, .error = std::string(tsg_s.error().message)};
   }
+  target_sg_staged = *tsg_s;
 
   bool managed_meta_modified = false;
   if (::rename(target_mf_staged.c_str(), managed_manifest.c_str()) != 0) {
@@ -1357,22 +1393,30 @@ void apply_supervisor_hardening() noexcept {
         read_bounded_regular_file(managed_sig, kMaxReleaseSigFileBytes, false, "current managed signature unavailable");
     if (cur_mf && cur_sg) {
       const std::string prev_staged = update_detail::make_unique_tmp_path(prev_bin, "rb_img_prev");
-      const std::string prev_mf_staged = update_detail::make_unique_tmp_path(prev_manifest, "rb_img_pmf");
-      const std::string prev_sg_staged = update_detail::make_unique_tmp_path(prev_sig, "rb_img_psg");
+      std::string prev_mf_staged;
+      std::string prev_sg_staged;
       ScopeExit img_rb_guard([&] {
         (void)::unlink(prev_staged.c_str());
-        (void)::unlink(prev_mf_staged.c_str());
-        (void)::unlink(prev_sg_staged.c_str());
+        if (!prev_mf_staged.empty()) {
+          (void)::unlink(prev_mf_staged.c_str());
+        }
+        if (!prev_sg_staged.empty()) {
+          (void)::unlink(prev_sg_staged.c_str());
+        }
       });
       if (const auto s = update_detail::copy_file_atomic(managed_bin, prev_staged, 0755U); !s) {
         return SupervisorResponse{.ok = false, .payload = {}, .error = std::string(s.error().message)};
       }
-      if (const auto s = write_new_file_excl_sync(prev_mf_staged, *cur_mf, 0644U); !s) {
-        return SupervisorResponse{.ok = false, .payload = {}, .error = std::string(s.error().message)};
+      const auto pmf_s = write_new_file_excl_sync(bin_dir, kPrevManifestName, "rb_img_pmf", *cur_mf, 0644U);
+      if (!pmf_s) {
+        return SupervisorResponse{.ok = false, .payload = {}, .error = std::string(pmf_s.error().message)};
       }
-      if (const auto s = write_new_file_excl_sync(prev_sg_staged, *cur_sg, 0644U); !s) {
-        return SupervisorResponse{.ok = false, .payload = {}, .error = std::string(s.error().message)};
+      prev_mf_staged = *pmf_s;
+      const auto psg_s = write_new_file_excl_sync(bin_dir, kPrevSigName, "rb_img_psg", *cur_sg, 0644U);
+      if (!psg_s) {
+        return SupervisorResponse{.ok = false, .payload = {}, .error = std::string(psg_s.error().message)};
       }
+      prev_sg_staged = *psg_s;
       if (::rename(prev_mf_staged.c_str(), prev_manifest.c_str()) != 0 ||
           ::rename(prev_sg_staged.c_str(), prev_sig.c_str()) != 0 ||
           ::rename(prev_staged.c_str(), prev_bin.c_str()) != 0) {
